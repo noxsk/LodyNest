@@ -47,7 +47,8 @@ linux:
   icon: build/icon.png
   executableName: lodynest
   category: Development
-  maintainer: LodyNest
+  maintainer: LodyNest <lodynest@users.noreply.github.com>
+  vendor: LodyNest
   target:
     - AppImage
     - deb

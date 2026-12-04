@@ -15,6 +15,7 @@ import {
   resolveDesktopProfileContext,
   verifyElectronCertWithPinnedCa,
 } from '../src/profile-bridge.ts';
+import { sanitizeBundleSymlinks } from '../../../scripts/local-desktop-after-pack.mjs';
 
 test('verifyElectronCertWithPinnedCa accepts valid pinned Leaf, rejects MITM/SAN mismatch, delegates other hosts', () => {
   const ca = generatePrivateRootCa({ commonName: 'LodyNest Desktop Test CA' });
@@ -181,5 +182,49 @@ test('resolveDesktopLaunchContext defaults to seamless Local (serverless) mode w
     assert.deepEqual(snapshot.profiles, []);
   } finally {
     fs.rmSync(emptyHome, { recursive: true, force: true });
+  }
+});
+
+test('sanitizeBundleSymlinks preserves valid internal framework symlinks and fixes external/dangling/unpacked symlinks', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lodynest-bundle-symlink-'));
+  try {
+    const outsideFile = path.join(root, 'outside.txt');
+    fs.writeFileSync(outsideFile, 'external-payload', 'utf8');
+
+    const appPath = path.join(root, 'LodyNest Local.app');
+    const fwVersionDir = path.join(appPath, 'Contents', 'Frameworks', 'Sparkle.framework', 'Versions', 'B');
+    const unpackedDir = path.join(appPath, 'Contents', 'Resources', 'app.asar.unpacked', 'node_modules');
+    fs.mkdirSync(fwVersionDir, { recursive: true });
+    fs.mkdirSync(unpackedDir, { recursive: true });
+    fs.writeFileSync(path.join(fwVersionDir, 'Sparkle'), 'binary', 'utf8');
+
+    // 1. Valid internal framework symlink -> must be preserved
+    const internalLink = path.join(appPath, 'Contents', 'Frameworks', 'Sparkle.framework', 'Versions', 'Current');
+    fs.symlinkSync('B', internalLink);
+
+    // 2. External symlink inside Frameworks -> must be materialized
+    const externalLink = path.join(appPath, 'Contents', 'Frameworks', 'escaped.txt');
+    fs.symlinkSync(outsideFile, externalLink);
+
+    // 3. Dangling symlink -> must be removed
+    const danglingLink = path.join(appPath, 'Contents', 'Resources', 'broken-link');
+    fs.symlinkSync(path.join(root, 'does-not-exist'), danglingLink);
+
+    // 4. Symlink inside app.asar.unpacked -> must be dereferenced
+    const unpackedLink = path.join(unpackedDir, 'linked.txt');
+    fs.symlinkSync(outsideFile, unpackedLink);
+
+    const stats = sanitizeBundleSymlinks({ appPath });
+    assert.equal(stats.preserved, 1);
+    assert.equal(stats.fixed.length, 3);
+
+    assert.equal(fs.lstatSync(internalLink).isSymbolicLink(), true);
+    assert.equal(fs.lstatSync(externalLink).isSymbolicLink(), false);
+    assert.equal(fs.readFileSync(externalLink, 'utf8'), 'external-payload');
+    assert.equal(fs.existsSync(danglingLink), false);
+    assert.equal(fs.lstatSync(unpackedLink).isSymbolicLink(), false);
+    assert.equal(fs.readFileSync(unpackedLink, 'utf8'), 'external-payload');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });

@@ -161,11 +161,13 @@ fs.writeFileSync(
       name: 'lodynest-desktop',
       productName: 'LodyNest',
       version,
-      description: 'LodyNest multi-server & local-mode desktop client for Lody',
+      description: 'LodyNest multi-server & local-mode desktop client',
+      homepage: 'https://github.com/noxsk/LodyNest',
+      repository: 'https://github.com/noxsk/LodyNest',
       private: true,
       type: 'module',
       main: 'dist-electron/main.mjs',
-      author: 'LodyNest',
+      author: 'LodyNest <lodynest@users.noreply.github.com>',
     },
     null,
     2
@@ -216,7 +218,7 @@ console.log(
 );
 fs.mkdirSync(outDir, { recursive: true });
 execFileSync(process.execPath, builderArgs, {
-  cwd: desktopDir,
+  cwd: stageDir,
   stdio: 'inherit',
   env: builderEnv,
 });

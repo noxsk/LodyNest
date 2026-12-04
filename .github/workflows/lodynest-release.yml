@@ -386,12 +386,13 @@ jobs:
             ${{ matrix.package_args }} \
             -c.appId=org.lodynest.local \
             -c.productName="LodyNest Local" \
+            -c.afterPack=../../lodynest/scripts/local-desktop-after-pack.mjs \
             -c.win.executableName=lodynest-local \
             -c.nsis.artifactName='LodyNestLocal-${version}-${arch}-setup.${ext}' \
             -c.mac.artifactName='LodyNestLocal-${version}-${arch}.${ext}' \
             -c.dmg.artifactName='LodyNestLocal-${version}-${arch}.${ext}' \
             -c.linux.executableName=lodynest-local \
-            -c.linux.maintainer=LodyNest \
+            -c.linux.maintainer="LodyNest <lodynest@users.noreply.github.com>" \
             -c.appImage.artifactName='LodyNestLocal-${version}-${arch}.${ext}' \
             -c.deb.artifactName='LodyNestLocal-${version}-${arch}.${ext}' \
             --publish never
