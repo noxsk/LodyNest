@@ -1,0 +1,19 @@
+[Unit]
+Description=LodyNest Self-Hosted Cloud Hub for Lody
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=lodynest
+Group=lodynest
+WorkingDirectory=/opt/lodynest
+Environment="LODYNEST_SERVER_DIR=/var/lib/lodynest"
+ExecStart=/usr/bin/node /opt/lodynest/packages/cli/bin/lodynest.mjs server start --data-dir /var/lib/lodynest
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

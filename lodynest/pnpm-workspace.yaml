@@ -1,0 +1,6 @@
+packages:
+  - packages/*
+  - apps/*
+
+patchedDependencies:
+  '@loro-dev/sqlite-riverrun@0.3.0': patches/@loro-dev__sqlite-riverrun@0.3.0.patch

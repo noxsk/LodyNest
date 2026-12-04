@@ -1,0 +1,19 @@
+services:
+  lodynest:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: lodynest-hub
+    restart: unless-stopped
+    ports:
+      - "8443:8443/tcp"
+      # Uncomment below if enabling self-hosted Tailscale DERP (--enable-derp):
+      # - "3443:3443/tcp"
+      # - "3478:3478/udp"
+    volumes:
+      - lodynest_data:/var/lib/lodynest
+    environment:
+      LODYNEST_SERVER_DIR: /var/lib/lodynest
+
+volumes:
+  lodynest_data:

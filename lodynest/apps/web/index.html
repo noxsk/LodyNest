@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>LodyNest</title>
+    <!-- lody:boot-shell-head -->
+    <!-- Synchronous runtime environment injection BEFORE any ES module evaluates -->
+    <script src="/runtime-env.js"></script>
+  </head>
+  <body>
+    <div id="root"><!-- lody:boot-shell --></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

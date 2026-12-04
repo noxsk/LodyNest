@@ -1,0 +1,24 @@
+{
+  "name": "lodynest",
+  "version": "0.1.0",
+  "description": "Self-hosted cloud hub, single-origin HTTPS gateway, private PKI, and upstream-compatible CLI/Web wrapper for Lody",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.20.0",
+  "engines": {
+    "node": ">=22.23.4 <23 || >=24.22.1 <25 || >=26.12.1 <27"
+  },
+  "bin": {
+    "lodynest": "./packages/cli/bin/lodynest.mjs"
+  },
+  "scripts": {
+    "check:vite-env-inventory": "node scripts/check-vite-env-inventory.mjs",
+    "check:http-endpoints-drift": "node scripts/check-http-endpoints-drift.mjs",
+    "check:upstream-patches": "node scripts/check-upstream-patches.mjs",
+    "check:cloud-api-conformance": "node scripts/check-cloud-api-conformance.mjs",
+    "check:upstream-contracts": "node scripts/check-vite-env-inventory.mjs && node scripts/check-http-endpoints-drift.mjs && node scripts/check-upstream-patches.mjs && node scripts/check-cloud-api-conformance.mjs",
+    "build:upstream-cli": "node scripts/build-upstream-cli.mjs",
+    "test": "node --test packages/*/test/*.test.ts apps/*/test/*.test.ts",
+    "lodynest": "node packages/cli/bin/lodynest.mjs"
+  }
+}
