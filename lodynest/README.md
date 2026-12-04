@@ -13,7 +13,7 @@ It provides full multi-device collaboration, zero-knowledge E2EE sync & recovery
 - **Tailscale Hybrid Mesh (`@lodynest/tailscale-bridge`)**: Dynamic Leaf SAN cert sync (preserving pinned Root CA SPKI), SSRF-guarded authenticated `/preview-proxy/:machineId/:token/*` replacing `cloudflared`, and optional self-hosted `derper` strictly enforcing `--verify-clients`.
 - **Native UI Fusion & Zero-Friction Multi-Mode Clients**:
   - **CLI (`@lodynest/cli`)**: Supports **Serverless Local mode** (`lodynest cloud mode local` / `lodynest --local ...`), **Headless / SSH mode** (auto-detects no-display/SSH, `lodynest cloud login --email ... --password-stdin`, `lodynest cloud pair --token ...`, `--install` systemd/launchd daemons), and multi-server Cloud profiles with isolated `LODY_DATA_DIR` & `NODE_EXTRA_CA_CERTS`.
-  - **Web SPA (`apps/web`)**: Zero-edit reuse of upstream `Lody/packages/components/src` via `/runtime-env.js`, `@lodynest/runtime-env-shim`, native `@lody/ui` StyleX `LoginPage` (`LoginDitherVisual` + `WindowDragStrip`), and native `CompactSection` inside `Settings → About`.
+  - **Web SPA (`@lodynest/web`)**: Zero-edit reuse of upstream `Lody/packages/components/src` via `/runtime-env.js`, `@lodynest/runtime-env-shim`, native `@lody/ui` StyleX `LoginPage` (`LoginDitherVisual` + `WindowDragStrip`), and native `CompactSection` inside `Settings → About`.
   - **Electron Desktop (`apps/desktop`)**: Launches straight into Local (serverless) or active Cloud mode with zero blocking wall, isolated `userData` per mode/server, strict SPKI-pinned `setCertificateVerifyProc`, native OS `Lody → Server` radio menu, and in-place `Settings → About → Server` management.
 
 ## Quick Start

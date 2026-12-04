@@ -7,6 +7,19 @@ import react from '@vitejs/plugin-react';
 import wasm from 'vite-plugin-wasm';
 import stylex from '@stylexjs/unplugin';
 import { lodyRuntimeEnvShimPlugin } from '../../packages/runtime-env-shim/src/index.ts';
+import { componentsStylexOptions } from '../../../packages/components/stylex-options';
+import {
+  loroCrdtBundlerAlias,
+  loroCrdtWasmUrlWorkaround,
+} from '../../../packages/components/vite-wasm-workarounds';
+import {
+  isMermaidRuntimeDependency,
+  rendererBundleAliases,
+} from '../../../packages/components/vite-renderer-bundle-aliases';
+import { emojibaseAssetsPlugin } from '../../../packages/components/vite-emojibase-assets';
+import { mermaidLazyBoundaryGuardPlugin } from '../../../packages/components/vite-mermaid-lazy-boundary-guard';
+import { bootShellPlugin } from '../../../packages/components/vite-boot-shell';
+import { preservePdfWorkerExports } from '../../../packages/components/vite-pdf-worker';
 
 const webDir = path.dirname(fileURLToPath(import.meta.url));
 const lodyNestRoot = resolve(webDir, '../..');
@@ -70,29 +83,18 @@ function lodynestNativeFusionPlugin(): Plugin {
   };
 }
 
-export default defineConfig(async () => {
-  // Dynamically import upstream Vite helpers directly from read-only upstream `packages/components`
-  const [
-    { componentsStylexOptions },
-    { loroCrdtBundlerAlias, loroCrdtWasmUrlWorkaround },
-    { isMermaidRuntimeDependency, rendererBundleAliases },
-    { emojibaseAssetsPlugin },
-    { mermaidLazyBoundaryGuardPlugin },
-    { bootShellPlugin },
-    { preservePdfWorkerExports },
-  ] = await Promise.all([
-    import(resolve(componentsDir, 'stylex-options.ts')),
-    import(resolve(componentsDir, 'vite-wasm-workarounds.ts')),
-    import(resolve(componentsDir, 'vite-renderer-bundle-aliases.ts')),
-    import(resolve(componentsDir, 'vite-emojibase-assets.ts')),
-    import(resolve(componentsDir, 'vite-mermaid-lazy-boundary-guard.ts')),
-    import(resolve(componentsDir, 'vite-boot-shell.ts')),
-    import(resolve(componentsDir, 'vite-pdf-worker.ts')),
-  ]);
-
+export default defineConfig(() => {
   const outDir = process.env.LODYNEST_WEB_OUT_DIR
     ? resolve(process.env.LODYNEST_WEB_OUT_DIR)
     : resolve(webDir, 'dist');
+
+  const stylexConfig = {
+    ...componentsStylexOptions,
+    unstable_moduleResolution: {
+      ...componentsStylexOptions.unstable_moduleResolution,
+      rootDir: lodyRoot,
+    },
+  };
 
   return {
     root: webDir,
@@ -195,7 +197,7 @@ export default defineConfig(async () => {
       lodynestNativeFusionPlugin(),
       // Rewrites import.meta.env.VITE_* to globalThis.__LODY_RUNTIME_ENV__ BEFORE bundling
       lodyRuntimeEnvShimPlugin(),
-      stylex.vite(componentsStylexOptions),
+      stylex.vite(stylexConfig),
       loroCrdtWasmUrlWorkaround(),
       react(),
       wasm(),

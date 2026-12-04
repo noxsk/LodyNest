@@ -601,7 +601,7 @@ const styles = stylex.create({
   },
   errorCard: {
     margin: 0,
-    paddingBlock: space[2.5],
+    paddingBlock: space[2],
     paddingInline: space[3],
     borderRadius: radius.medium,
     backgroundColor: `color-mix(in oklab, ${colors.destructive} 12%, transparent)`,
@@ -666,7 +666,7 @@ const styles = stylex.create({
   inlineSwitcher: {
     display: 'flex',
     flexDirection: 'column',
-    gap: space[2.5],
+    gap: space[2],
     paddingTop: space[3],
   },
   inlineSwitcherActions: {
