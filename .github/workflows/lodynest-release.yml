@@ -351,7 +351,7 @@ jobs:
             os: ubuntu-24.04-arm
             package_args: '--linux AppImage deb --arm64'
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 75
     defaults:
       run:
         shell: bash
@@ -381,12 +381,16 @@ jobs:
 
       - name: Package LodyNest Local Desktop (${{ matrix.target }})
         run: |
+          extra_builder_args=()
+          if [[ "${{ matrix.target }}" == mac-* ]]; then
+            extra_builder_args+=(-c.afterPack=../../lodynest/scripts/local-desktop-after-pack.mjs)
+          fi
           pnpm --dir apps/electron run package -- \
             --version="${{ needs.prepare.outputs.version }}" \
             ${{ matrix.package_args }} \
             -c.appId=org.lodynest.local \
             -c.productName="LodyNest Local" \
-            -c.afterPack=../../lodynest/scripts/local-desktop-after-pack.mjs \
+            ${extra_builder_args[@]+"${extra_builder_args[@]}"} \
             -c.win.executableName=lodynest-local \
             -c.nsis.artifactName='LodyNestLocal-${version}-${arch}-setup.${ext}' \
             -c.mac.artifactName='LodyNestLocal-${version}-${arch}.${ext}' \
