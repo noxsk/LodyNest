@@ -94,10 +94,13 @@ import {
   Info,
   Link,
   LockKeyhole,
+  Mail,
   MessageCircle,
   Monitor,
   MoveHorizontal,
   Pencil,
+  Pin,
+  PinOff,
   Play,
   Plus,
   Search,
@@ -123,6 +126,7 @@ import { Spinner } from '@lody/ui/spinner';
 import { Switch } from '@lody/ui/switch';
 import { Button } from '@lody/ui/button';
 import { isMacOSElectronRenderer, useElectronFullscreen } from '@/lib/electron';
+import { WINDOW_DRAG_EXEMPT_CLASS } from '@/ui/window-drag-region';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import { matchesKeyboardEvent } from '@/lib/commands/key-matcher';
 import { isSessionContextCompacting, canStopAgentEnabled } from '@/lib/session-context-compaction';
@@ -232,7 +236,13 @@ import {
   openedSessionsAtomFamily,
   sessionMetaAtomFamily,
 } from '@/atoms/doc-meta';
-import { useMachineOnlineStatus } from '@/hooks/use-machine-online-status';
+import { useMachineOnlineStatus, useRealOnlineMachineIds } from '@/hooks/use-machine-online-status';
+import { useWorkspaceCloudMachines } from '@/hooks/use-workspace-cloud-machines';
+import {
+  useAutoWakeCloudMachineOnIntent,
+  useEnsureCloudMachineAwake,
+} from '@/hooks/use-ensure-cloud-machine-awake';
+import { isReadyCloudMachineLifecycle } from '@/lib/cloud-machines';
 import { useDelayedFlag } from '@/hooks/use-delayed-flag';
 import { resolveSessionStatusStripState } from './session-status-strip';
 import { isSyncingRoomSyncState } from '@/lib/room-sync-state';
@@ -1533,6 +1543,10 @@ export function SessionHeaderMenu({
   onArchive,
   onRestore,
   onDelete,
+  pinned = false,
+  onTogglePin,
+  onMarkUnread,
+  readOnly = false,
   compact = false,
   openInIde,
   openInFileManager,
@@ -1548,7 +1562,7 @@ export function SessionHeaderMenu({
    * old composer bottom bar so the composer stays a single footer row). */
   machineName?: string | null;
   onCopyConversationHistory?: () => void | Promise<void>;
-  onCopyUrl: () => void | Promise<void>;
+  onCopyUrl?: () => void | Promise<void>;
   onCopyDeepLink?: () => void | Promise<void>;
   /** Opens the page-owned static-share editor. Omitted when publishing is unavailable. */
   onOpenPublicShare?: () => void;
@@ -1572,6 +1586,10 @@ export function SessionHeaderMenu({
   onArchive?: () => void | Promise<void>;
   onRestore?: () => void | Promise<void>;
   onDelete?: () => void | Promise<void>;
+  pinned?: boolean;
+  onTogglePin?: () => void | Promise<void>;
+  onMarkUnread?: () => void | Promise<void>;
+  readOnly?: boolean;
   compact?: boolean;
   continuationTweaks?: React.ReactNode;
   /** Electron path launchers; always listed in `⋯` so CSS-hidden pills stay reachable. */
@@ -1785,9 +1803,12 @@ export function SessionHeaderMenu({
               icon
               height="calc(var(--spacing) * 7)"
               width="calc(var(--spacing) * 7)"
-              className={
-                stylex.props(messageActionLabelTheme, messageActionMutedInkTheme).className
-              }
+              className={[
+                stylex.props(messageActionLabelTheme, messageActionMutedInkTheme).className,
+                WINDOW_DRAG_EXEMPT_CLASS,
+              ]
+                .filter(Boolean)
+                .join(' ')}
               aria-label={t('sessions.moreActions', 'More actions')}
             >
               <Ellipsis {...stylex.props(styles.historyTriggerIcon)} />
@@ -1799,6 +1820,7 @@ export function SessionHeaderMenu({
             icon
             height="calc(var(--spacing) * 7)"
             width="calc(var(--spacing) * 7)"
+            className={WINDOW_DRAG_EXEMPT_CLASS}
             xstyle={[styles.shrink, styles.muted]}
             aria-label={t('sessions.moreActions', 'More actions')}
           >
@@ -1842,6 +1864,33 @@ export function SessionHeaderMenu({
 
           <Menu.Separator />
 
+          {onTogglePin ? (
+            <Menu.Item
+              xstyle={styles.headerMenuItem}
+              icon={pinned ? PinOff : Pin}
+              onClick={() => {
+                void onTogglePin();
+              }}
+            >
+              {t(
+                pinned ? 'sessions.contextMenu.unpin' : 'sessions.contextMenu.pin',
+                pinned ? 'Unpin Session' : 'Pin Session'
+              )}
+            </Menu.Item>
+          ) : null}
+
+          {onMarkUnread ? (
+            <Menu.Item
+              xstyle={styles.headerMenuItem}
+              icon={Mail}
+              onClick={() => {
+                void onMarkUnread();
+              }}
+            >
+              {t('sessions.contextMenu.markUnread', 'Mark as unread')}
+            </Menu.Item>
+          ) : null}
+
           {onRename && !isArchived && (
             <Menu.Item
               icon={Pencil}
@@ -1865,7 +1914,7 @@ export function SessionHeaderMenu({
             </Menu.Item>
           )}
 
-          {onFork || (onCopyConversationHistory && !exportReason) ? (
+          {!readOnly && (onFork || (onCopyConversationHistory && !exportReason)) ? (
             <Menu.Submenu>
               <Menu.SubmenuTrigger
                 xstyle={styles.headerMenuItem}
@@ -1950,7 +1999,9 @@ export function SessionHeaderMenu({
             </Menu.Item>
           ) : null}
 
-          <Menu.Separator />
+          {!readOnly || onTogglePin || onMarkUnread || openedByRelationRows ? (
+            <Menu.Separator />
+          ) : null}
 
           {showStatusMenu ? (
             <Menu.Submenu>
@@ -2017,73 +2068,75 @@ export function SessionHeaderMenu({
             </Menu.Submenu>
           ) : null}
 
-          <Menu.Submenu>
-            <Menu.SubmenuTrigger icon={Share2}>
-              {t('sharing.manager.title', 'Share')}
-            </Menu.SubmenuTrigger>
-            <Menu.Content xstyle={themeStyles.glyph2}>
-              {onOpenPublicShare && !sharingReason && (
-                <Menu.Item icon={Link} onClick={onOpenPublicShare}>
-                  {t('sessions.share.publicLink', 'Public link…')}
-                </Menu.Item>
-              )}
-              {/* Copy URL stays in the Copy submenu even for private sessions (the
-              link still works for the owner); sharing is a separate action that
-              only appears while the conversation isn't team-visible. */}
-              {sharing && !sharingReason && sharing.visibility !== 'team' ? (
-                <Menu.Item
-                  disabled={shareActionDisabled}
-                  onClick={() => {
-                    void onShareWithTeam?.();
-                  }}
-                  icon={
-                    sharing.visibility === 'unknown' ? (
-                      <Spinner size="small" label={null} />
-                    ) : sharing.privateReason === 'machine-not-registered' ? (
-                      <Monitor size="100%" />
-                    ) : sharing.canManage ? (
-                      Users
-                    ) : (
-                      LockKeyhole
-                    )
-                  }
-                >
-                  {sharing.visibility === 'unknown'
-                    ? t('sessions.sharing.loadingAction', 'Checking sharing…')
-                    : sharing.privateReason === 'machine-not-registered'
-                      ? t(
-                          'sessions.sharing.registerDeviceToShare',
-                          'Register this device before sharing'
-                        )
-                      : sharing.canManage
-                        ? t('sessions.sharing.shareWithTeam', 'Share with team…')
-                        : t(
-                            'sessions.sharing.onlyOwnerCanShare',
-                            'Only the device owner can share'
-                          )}
-                </Menu.Item>
-              ) : null}
-              {sharingReason ? (
-                <Menu.Item disabled icon={Share2}>
-                  <WorkspaceFeatureReasonText reason={sharingReason} />
-                </Menu.Item>
-              ) : null}
-              <Menu.Item
-                disabled={!!exportReason || !onShareAsImage}
-                title={exportReason}
-                onClick={() => {
-                  onShareAsImage?.();
-                }}
-                icon={Image}
-              >
-                {exportReason ? (
-                  <WorkspaceFeatureReasonText reason={exportReason} />
-                ) : (
-                  t('sessions.shareAsImage', 'Share as image…')
+          {!readOnly ? (
+            <Menu.Submenu>
+              <Menu.SubmenuTrigger icon={Share2}>
+                {t('sharing.manager.title', 'Share')}
+              </Menu.SubmenuTrigger>
+              <Menu.Content xstyle={themeStyles.glyph2}>
+                {onOpenPublicShare && !sharingReason && (
+                  <Menu.Item icon={Link} onClick={onOpenPublicShare}>
+                    {t('sessions.share.publicLink', 'Public link…')}
+                  </Menu.Item>
                 )}
-              </Menu.Item>
-            </Menu.Content>
-          </Menu.Submenu>
+                {/* Copy URL stays in the Copy submenu even for private sessions (the
+                link still works for the owner); sharing is a separate action that
+                only appears while the conversation isn't team-visible. */}
+                {sharing && !sharingReason && sharing.visibility !== 'team' ? (
+                  <Menu.Item
+                    disabled={shareActionDisabled}
+                    onClick={() => {
+                      void onShareWithTeam?.();
+                    }}
+                    icon={
+                      sharing.visibility === 'unknown' ? (
+                        <Spinner size="small" label={null} />
+                      ) : sharing.privateReason === 'machine-not-registered' ? (
+                        <Monitor size="100%" />
+                      ) : sharing.canManage ? (
+                        Users
+                      ) : (
+                        LockKeyhole
+                      )
+                    }
+                  >
+                    {sharing.visibility === 'unknown'
+                      ? t('sessions.sharing.loadingAction', 'Checking sharing…')
+                      : sharing.privateReason === 'machine-not-registered'
+                        ? t(
+                            'sessions.sharing.registerDeviceToShare',
+                            'Register this device before sharing'
+                          )
+                        : sharing.canManage
+                          ? t('sessions.sharing.shareWithTeam', 'Share with team…')
+                          : t(
+                              'sessions.sharing.onlyOwnerCanShare',
+                              'Only the device owner can share'
+                            )}
+                  </Menu.Item>
+                ) : null}
+                {sharingReason ? (
+                  <Menu.Item disabled icon={Share2}>
+                    <WorkspaceFeatureReasonText reason={sharingReason} />
+                  </Menu.Item>
+                ) : null}
+                <Menu.Item
+                  disabled={!!exportReason || !onShareAsImage}
+                  title={exportReason}
+                  onClick={() => {
+                    onShareAsImage?.();
+                  }}
+                  icon={Image}
+                >
+                  {exportReason ? (
+                    <WorkspaceFeatureReasonText reason={exportReason} />
+                  ) : (
+                    t('sessions.shareAsImage', 'Share as image…')
+                  )}
+                </Menu.Item>
+              </Menu.Content>
+            </Menu.Submenu>
+          ) : null}
 
           <Menu.Submenu>
             <Menu.SubmenuTrigger xstyle={styles.headerMenuItem} icon={Copy}>
@@ -2107,22 +2160,27 @@ export function SessionHeaderMenu({
                   <Menu.Separator />
                 </>
               ) : null}
-              <Menu.Item
-                onClick={() =>
-                  copyToClipboard(
-                    trimmedWorkspacePath,
-                    t('sessions.workspacePathCopied', 'Session workspace path copied to clipboard')
-                  )
-                }
-                disabled={!trimmedWorkspacePath}
-                title={
-                  trimmedWorkspacePath ||
-                  t('sessions.copyPathUnavailable', 'Workspace path unavailable')
-                }
-                icon={Folder}
-              >
-                {t('sessions.copyPath', 'Copy path')}
-              </Menu.Item>
+              {!readOnly || trimmedWorkspacePath ? (
+                <Menu.Item
+                  onClick={() =>
+                    copyToClipboard(
+                      trimmedWorkspacePath,
+                      t(
+                        'sessions.workspacePathCopied',
+                        'Session workspace path copied to clipboard'
+                      )
+                    )
+                  }
+                  disabled={!trimmedWorkspacePath}
+                  title={
+                    trimmedWorkspacePath ||
+                    t('sessions.copyPathUnavailable', 'Workspace path unavailable')
+                  }
+                  icon={Folder}
+                >
+                  {t('sessions.copyPath', 'Copy path')}
+                </Menu.Item>
+              ) : null}
               <Menu.Item
                 onClick={() => {
                   void onCopyConversationHistory?.();
@@ -2141,14 +2199,16 @@ export function SessionHeaderMenu({
               >
                 {t('sessions.copyAsMarkdown', 'Copy as Markdown')}
               </Menu.Item>
-              <Menu.Item
-                onClick={() => {
-                  void onCopyUrl();
-                }}
-                icon={Link}
-              >
-                {t('sessions.copyUrl', 'Copy URL')}
-              </Menu.Item>
+              {onCopyUrl ? (
+                <Menu.Item
+                  onClick={() => {
+                    void onCopyUrl();
+                  }}
+                  icon={Link}
+                >
+                  {t('sessions.copyUrl', 'Copy URL')}
+                </Menu.Item>
+              ) : null}
               {onCopyDeepLink ? (
                 <Menu.Item onClick={() => void onCopyDeepLink()} icon={SquareArrowOutUpRight}>
                   {t('sessions.copyDeepLink', 'Copy deeplink')}
@@ -2157,28 +2217,30 @@ export function SessionHeaderMenu({
             </Menu.Content>
           </Menu.Submenu>
 
-          <Menu.Item
-            xstyle={styles.headerMenuItem}
-            disabled={!!exportReason || !onShareAsImage}
-            title={exportReason}
-            onClick={() => {
-              onShareAsImage?.();
-            }}
-            icon={Image}
-          >
-            {exportReason ? (
-              <WorkspaceFeatureReasonText reason={exportReason} />
-            ) : (
-              t('sessions.shareAsImage', 'Share as image…')
-            )}
-          </Menu.Item>
+          {!readOnly ? (
+            <Menu.Item
+              xstyle={styles.headerMenuItem}
+              disabled={!!exportReason || !onShareAsImage}
+              title={exportReason}
+              onClick={() => {
+                onShareAsImage?.();
+              }}
+              icon={Image}
+            >
+              {exportReason ? (
+                <WorkspaceFeatureReasonText reason={exportReason} />
+              ) : (
+                t('sessions.shareAsImage', 'Share as image…')
+              )}
+            </Menu.Item>
+          ) : null}
 
-          {rpcReason ? (
+          {!readOnly && rpcReason ? (
             <Menu.Item disabled>
               <WorkspaceFeatureReasonText reason={rpcReason} />
             </Menu.Item>
           ) : null}
-          {previewReason ? (
+          {!readOnly && previewReason ? (
             <Menu.Item disabled>
               <WorkspaceFeatureReasonText reason={previewReason} />
             </Menu.Item>
@@ -3095,6 +3157,23 @@ export const SessionChatInterface = memo(
     const docMetaCacheReady = useAtomValue(docMetaCacheReadyAtom);
     const isMachineRemoved = !sessionMachine && docMetaCacheReady;
     const sessionMachineOnlineStatus = useMachineOnlineStatus(session.machineId);
+    const realOnlineMachineIds = useRealOnlineMachineIds();
+    const { machinesById: cloudMachinesById, wakingMachineIds: wakingCloudMachineIds } =
+      useWorkspaceCloudMachines();
+    const ensureCloudMachineAwake = useEnsureCloudMachineAwake();
+    const sessionCloudMachine = cloudMachinesById.get(session.machineId);
+    const isSessionCloudMachineWaking = Boolean(
+      sessionCloudMachine &&
+      isReadyCloudMachineLifecycle(sessionCloudMachine.lifecycleState) &&
+      !realOnlineMachineIds.has(session.machineId) &&
+      (wakingCloudMachineIds.has(session.machineId) || sessionCloudMachine.powerState === 'waking')
+    );
+
+    useAutoWakeCloudMachineOnIntent({
+      intentKey: `${session.id}:${session.machineId}`,
+      machineId: session.machineId,
+      enabled: isVisible,
+    });
     const browserOnline = useAtomValue(browserOnlineAtom);
     const externalHistorySyncLabel = isExternalHistoryRefreshing
       ? t('sessions.externalHistorySyncing', {
@@ -3649,6 +3728,7 @@ export const SessionChatInterface = memo(
           presenceAvailable,
           machineRemoved: isMachineRemoved,
           machineOnlineStatus: sessionMachineOnlineStatus,
+          cloudMachineWaking: isSessionCloudMachineWaking,
           machineName: sessionMachine?.name ?? null,
         }),
       [
@@ -3656,6 +3736,7 @@ export const SessionChatInterface = memo(
         presenceAvailable,
         isMachineRemoved,
         sessionMachineOnlineStatus,
+        isSessionCloudMachineWaking,
         sessionMachine?.name,
       ]
     );
@@ -5047,10 +5128,9 @@ export const SessionChatInterface = memo(
       liveSessionStatus ?? undefined,
       permissionSessionHistory
     );
-    const agentActivityLabel =
-      forkSurface.isWaitingForSend
-        ? t('sessions.forkFinishing', 'Finishing fork…')
-        : initStatusLabel && !isEmptyConversation
+    const agentActivityLabel = forkSurface.isWaitingForSend
+      ? t('sessions.forkFinishing', 'Finishing fork…')
+      : initStatusLabel && !isEmptyConversation
         ? initStatusLabel
         : isSessionActive
           ? isAwaitingQuestion
@@ -5732,16 +5812,19 @@ export const SessionChatInterface = memo(
             },
           });
         }
+        void ensureCloudMachineAwake(session.machineId, { reason: 'send' });
         return await dispatchInputBlocks(inputBlocks, { ...options, agentRole });
       },
       [
         buildQueuedTurnConfig,
         dispatchInputBlocks,
+        ensureCloudMachineAwake,
         queuedEdit,
         queuedEditResolved.configOptionValues,
         queuedEditResolved.selectedModeId,
         queuedEditResolved.selectedModelId,
         saveQueuedMessageEdit,
+        session.machineId,
       ]
     );
 
