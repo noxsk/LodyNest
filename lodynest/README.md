@@ -1,6 +1,6 @@
 # LodyNest
 
-**LodyNest** (`lodynest/`) is the self-hosted cloud hub and upstream-compatible client companion subtree inside the `LodyNest` fork of [Lody](..) (`v0.113.1` / `9710afc1c`).
+**LodyNest** (`lodynest/`) is the self-hosted cloud hub and upstream-compatible client companion subtree inside the `LodyNest` fork of [Lody](..) (`v0.113.1` / `b04825a43`).
 
 It provides full multi-device collaboration, zero-knowledge E2EE sync & recovery, Web / CLI / Electron desktop access, headless SSH & serverless local support, and Tailscale hybrid mesh networking **without modifying a single line of upstream Lody source code outside `lodynest/`** (keeping upstream sync 100% conflict-free).
 
@@ -8,7 +8,7 @@ It provides full multi-device collaboration, zero-knowledge E2EE sync & recovery
 
 - **Zero-Domain / Arbitrary Public Port Entry (`https://<public-ip>:8443`)**: Single-origin HTTPS reverse proxy unifying Convex RPC/WS, Better Auth & HTTP Actions, Loro Durable Streams, Blob/Attachment storage, Tailscale preview proxy, and Web SPA on ONE port.
 - **Zero-MITM Private PKI (`@lodynest/pki`)**: Pure Node `node:crypto` ECDSA P-256 10-year Private Root CA + multi-SAN Leaf certificates (IPv4, IPv6, Tailscale IP, MagicDNS, optional domain) with out-of-band SPKI SHA-256 fingerprint pinning via `lodynest://v1?url=...&ca=...` Bootstrap URIs and `/bootstrap` trust downloads (`.crt` + Apple `.mobileconfig`).
-- **100% Upstream CloudApi Compatibility (`packages/convex-backend`)**: Implements all **30/30 namespaces (176/176 functions)** of upstream `@lody/cloud-api` including full M2 E2EE (ledger, key mailbox, epoch staging, join/account/auto/member/machine pairing, machine sharing CAS, recovery vault, security events), P0 core, P1 collab (usage, prompt shortcuts, session sharing), and invite-only email/password Better Auth.
+- **100% Upstream CloudApi Compatibility (`packages/convex-backend`)**: Implements all **31/31 namespaces (184/184 functions)** of upstream `@lody/cloud-api` including full M2 E2EE (ledger, key mailbox, epoch staging, join/account/auto/member/machine pairing, machine sharing CAS, recovery vault, security events), P0 core, P1 collab (usage, prompt shortcuts, session sharing), cloudMachines stub, and invite-only email/password Better Auth.
 - **SQLite-First Zero-External-DB Architecture**: Embedded WAL `node:sqlite` Durable Streams (`@lodynest/streams-gateway`) with LSCE v2 + Content v0 Ed25519 E2EE admission, disk-backed Blob/Attachment edge (`@lodynest/blob-edge`), and managed `convex-local-backend` SQLite runtime — no external Postgres, Redis, S3, or mandatory Docker.
 - **Tailscale Hybrid Mesh (`@lodynest/tailscale-bridge`)**: Dynamic Leaf SAN cert sync (preserving pinned Root CA SPKI), SSRF-guarded authenticated `/preview-proxy/:machineId/:token/*` replacing `cloudflared`, and optional self-hosted `derper` strictly enforcing `--verify-clients`.
 - **Native UI Fusion & Zero-Friction Multi-Mode Clients**:
@@ -75,7 +75,7 @@ Dedicated zero-conflict workflows live in `.github/workflows/lodynest-ci.yml` an
 ## Upstream Sync & Verification
 
 ```bash
-# Verify all 4 upstream contract guards (21/21 VITE_* vars, 12 HTTP contracts, patches, 176/176 CloudApi)
+# Verify all 4 upstream contract guards (21/21 VITE_* vars, 12 HTTP contracts, patches, 184/184 CloudApi)
 npm run check:upstream-contracts
 
 # Run full unit, TLS pinning, HTTPS gateway, E2EE canary, Tailscale SSRF, desktop CA & daemon tests
@@ -94,7 +94,7 @@ LodyNest/
 │   ├── tailscale-bridge/  # SSRF-guarded /preview-proxy, --verify-clients derper spec & dynamic SAN cert sync
 │   ├── server/            # Single-origin HTTPS/WS gateway, Convex auth bridge & managed runtime supervisor
 │   ├── cli/               # Unified `lodynest` CLI (`server`, `cloud`, autostart templates & upstream pass-through)
-│   └── convex-backend/    # Complete 30/30 namespace (176/176 fn) Convex schema, functions & Better Auth HTTP router
+│   └── convex-backend/    # Complete 31/31 namespace (184/184 fn) Convex schema, functions & Better Auth HTTP router
 ├── apps/
 │   ├── web/               # Thin zero-edit Web SPA shell reusing ../packages/components
 │   └── desktop/           # Thin Electron multi-server launcher with isolated userData & pinned CA verifier
