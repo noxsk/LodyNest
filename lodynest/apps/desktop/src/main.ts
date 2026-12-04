@@ -86,14 +86,8 @@ async function startLocalRendererServer(
     const urlPath = decodeURIComponent((req.url ?? '/').split('?')[0] || '/');
     if (urlPath === '/runtime-env.js') {
       const script = renderRuntimeEnvScript({
-        VITE_LODY_PLATFORM: 'local',
-        VITE_SITE_URL: boundOrigin,
-        VITE_SERVER_URL: boundOrigin,
-        VITE_CONVEX_DEPLOY_URL: boundOrigin,
-        VITE_CONVEX_SITE_URL: boundOrigin,
-        VITE_SESSION_SHARE_ORIGIN: boundOrigin,
-        VITE_LODY_ENV: 'local',
-        VITE_LORO_STREAMS_WS_ENABLED: '0',
+        origin: boundOrigin,
+        loroStreamsWsEnabled: false,
       });
       res.writeHead(200, {
         'content-type': 'application/javascript; charset=utf-8',
@@ -167,6 +161,7 @@ const launchContext: DesktopLaunchContext = resolveDesktopLaunchContext({
 
 // Isolate Electron `userData` strictly per operating mode (`local` vs each LodyNest server profile)
 // BEFORE `app.whenReady()` so sessions, IndexedDB, and E2EE keys never collide.
+app.setName('LodyNest');
 fs.mkdirSync(launchContext.electronUserDataDir, { recursive: true });
 app.setPath('userData', launchContext.electronUserDataDir);
 Object.assign(process.env, launchContext.runtimeEnv);
@@ -280,7 +275,7 @@ function installNativeMenu(): void {
 
   const template: Electron.MenuItemConstructorOptions[] = [
     {
-      label: 'Lody',
+      label: 'LodyNest',
       submenu: [
         { label: 'Server', submenu: serverSubmenu },
         { type: 'separator' },
@@ -331,7 +326,7 @@ async function createMainWindow(): Promise<BrowserWindow> {
     height: 900,
     titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
     title:
-      launchContext.mode === 'cloud' ? `Lody — ${launchContext.profile.name}` : 'Lody',
+      launchContext.mode === 'cloud' ? `LodyNest — ${launchContext.profile.name}` : 'LodyNest',
     webPreferences: {
       preload: resolvePreloadScript(),
       contextIsolation: true,
@@ -357,7 +352,7 @@ async function createMainWindow(): Promise<BrowserWindow> {
     void win.loadURL(
       `data:text/html;charset=utf-8,${encodeURIComponent(
         '<!doctype html><html><body style="font-family:system-ui,-apple-system,sans-serif;padding:40px;color:#888;background:#111">' +
-          '<p>Local renderer bundle not built yet. Run <code>npm run build:web</code> or connect a server via menu (Lody &rarr; Server) or CLI: <code>lodynest cloud connect &lt;uri&gt;</code>.</p></body></html>'
+          '<p>Local renderer bundle not built yet. Run <code>npm run build:web</code> or connect a server via menu (LodyNest &rarr; Server) or CLI: <code>lodynest cloud connect &lt;uri&gt;</code>.</p></body></html>'
       )}`
     );
   }

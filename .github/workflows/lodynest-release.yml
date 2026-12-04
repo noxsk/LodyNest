@@ -32,7 +32,7 @@ on:
         default: true
         type: boolean
       build_upstream_oss_desktop:
-        description: 'Build full upstream Lody OSS Desktop installers (macOS/Windows/Linux)'
+        description: 'Build LodyNest Local (standalone OSS) Desktop installers (macOS/Windows/Linux)'
         required: false
         default: true
         type: boolean
@@ -328,7 +328,7 @@ jobs:
           retention-days: 7
 
   build-upstream-oss-desktop:
-    name: Build Upstream Lody OSS Desktop (${{ matrix.target }})
+    name: Build LodyNest Local Desktop (${{ matrix.target }})
     needs: prepare
     if: github.event_name == 'push' || inputs.build_upstream_oss_desktop
     strategy:
@@ -379,11 +379,21 @@ jobs:
       - name: Build upstream Lody OSS Electron app
         run: pnpm --dir apps/electron build
 
-      - name: Package upstream Lody OSS Desktop (${{ matrix.target }})
+      - name: Package LodyNest Local Desktop (${{ matrix.target }})
         run: |
           pnpm --dir apps/electron run package -- \
             --version="${{ needs.prepare.outputs.version }}" \
             ${{ matrix.package_args }} \
+            -c.appId=org.lodynest.local \
+            -c.productName="LodyNest Local" \
+            -c.win.executableName=lodynest-local \
+            -c.nsis.artifactName='LodyNestLocal-${version}-${arch}-setup.${ext}' \
+            -c.mac.artifactName='LodyNestLocal-${version}-${arch}.${ext}' \
+            -c.dmg.artifactName='LodyNestLocal-${version}-${arch}.${ext}' \
+            -c.linux.executableName=lodynest-local \
+            -c.linux.maintainer=LodyNest \
+            -c.appImage.artifactName='LodyNestLocal-${version}-${arch}.${ext}' \
+            -c.deb.artifactName='LodyNestLocal-${version}-${arch}.${ext}' \
             --publish never
 
       - name: Collect Lody OSS Desktop installers
@@ -543,7 +553,7 @@ jobs:
           - **Standalone Zero-Node SEA Binaries**: \`lodynest-standalone-${RELEASE_VERSION}-{linux,darwin,win32}-{x64,arm64}.{tar.gz,zip}\`
           - **Standalone Web SPA**: \`lodynest-web-spa-${RELEASE_VERSION}.tar.gz\`
           - **LodyNest Multi-Server Desktop Installers**: \`LodyNest-${RELEASE_VERSION}-*.{dmg,zip,exe,AppImage,deb}\`
-          - **Upstream Lody OSS Desktop Installers**: \`LodyOSS-${RELEASE_VERSION}-*.{dmg,zip,exe,AppImage,deb}\`
+          - **LodyNest Local (Standalone OSS) Desktop Installers**: \`LodyNestLocal-${RELEASE_VERSION}-*.{dmg,zip,exe,AppImage,deb}\`
           - **Multi-Arch Docker Image**: \`docker pull ghcr.io/${owner_lc}/lodynest:${RELEASE_VERSION}\`
           - **Checksums**: \`SHA256SUMS.txt\`
 

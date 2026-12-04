@@ -3,7 +3,6 @@ productName: LodyNest
 protocols:
   - name: LodyNest Desktop
     schemes:
-      - lody
       - lodynest
 directories:
   buildResources: build

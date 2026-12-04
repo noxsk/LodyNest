@@ -138,7 +138,7 @@ function LodyNestServerSection() {
           label={t('settings.about.localMode', 'Local (no server)')}
           helper={t(
             'settings.about.localModeHelper',
-            'Run Lody locally on this device without connecting to a cloud hub.'
+            'Run LodyNest locally on this device without connecting to a cloud hub.'
           )}
         >
           <Button
