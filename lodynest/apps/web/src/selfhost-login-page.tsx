@@ -17,13 +17,13 @@ import { Input } from '@lody/ui/input';
 import { Field as UiField } from '@lody/ui/field';
 import { PasswordInput } from '@lody/ui/password-input';
 import { Spinner } from '@lody/ui/spinner';
-import { themeColors } from '@lody/components/style/theme-colors.stylex';
+import { themeColors } from '@/style/theme-colors.stylex';
 import {
   themeFontSize,
   themeFontWeight,
   themeLineHeight,
   themeSpace,
-} from '@lody/components/style/theme-scale.stylex';
+} from '@/style/theme-scale.stylex';
 import { LoginDitherVisual } from '@/components/login-dither-visual';
 import { LoginExpandingRow } from '@/components/login-view-slot';
 import { WindowDragStrip } from '@/ui/window-drag-region';

@@ -25,17 +25,35 @@ function systemdQuoteEnv(key: string, value: string): string {
 export interface ServerDaemonTemplateOptions {
   nodePath?: string;
   cliEntryPath: string;
+  standaloneBinary?: boolean;
   dataDir: string;
   enableDerp?: boolean;
   user?: string;
   logDir?: string;
 }
 
+function buildExecArgs(
+  cliEntryPath: string,
+  rest: string[],
+  options: { nodePath?: string; defaultNodePath: string; standaloneBinary?: boolean }
+): string[] {
+  if (options.standaloneBinary) {
+    return [cliEntryPath, ...rest];
+  }
+  const nodePath = options.nodePath ?? options.defaultNodePath;
+  return [nodePath, cliEntryPath, ...rest];
+}
+
 export function renderServerSystemdUnit(options: ServerDaemonTemplateOptions): string {
-  const nodePath = options.nodePath ?? '/usr/bin/node';
-  const args = [options.cliEntryPath, 'server', 'start', '--data-dir', options.dataDir];
-  if (options.enableDerp) args.push('--enable-derp');
-  const execStart = [nodePath, ...args].map((a) => (a.includes(' ') ? `"${a}"` : a)).join(' ');
+  const cmdArgs = ['server', 'start', '--data-dir', options.dataDir];
+  if (options.enableDerp) cmdArgs.push('--enable-derp');
+  const execStart = buildExecArgs(options.cliEntryPath, cmdArgs, {
+    nodePath: options.nodePath,
+    defaultNodePath: '/usr/bin/node',
+    standaloneBinary: options.standaloneBinary,
+  })
+    .map((a) => (a.includes(' ') ? `"${a}"` : a))
+    .join(' ');
 
   return `[Unit]
 Description=LodyNest Self-Hosted Cloud Hub for Lody
@@ -57,10 +75,14 @@ WantedBy=multi-user.target
 }
 
 export function renderServerLaunchdPlist(options: ServerDaemonTemplateOptions): string {
-  const nodePath = options.nodePath ?? process.execPath;
   const logDir = options.logDir ?? path.join(options.dataDir, 'logs');
-  const args = [nodePath, options.cliEntryPath, 'server', 'start', '--data-dir', options.dataDir];
-  if (options.enableDerp) args.push('--enable-derp');
+  const cmdArgs = ['server', 'start', '--data-dir', options.dataDir];
+  if (options.enableDerp) cmdArgs.push('--enable-derp');
+  const args = buildExecArgs(options.cliEntryPath, cmdArgs, {
+    nodePath: options.nodePath,
+    defaultNodePath: process.execPath,
+    standaloneBinary: options.standaloneBinary,
+  });
 
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -94,6 +116,7 @@ export interface ClientDaemonTemplateOptions {
   profile: CloudProfile;
   nodePath?: string;
   cliEntryPath: string;
+  standaloneBinary?: boolean;
   logDir?: string;
   headless?: boolean;
 }
@@ -104,14 +127,17 @@ export interface ClientDaemonTemplateOptions {
  * and headless browser suppression (`BROWSER=none`, `LODY_HEADLESS=1`).
  */
 export function renderClientDaemonSystemdUnit(options: ClientDaemonTemplateOptions): string {
-  const nodePath = options.nodePath ?? '/usr/bin/node';
   const envMap = buildUpstreamCliEnv(options.profile, {}, { headless: options.headless ?? true });
   const envLines = Object.entries(envMap)
     .filter(([, v]) => v !== undefined)
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([k, v]) => systemdQuoteEnv(k, v!));
 
-  const execStart = [nodePath, options.cliEntryPath, '--headless', 'daemon', 'start']
+  const execStart = buildExecArgs(options.cliEntryPath, ['--headless', 'daemon', 'start'], {
+    nodePath: options.nodePath,
+    defaultNodePath: '/usr/bin/node',
+    standaloneBinary: options.standaloneBinary,
+  })
     .map((a) => (a.includes(' ') ? `"${a}"` : a))
     .join(' ');
 
@@ -136,7 +162,6 @@ WantedBy=default.target
  * with full `NODE_EXTRA_CA_CERTS`, isolated `LODY_DATA_DIR`, and single-origin cloud URLs.
  */
 export function renderClientDaemonLaunchdPlist(options: ClientDaemonTemplateOptions): string {
-  const nodePath = options.nodePath ?? process.execPath;
   const logDir = options.logDir ?? path.join(path.dirname(options.profile.dataDir), 'logs');
   const envMap = buildUpstreamCliEnv(options.profile, {}, { headless: options.headless ?? true });
   const envXml = Object.entries(envMap)
@@ -146,6 +171,11 @@ export function renderClientDaemonLaunchdPlist(options: ClientDaemonTemplateOpti
     .join('\n');
 
   const label = `org.lodynest.client.${options.profile.id}`;
+  const programArgs = buildExecArgs(options.cliEntryPath, ['--headless', 'daemon', 'start'], {
+    nodePath: options.nodePath,
+    defaultNodePath: process.execPath,
+    standaloneBinary: options.standaloneBinary,
+  });
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -154,11 +184,7 @@ export function renderClientDaemonLaunchdPlist(options: ClientDaemonTemplateOpti
   <string>${escapeXml(label)}</string>
   <key>ProgramArguments</key>
   <array>
-    <string>${escapeXml(nodePath)}</string>
-    <string>${escapeXml(options.cliEntryPath)}</string>
-    <string>--headless</string>
-    <string>daemon</string>
-    <string>start</string>
+${programArgs.map((a) => `    <string>${escapeXml(a)}</string>`).join('\n')}
   </array>
   <key>EnvironmentVariables</key>
   <dict>
@@ -181,6 +207,7 @@ export interface LocalDaemonTemplateOptions {
   homeDir?: string;
   nodePath?: string;
   cliEntryPath: string;
+  standaloneBinary?: boolean;
   logDir?: string;
   headless?: boolean;
 }
@@ -190,7 +217,6 @@ export interface LocalDaemonTemplateOptions {
  * (requires no LodyNest cloud server and no display).
  */
 export function renderLocalDaemonSystemdUnit(options: LocalDaemonTemplateOptions): string {
-  const nodePath = options.nodePath ?? '/usr/bin/node';
   const envMap = buildLocalModeCliEnv({
     homeDir: options.homeDir,
     baseEnv: {},
@@ -201,7 +227,15 @@ export function renderLocalDaemonSystemdUnit(options: LocalDaemonTemplateOptions
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([k, v]) => systemdQuoteEnv(k, v!));
 
-  const execStart = [nodePath, options.cliEntryPath, '--local', '--headless', 'daemon', 'start']
+  const execStart = buildExecArgs(
+    options.cliEntryPath,
+    ['--local', '--headless', 'daemon', 'start'],
+    {
+      nodePath: options.nodePath,
+      defaultNodePath: '/usr/bin/node',
+      standaloneBinary: options.standaloneBinary,
+    }
+  )
     .map((a) => (a.includes(' ') ? `"${a}"` : a))
     .join(' ');
 
@@ -225,7 +259,6 @@ WantedBy=default.target
  * Generates a macOS LaunchAgent plist for a **serverless** Local Lody daemon.
  */
 export function renderLocalDaemonLaunchdPlist(options: LocalDaemonTemplateOptions): string {
-  const nodePath = options.nodePath ?? process.execPath;
   const localPaths = resolveLocalModePaths(options.homeDir);
   const logDir = options.logDir ?? path.join(localPaths.rootDir, 'logs');
   const envMap = buildLocalModeCliEnv({
@@ -239,6 +272,16 @@ export function renderLocalDaemonLaunchdPlist(options: LocalDaemonTemplateOption
     .map(([k, v]) => `    <key>${escapeXml(k)}</key>\n    <string>${escapeXml(v!)}</string>`)
     .join('\n');
 
+  const programArgs = buildExecArgs(
+    options.cliEntryPath,
+    ['--local', '--headless', 'daemon', 'start'],
+    {
+      nodePath: options.nodePath,
+      defaultNodePath: process.execPath,
+      standaloneBinary: options.standaloneBinary,
+    }
+  );
+
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -247,12 +290,7 @@ export function renderLocalDaemonLaunchdPlist(options: LocalDaemonTemplateOption
   <string>org.lodynest.client.local</string>
   <key>ProgramArguments</key>
   <array>
-    <string>${escapeXml(nodePath)}</string>
-    <string>${escapeXml(options.cliEntryPath)}</string>
-    <string>--local</string>
-    <string>--headless</string>
-    <string>daemon</string>
-    <string>start</string>
+${programArgs.map((a) => `    <string>${escapeXml(a)}</string>`).join('\n')}
   </array>
   <key>EnvironmentVariables</key>
   <dict>

@@ -1,0 +1,184 @@
+name: LodyNest CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lodynest-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  UPSTREAM_NODE_VERSION: '22.23.4'
+  SEA_NODE_VERSION: '26.13.0'
+  COREPACK_ENABLE_DOWNLOAD_PROMPT: '0'
+  NODE_OPTIONS: '--max-old-space-size=6144'
+
+jobs:
+  verify:
+    name: Contracts & Unit Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node ${{ env.SEA_NODE_VERSION }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.SEA_NODE_VERSION }}
+
+      - name: Verify upstream contracts & drift guards
+        working-directory: lodynest
+        run: npm run check:upstream-contracts
+
+      - name: Run LodyNest test suite
+        working-directory: lodynest
+        run: npm test
+
+      - name: Verify zero upstream file modifications (on PRs)
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "${{ github.event.pull_request.base.sha }}"
+          changed="$(git diff --name-only "${{ github.event.pull_request.base.sha }}" HEAD -- ':!lodynest/' ':!.github/workflows/lodynest-*')"
+          if [[ -n "$changed" ]]; then
+            echo "::warning::PR modifies files outside lodynest/ and .github/workflows/lodynest-*:"
+            echo "$changed"
+          fi
+
+  build-runnable-bundle:
+    name: Build Server + CLI + Web SPA + Desktop Stage
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Set up upstream workspace toolchain
+        uses: ./.github/actions/setup-workspace
+        with:
+          node-version: ${{ env.UPSTREAM_NODE_VERSION }}
+
+      - name: Install upstream workspace dependencies
+        env:
+          LODY_SKIP_ELECTRON_POSTINSTALL: '1'
+        run: pnpm install --frozen-lockfile --prefer-offline
+
+      - name: Compute CI version
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          base_ver="$(node -p "JSON.parse(require('node:fs').readFileSync('lodynest/package.json','utf8')).version")"
+          echo "version=${base_ver}-ci.${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+
+      - name: Build dual-mode upstream Lody CLI (cloud + local)
+        working-directory: lodynest
+        run: node scripts/build-upstream-cli.mjs --mode both
+
+      - name: Build LodyNest Web SPA
+        working-directory: lodynest
+        run: node scripts/build-web.mjs --out-dir web-dist --version "${{ steps.meta.outputs.version }}"
+
+      - name: Verify LodyNest Desktop main & preload staging
+        working-directory: lodynest
+        run: node apps/desktop/scripts/build-desktop.mjs --stage-only --version "${{ steps.meta.outputs.version }}" --web-dist web-dist
+
+      - name: Package runnable Server + CLI + Web SPA bundle (with smoke test)
+        working-directory: lodynest
+        run: |
+          node scripts/package-release.mjs \
+            --out-dir dist-release \
+            --version "${{ steps.meta.outputs.version }}" \
+            --web-dist web-dist \
+            --include-web-archive
+
+      - name: Verify upstream tree remains clean after out-of-tree build
+        shell: bash
+        run: |
+          set -euo pipefail
+          dirty="$(git status --porcelain --ignore-submodules=dirty -- ':!lodynest/')"
+          if [[ -n "$dirty" ]]; then
+            echo "Build polluted upstream repository paths:"
+            echo "$dirty"
+            exit 1
+          fi
+
+      - name: Upload runnable Server + CLI + Web SPA artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: lodynest-ci-server-cli
+          path: |
+            lodynest/dist-release/lodynest-server-cli-*
+            lodynest/dist-release/lodynest-web-spa-*
+            lodynest/dist-release/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload shared web-dist for SEA job
+        uses: actions/upload-artifact@v4
+        with:
+          name: lodynest-ci-web-dist
+          path: lodynest/web-dist
+          if-no-files-found: error
+          retention-days: 1
+
+  build-sea-linux:
+    name: Build Standalone Linux x64 SEA Binary
+    needs: [verify, build-runnable-bundle]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node ${{ env.SEA_NODE_VERSION }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.SEA_NODE_VERSION }}
+
+      - name: Download built Web SPA
+        uses: actions/download-artifact@v4
+        with:
+          name: lodynest-ci-web-dist
+          path: lodynest/web-dist
+
+      - name: Install esbuild bundler
+        shell: bash
+        run: npm install --no-save --prefix "$RUNNER_TEMP/sea-tools" esbuild@0.28.2
+
+      - name: Build & smoke-test standalone Linux x64 executable
+        working-directory: lodynest
+        env:
+          LODYNEST_ESBUILD_PATH: ${{ runner.temp }}/sea-tools/node_modules/esbuild/lib/main.js
+        run: |
+          base_ver="$(node -p "JSON.parse(require('node:fs').readFileSync('package.json','utf8')).version")"
+          node scripts/build-sea.mjs \
+            --out-dir dist-release/sea \
+            --version "${base_ver}-ci.${{ github.run_number }}" \
+            --web-dist web-dist \
+            --archive
+
+      - name: Upload standalone Linux x64 binary archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: lodynest-ci-sea-linux-x64
+          path: lodynest/dist-release/sea/lodynest-standalone-*
+          if-no-files-found: error
+          retention-days: 14

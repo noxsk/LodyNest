@@ -58,6 +58,20 @@ node packages/cli/bin/lodynest.mjs server tailscale sync-certs
 node packages/cli/bin/lodynest.mjs server derp config
 ```
 
+## CI & Runnable Release Artifacts (GitHub Actions)
+
+Dedicated zero-conflict workflows live in `.github/workflows/lodynest-ci.yml` and `.github/workflows/lodynest-release.yml` (upstream workflows are never modified).
+
+- **Continuous CI (`LodyNest CI`)**: Runs on every push to `main` and PR, verifies all 4 upstream contract guards + unit tests, builds the dual-mode upstream CLI (`cloud` + `local`), LodyNest Web SPA, Desktop staging, portable Server+CLI tarball, and standalone Linux x64 SEA binary, and uploads runnable artifacts.
+- **Full Multi-Platform Release (`LodyNest Release`)**: Triggered by pushing a `lodynest-v*` (or `v*`) tag or manually via **Actions → LodyNest Release → Run workflow**:
+  - `lodynest-server-cli-<ver>.tar.gz` / `.zip` — portable Server + Unified CLI + auto-detected `web-dist/` + `deploy/`
+  - `lodynest-standalone-<ver>-{linux,darwin,win32}-{x64,arm64}.{tar.gz,zip}` — zero-Node single-executable (Node 26 SEA) binaries bundled with `web-dist/`
+  - `lodynest-web-spa-<ver>.tar.gz` — standalone compiled Web SPA
+  - `LodyNest-<ver>-*.{dmg,zip,exe,AppImage,deb}` — LodyNest Multi-Server Desktop installers (macOS arm64/x64, Windows x64, Linux x64/arm64)
+  - `LodyOSS-<ver>-*.{dmg,zip,exe,AppImage,deb}` — full upstream Lody OSS native desktop installers
+  - `ghcr.io/<owner>/lodynest:<ver>` — multi-arch (`linux/amd64`, `linux/arm64`) single-container Docker image
+  - `SHA256SUMS.txt` — unified checksums across every published asset
+
 ## Upstream Sync & Verification
 
 ```bash

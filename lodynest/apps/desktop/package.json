@@ -3,8 +3,13 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "main": "src/main.ts",
+  "main": "dist-electron/main.mjs",
   "scripts": {
+    "build": "node scripts/build-desktop.mjs --stage-only",
+    "package": "node scripts/build-desktop.mjs",
+    "package:mac": "node scripts/build-desktop.mjs --mac",
+    "package:win": "node scripts/build-desktop.mjs --win --x64",
+    "package:linux": "node scripts/build-desktop.mjs --linux",
     "test": "node --test test/*.test.ts"
   },
   "dependencies": {
@@ -13,7 +18,7 @@
     "@lodynest/runtime-env-shim": "workspace:*"
   },
   "devDependencies": {
-    "electron": "^35.0.0",
+    "electron": "44.9.3",
     "vite": "^8.2.2"
   }
 }

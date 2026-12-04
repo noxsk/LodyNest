@@ -1,0 +1,61 @@
+appId: org.lodynest.desktop
+productName: LodyNest
+protocols:
+  - name: LodyNest Desktop
+    schemes:
+      - lody
+      - lodynest
+directories:
+  buildResources: build
+  output: ../dist-packages
+files:
+  - dist-electron/**
+  - package.json
+extraResources:
+  - from: web-dist
+    to: web-dist
+# Keep both underscore (macOS) and hyphenated (Windows/Linux) en-US locales
+# so Chromium on Windows never crashes on localized native UI controls.
+electronLanguages:
+  - en_US
+  - en-US
+mac:
+  icon: build/icon.icns
+  category: public.app-category.developer-tools
+  hardenedRuntime: false
+  gatekeeperAssess: false
+  notarize: false
+  target:
+    - dmg
+    - zip
+  artifactName: LodyNest-${version}-${arch}.${ext}
+dmg:
+  artifactName: LodyNest-${version}-${arch}.${ext}
+  writeUpdateInfo: false
+win:
+  icon: build/icon.ico
+  executableName: lodynest
+  target:
+    - nsis
+nsis:
+  artifactName: LodyNest-${version}-${arch}-setup.${ext}
+  shortcutName: LodyNest
+  uninstallDisplayName: LodyNest
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: always
+linux:
+  icon: build/icon.png
+  executableName: lodynest
+  category: Development
+  maintainer: LodyNest
+  target:
+    - AppImage
+    - deb
+appImage:
+  artifactName: LodyNest-${version}-${arch}.${ext}
+deb:
+  artifactName: LodyNest-${version}-${arch}.${ext}
+includePdb: false
+npmRebuild: false
+publish: null

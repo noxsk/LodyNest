@@ -7,11 +7,8 @@ import {
   type E2eeRecoveryHost,
 } from '@lody/components/components/settings/e2ee/recovery-host';
 import { convexClient } from '@lody/components/providers/convex-provider';
-import {
-  chooseRecoveryFile,
-  personalEntryRecovery,
-  recoveryWorkspacesPort,
-} from '@lody/client-e2ee';
+import { personalEntryRecovery } from '@lody/client-e2ee';
+import { chooseRecoveryFile, recoveryWorkspacesPort } from '@lody/client-e2ee/recovery-port';
 import { makeRecoveryWorkspaces } from '@lody/client-e2ee/recovery-workspaces';
 import type { E2eeWorkspaceRuntime } from '@lody/platform';
 import { authClient } from '../auth';

@@ -55,9 +55,166 @@ import {
   setClientMode,
 } from './profiles.ts';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const VENDOR_CLOUD_CLI_ENTRY = path.resolve(__dirname, '../vendor-cli/index.js');
-const VENDOR_LOCAL_CLI_ENTRY = path.resolve(__dirname, '../vendor-cli/local/index.js');
+declare const __LODYNEST_VERSION__: string | undefined;
+declare const __LODYNEST_GIT_SHA__: string | undefined;
+
+function detectSeaRuntime(): boolean {
+  try {
+    // In Node 24/26 SEA CJS builds, `process.mainModule` / `require('node:sea')` is available.
+    const sea =
+      typeof require === 'function'
+        ? (require('node:sea') as { isSea?: () => boolean })
+        : undefined;
+    return typeof sea?.isSea === 'function' ? sea.isSea() : false;
+  } catch {
+    return false;
+  }
+}
+
+function resolveCliSourceDir(): string {
+  // CJS bundle (e.g. Node 26 SEA) exposes `__dirname` or runs from `process.execPath`.
+  if (typeof __dirname === 'string' && __dirname.length > 0 && !detectSeaRuntime()) {
+    return __dirname;
+  }
+  try {
+    const metaUrl = import.meta?.url;
+    if (typeof metaUrl === 'string' && metaUrl.startsWith('file:')) {
+      return path.dirname(fileURLToPath(metaUrl));
+    }
+  } catch {
+    // Fall through to SEA executable directory.
+  }
+  return path.dirname(process.execPath);
+}
+
+const RUNNING_AS_SEA = detectSeaRuntime();
+const CLI_SOURCE_DIR = resolveCliSourceDir();
+
+function resolveDaemonInvocation(): { cliEntryPath: string; standaloneBinary: boolean } {
+  if (RUNNING_AS_SEA) {
+    return { cliEntryPath: process.execPath, standaloneBinary: true };
+  }
+  return {
+    cliEntryPath: path.resolve(CLI_SOURCE_DIR, '../bin/lodynest.mjs'),
+    standaloneBinary: false,
+  };
+}
+
+export function resolveDefaultWebDistDir(options: {
+  explicitDir?: string;
+  env?: NodeJS.ProcessEnv;
+  cliSourceDir?: string;
+  execDir?: string;
+} = {}): string | undefined {
+  const explicit = options.explicitDir?.trim();
+  if (explicit) return path.resolve(explicit);
+
+  const env = options.env ?? process.env;
+  const fromEnv = env.LODYNEST_WEB_DIST?.trim();
+  if (fromEnv) return path.resolve(fromEnv);
+
+  const cliDir = options.cliSourceDir ?? CLI_SOURCE_DIR;
+  const execDir = options.execDir ?? path.dirname(process.execPath);
+  const candidates = [
+    path.resolve(execDir, 'web-dist'),
+    path.resolve(execDir, '../web-dist'),
+    path.resolve(cliDir, '../../../web-dist'),
+    path.resolve(cliDir, '../../../apps/web/dist'),
+    path.resolve(cliDir, '../web-dist'),
+  ];
+
+  for (const dir of candidates) {
+    if (fs.existsSync(path.join(dir, 'index.html'))) {
+      return dir;
+    }
+  }
+  return undefined;
+}
+
+export function resolveVendorCliEntry(options: {
+  isCloud: boolean;
+  env?: NodeJS.ProcessEnv;
+  cliSourceDir?: string;
+  execDir?: string;
+}): string {
+  const env = options.env ?? process.env;
+  if (options.isCloud) {
+    const envPath = env.LODYNEST_UPSTREAM_CLI_ENTRY?.trim();
+    if (envPath) return envPath;
+  } else {
+    const envPath = env.LODYNEST_UPSTREAM_LOCAL_CLI_ENTRY?.trim();
+    if (envPath) return envPath;
+  }
+
+  const cliDir = options.cliSourceDir ?? CLI_SOURCE_DIR;
+  const execDir = options.execDir ?? path.dirname(process.execPath);
+  const relCandidates = options.isCloud
+    ? [
+        path.resolve(cliDir, '../vendor-cli/index.js'),
+        path.resolve(execDir, 'vendor-cli/index.js'),
+        path.resolve(execDir, '../vendor-cli/index.js'),
+      ]
+    : [
+        path.resolve(cliDir, '../vendor-cli/local/index.js'),
+        path.resolve(execDir, 'vendor-cli/local/index.js'),
+        path.resolve(execDir, '../vendor-cli/local/index.js'),
+        path.resolve(cliDir, '../vendor-cli/index.js'),
+        path.resolve(execDir, 'vendor-cli/index.js'),
+      ];
+
+  for (const candidate of relCandidates) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return relCandidates[0]!;
+}
+
+export function resolveCliVersion(): string {
+  if (typeof __LODYNEST_VERSION__ === 'string' && __LODYNEST_VERSION__.length > 0) {
+    const sha =
+      typeof __LODYNEST_GIT_SHA__ === 'string' && __LODYNEST_GIT_SHA__.length > 0
+        ? ` (${__LODYNEST_GIT_SHA__})`
+        : '';
+    return `${__LODYNEST_VERSION__}${sha}`;
+  }
+  const execDir = path.dirname(process.execPath);
+  const infoCandidates = [
+    path.resolve(CLI_SOURCE_DIR, '../../../BUILD_INFO.json'),
+    path.resolve(execDir, 'BUILD_INFO.json'),
+    path.resolve(execDir, '../BUILD_INFO.json'),
+  ];
+  for (const file of infoCandidates) {
+    if (fs.existsSync(file)) {
+      try {
+        const info = JSON.parse(fs.readFileSync(file, 'utf8')) as {
+          version?: string;
+          gitSha?: string;
+        };
+        if (info.version) {
+          return info.gitSha ? `${info.version} (${info.gitSha})` : info.version;
+        }
+      } catch {
+        // Ignore malformed metadata
+      }
+    }
+  }
+  const pkgCandidates = [
+    path.resolve(CLI_SOURCE_DIR, '../../../package.json'),
+    path.resolve(CLI_SOURCE_DIR, '../package.json'),
+  ];
+  for (const file of pkgCandidates) {
+    if (fs.existsSync(file)) {
+      try {
+        const pkg = JSON.parse(fs.readFileSync(file, 'utf8')) as { version?: string };
+        if (pkg.version) return pkg.version;
+      } catch {
+        // Ignore malformed package.json
+      }
+    }
+  }
+  return '0.1.0';
+}
 
 function parseFlags(args: readonly string[]): {
   flags: Record<string, string | boolean>;
@@ -264,11 +421,12 @@ async function handleServerCommand(args: readonly string[]): Promise<void> {
     const platform =
       getStringFlag(dFlags, 'platform') ?? (process.platform === 'darwin' ? 'launchd' : 'systemd');
     const state = loadServerState(getStringFlag(dFlags, 'data-dir'));
-    const cliEntryPath = path.resolve(__dirname, '../bin/lodynest.mjs');
+    const { cliEntryPath, standaloneBinary } = resolveDaemonInvocation();
     if (platform === 'launchd') {
       console.log(
         renderServerLaunchdPlist({
           cliEntryPath,
+          standaloneBinary,
           dataDir: state.paths.root,
           enableDerp: dFlags['enable-derp'] === true,
         })
@@ -277,6 +435,7 @@ async function handleServerCommand(args: readonly string[]): Promise<void> {
       console.log(
         renderServerSystemdUnit({
           cliEntryPath,
+          standaloneBinary,
           dataDir: state.paths.root,
           enableDerp: dFlags['enable-derp'] === true,
           user: getStringFlag(dFlags, 'user'),
@@ -290,7 +449,9 @@ async function handleServerCommand(args: readonly string[]): Promise<void> {
     const syncRes = syncTailscaleLeafCert({ dataDir });
     const state = loadServerState(dataDir);
     const overridePort = getStringFlag(flags, 'port');
-    const webDistDir = getStringFlag(flags, 'web-dist');
+    const webDistDir = resolveDefaultWebDistDir({
+      explicitDir: getStringFlag(flags, 'web-dist'),
+    });
     const supervisor = new ManagedProcessSupervisor();
 
     const convexBinary = resolveConvexBackendBinaryPath(state.paths);
@@ -359,6 +520,11 @@ async function handleServerCommand(args: readonly string[]): Promise<void> {
     console.log(`  Root CA SPKI:  ${state.caFingerprint.humanCode}`);
     console.log(`  Streams DB:    ${streamsDbPath}`);
     console.log(`  Blobs Dir:     ${state.paths.blobsDataDir}`);
+    if (webDistDir) {
+      console.log(`  Web SPA:       ${webDistDir}`);
+    } else {
+      console.log('  Web SPA:       not bundled (pass --web-dist <dir> or build web-dist/)');
+    }
     if (syncRes.renewed) {
       console.log(`  Tailscale SAN: ${syncRes.reason}`);
     }
@@ -550,7 +716,7 @@ async function handleCloudCommand(args: readonly string[]): Promise<void> {
     const platform =
       (getStringFlag(dFlags, 'platform') as 'systemd' | 'launchd' | undefined) ??
       (process.platform === 'darwin' ? 'launchd' : 'systemd');
-    const cliEntryPath = path.resolve(__dirname, '../bin/lodynest.mjs');
+    const { cliEntryPath, standaloneBinary } = resolveDaemonInvocation();
     const headless = dFlags.headless === true ? true : true;
 
     let content: string;
@@ -558,8 +724,18 @@ async function handleCloudCommand(args: readonly string[]): Promise<void> {
     if (active) {
       content =
         platform === 'launchd'
-          ? renderClientDaemonLaunchdPlist({ profile: active, cliEntryPath, headless })
-          : renderClientDaemonSystemdUnit({ profile: active, cliEntryPath, headless });
+          ? renderClientDaemonLaunchdPlist({
+              profile: active,
+              cliEntryPath,
+              standaloneBinary,
+              headless,
+            })
+          : renderClientDaemonSystemdUnit({
+              profile: active,
+              cliEntryPath,
+              standaloneBinary,
+              headless,
+            });
       filename =
         platform === 'launchd'
           ? `org.lodynest.client.${active.id}.plist`
@@ -567,8 +743,18 @@ async function handleCloudCommand(args: readonly string[]): Promise<void> {
     } else {
       content =
         platform === 'launchd'
-          ? renderLocalDaemonLaunchdPlist({ homeDir: dHome, cliEntryPath, headless })
-          : renderLocalDaemonSystemdUnit({ homeDir: dHome, cliEntryPath, headless });
+          ? renderLocalDaemonLaunchdPlist({
+              homeDir: dHome,
+              cliEntryPath,
+              standaloneBinary,
+              headless,
+            })
+          : renderLocalDaemonSystemdUnit({
+              homeDir: dHome,
+              cliEntryPath,
+              standaloneBinary,
+              headless,
+            });
       filename =
         platform === 'launchd' ? 'org.lodynest.client.local.plist' : 'lodynest-client-local.service';
     }
@@ -621,15 +807,12 @@ async function forwardToUpstreamCli(
     }
   }
 
-  const upstreamEntry = isCloud
-    ? process.env.LODYNEST_UPSTREAM_CLI_ENTRY?.trim() || VENDOR_CLOUD_CLI_ENTRY
-    : process.env.LODYNEST_UPSTREAM_LOCAL_CLI_ENTRY?.trim() ||
-      (fs.existsSync(VENDOR_LOCAL_CLI_ENTRY) ? VENDOR_LOCAL_CLI_ENTRY : VENDOR_CLOUD_CLI_ENTRY);
+  const upstreamEntry = resolveVendorCliEntry({ isCloud });
 
   let cmd: string;
   let spawnArgs: string[];
   if (fs.existsSync(upstreamEntry)) {
-    cmd = process.execPath;
+    cmd = RUNNING_AS_SEA ? 'node' : process.execPath;
     spawnArgs = [upstreamEntry, ...forwardedArgs];
   } else if (!isCloud) {
     // Serverless local fallback: allow delegating directly to globally installed `lody` binary
@@ -661,6 +844,11 @@ async function forwardToUpstreamCli(
 }
 
 export async function runCli(argv: readonly string[]): Promise<void> {
+  if (argv[0] === '--version' || argv[0] === '-v' || argv[0] === 'version') {
+    console.log(`lodynest ${resolveCliVersion()}`);
+    return;
+  }
+
   if (argv.length === 0 || argv[0] === '--help' || argv[0] === '-h' || argv[0] === 'help') {
     printHelp();
     return;

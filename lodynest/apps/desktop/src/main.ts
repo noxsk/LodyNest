@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { app, BrowserWindow, ipcMain, Menu, session, shell } from 'electron';
@@ -7,6 +8,7 @@ import {
   removeProfile,
   setClientMode,
 } from '../../../packages/cli/src/profiles.ts';
+import { renderRuntimeEnvScript } from '../../../packages/runtime-env-shim/src/index.ts';
 import {
   getDesktopConnectionStateSnapshot,
   resolveDesktopLaunchContext,
@@ -15,7 +17,137 @@ import {
 } from './profile-bridge.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const LOCAL_RENDERER_INDEX = path.resolve(__dirname, '../../web/dist/index.html');
+
+const STATIC_MIME_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.cjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.ico': 'image/x-icon',
+  '.wasm': 'application/wasm',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+};
+
+function resolvePreloadScript(): string {
+  const candidates = [
+    path.join(__dirname, 'preload.cjs'),
+    path.join(__dirname, 'preload.js'),
+    path.join(__dirname, 'preload.ts'),
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return candidates[0]!;
+}
+
+function resolveLocalWebDistDir(): string | undefined {
+  const resourcesPath =
+    typeof process.resourcesPath === 'string' && process.resourcesPath.length > 0
+      ? process.resourcesPath
+      : undefined;
+  const candidates = [
+    resourcesPath ? path.join(resourcesPath, 'web-dist') : undefined,
+    path.resolve(__dirname, 'web-dist'),
+    path.resolve(__dirname, '../web-dist'),
+    path.resolve(__dirname, '../../../web-dist'),
+    path.resolve(__dirname, '../../web/dist'),
+  ].filter((dir): dir is string => Boolean(dir));
+
+  for (const dir of candidates) {
+    if (fs.existsSync(path.join(dir, 'index.html'))) {
+      return dir;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Serves the bundled Web SPA over an ephemeral loopback origin (`http://127.0.0.1:<port>`)
+ * in serverless Local mode so `/runtime-env.js`, `/assets/*`, `/emojibase/*`, and
+ * SPA deep routes (`/local/settings/about`) work identically to HTTPS Cloud mode.
+ */
+async function startLocalRendererServer(
+  webDistDir: string
+): Promise<{ origin: string; close: () => Promise<void> }> {
+  const resolvedRoot = path.resolve(webDistDir);
+  const indexHtmlPath = path.join(resolvedRoot, 'index.html');
+  let boundOrigin = 'http://127.0.0.1';
+
+  const server = http.createServer((req, res) => {
+    const urlPath = decodeURIComponent((req.url ?? '/').split('?')[0] || '/');
+    if (urlPath === '/runtime-env.js') {
+      const script = renderRuntimeEnvScript({
+        VITE_LODY_PLATFORM: 'local',
+        VITE_SITE_URL: boundOrigin,
+        VITE_SERVER_URL: boundOrigin,
+        VITE_CONVEX_DEPLOY_URL: boundOrigin,
+        VITE_CONVEX_SITE_URL: boundOrigin,
+        VITE_SESSION_SHARE_ORIGIN: boundOrigin,
+        VITE_LODY_ENV: 'local',
+        VITE_LORO_STREAMS_WS_ENABLED: '0',
+      });
+      res.writeHead(200, {
+        'content-type': 'application/javascript; charset=utf-8',
+        'cache-control': 'no-store',
+      });
+      res.end(script);
+      return;
+    }
+
+    const relativePath = urlPath.replace(/^\/+/, '');
+    const candidatePath = path.resolve(resolvedRoot, relativePath);
+    const isInsideRoot =
+      candidatePath === resolvedRoot || candidatePath.startsWith(`${resolvedRoot}${path.sep}`);
+
+    if (isInsideRoot && relativePath.length > 0 && fs.existsSync(candidatePath)) {
+      const stat = fs.statSync(candidatePath);
+      if (stat.isFile()) {
+        const ext = path.extname(candidatePath).toLowerCase();
+        res.writeHead(200, {
+          'content-type': STATIC_MIME_TYPES[ext] ?? 'application/octet-stream',
+          'cache-control': relativePath.startsWith('assets/')
+            ? 'public, max-age=31536000, immutable'
+            : 'no-cache',
+        });
+        fs.createReadStream(candidatePath).pipe(res);
+        return;
+      }
+    }
+
+    // SPA fallback for client-side routes (e.g. `/local/settings/about`)
+    res.writeHead(200, {
+      'content-type': 'text/html; charset=utf-8',
+      'cache-control': 'no-cache',
+    });
+    fs.createReadStream(indexHtmlPath).pipe(res);
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => resolve());
+  });
+
+  const addr = server.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+  boundOrigin = `http://127.0.0.1:${port}`;
+
+  return {
+    origin: boundOrigin,
+    close: () =>
+      new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      }),
+  };
+}
 
 function parseCliArg(flag: string): string | undefined {
   const idx = process.argv.indexOf(flag);
@@ -40,6 +172,7 @@ app.setPath('userData', launchContext.electronUserDataDir);
 Object.assign(process.env, launchContext.runtimeEnv);
 
 let mainWindow: BrowserWindow | null = null;
+let localRendererServer: { origin: string; close: () => Promise<void> } | null = null;
 
 function relaunchIntoTarget(target: { mode: 'local' } | { mode: 'cloud'; profileId: string }): void {
   const cleanedArgs = process.argv
@@ -165,7 +298,7 @@ function installNativeMenu(): void {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
-function createMainWindow(): BrowserWindow {
+async function createMainWindow(): Promise<BrowserWindow> {
   // Enforce SPKI-pinned Private Root CA trust strictly when in Cloud mode
   if (launchContext.mode === 'cloud') {
     session.defaultSession.setCertificateVerifyProc((request, callback) => {
@@ -179,6 +312,20 @@ function createMainWindow(): BrowserWindow {
     });
   }
 
+  let localOrigin = launchContext.mode === 'local' ? launchContext.targetOrigin : undefined;
+  if (launchContext.mode === 'local' && !localOrigin) {
+    const webDistDir = resolveLocalWebDistDir();
+    if (webDistDir) {
+      if (!localRendererServer) {
+        localRendererServer = await startLocalRendererServer(webDistDir);
+      }
+      localOrigin = localRendererServer.origin;
+    }
+  }
+
+  const allowedOrigin =
+    launchContext.mode === 'cloud' ? launchContext.targetOrigin : localOrigin;
+
   const win = new BrowserWindow({
     width: 1400,
     height: 900,
@@ -186,7 +333,7 @@ function createMainWindow(): BrowserWindow {
     title:
       launchContext.mode === 'cloud' ? `Lody — ${launchContext.profile.name}` : 'Lody',
     webPreferences: {
-      preload: path.join(__dirname, 'preload.ts'),
+      preload: resolvePreloadScript(),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
@@ -194,8 +341,7 @@ function createMainWindow(): BrowserWindow {
   });
 
   win.webContents.setWindowOpenHandler(({ url }) => {
-    const allowedPrefix = launchContext.targetOrigin;
-    if (!allowedPrefix || !url.startsWith(allowedPrefix)) {
+    if (!allowedOrigin || !url.startsWith(allowedOrigin)) {
       void shell.openExternal(url);
       return { action: 'deny' };
     }
@@ -204,16 +350,14 @@ function createMainWindow(): BrowserWindow {
 
   if (launchContext.mode === 'cloud') {
     void win.loadURL(launchContext.targetOrigin);
-  } else if (launchContext.targetOrigin) {
-    void win.loadURL(launchContext.targetOrigin);
-  } else if (fs.existsSync(LOCAL_RENDERER_INDEX)) {
-    void win.loadFile(LOCAL_RENDERER_INDEX);
+  } else if (localOrigin) {
+    void win.loadURL(localOrigin);
   } else {
     // Graceful minimal fallback only if local renderer dist hasn't been built yet
     void win.loadURL(
       `data:text/html;charset=utf-8,${encodeURIComponent(
         '<!doctype html><html><body style="font-family:system-ui,-apple-system,sans-serif;padding:40px;color:#888;background:#111">' +
-          '<p>Local renderer bundle not built yet. Run <code>pnpm --filter @lodynest/web build</code> or connect a server via CLI: <code>lodynest cloud connect &lt;uri&gt;</code>.</p></body></html>'
+          '<p>Local renderer bundle not built yet. Run <code>npm run build:web</code> or connect a server via menu (Lody &rarr; Server) or CLI: <code>lodynest cloud connect &lt;uri&gt;</code>.</p></body></html>'
       )}`
     );
   }
@@ -222,16 +366,23 @@ function createMainWindow(): BrowserWindow {
   return win;
 }
 
-void app.whenReady().then(() => {
+void app.whenReady().then(async () => {
   registerIpcHandlers();
   installNativeMenu();
-  createMainWindow();
+  await createMainWindow();
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
-      createMainWindow();
+      void createMainWindow();
     }
   });
+});
+
+app.on('will-quit', () => {
+  if (localRendererServer) {
+    void localRendererServer.close();
+    localRendererServer = null;
+  }
 });
 
 app.on('window-all-closed', () => {

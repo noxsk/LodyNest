@@ -18,6 +18,10 @@
     "check:cloud-api-conformance": "node scripts/check-cloud-api-conformance.mjs",
     "check:upstream-contracts": "node scripts/check-vite-env-inventory.mjs && node scripts/check-http-endpoints-drift.mjs && node scripts/check-upstream-patches.mjs && node scripts/check-cloud-api-conformance.mjs",
     "build:upstream-cli": "node scripts/build-upstream-cli.mjs",
+    "build:web": "node scripts/build-web.mjs",
+    "build:desktop": "node apps/desktop/scripts/build-desktop.mjs",
+    "build:sea": "node scripts/build-sea.mjs",
+    "package:release": "node scripts/package-release.mjs",
     "test": "node --test packages/*/test/*.test.ts apps/*/test/*.test.ts",
     "lodynest": "node packages/cli/bin/lodynest.mjs"
   }

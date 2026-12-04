@@ -1,0 +1,567 @@
+name: LodyNest Release
+
+on:
+  push:
+    tags:
+      - 'lodynest-v*'
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release semver (leave empty to auto-generate from lodynest/package.json)'
+        required: false
+        type: string
+      publish_release:
+        description: 'Create/update a GitHub Release with all built artifacts'
+        required: false
+        default: false
+        type: boolean
+      publish_docker:
+        description: 'Build & push multi-arch Docker image to GHCR'
+        required: false
+        default: true
+        type: boolean
+      build_sea:
+        description: 'Build standalone zero-Node SEA binaries (Linux/macOS/Windows)'
+        required: false
+        default: true
+        type: boolean
+      build_lodynest_desktop:
+        description: 'Build LodyNest Multi-Server Desktop installers (macOS/Windows/Linux)'
+        required: false
+        default: true
+        type: boolean
+      build_upstream_oss_desktop:
+        description: 'Build full upstream Lody OSS Desktop installers (macOS/Windows/Linux)'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lodynest-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_NODE_VERSION: '22.23.4'
+  SEA_NODE_VERSION: '26.13.0'
+  COREPACK_ENABLE_DOWNLOAD_PROMPT: '0'
+  NODE_OPTIONS: '--max-old-space-size=6144'
+
+jobs:
+  prepare:
+    name: Validate & Resolve Release Metadata
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      should_publish_release: ${{ steps.meta.outputs.should_publish_release }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node ${{ env.SEA_NODE_VERSION }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.SEA_NODE_VERSION }}
+
+      - name: Run contract checks & tests
+        working-directory: lodynest
+        run: |
+          npm run check:upstream-contracts
+          npm test
+
+      - name: Resolve release version & tag
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
+        run: |
+          set -euo pipefail
+          pkg_version="$(node -p "JSON.parse(require('node:fs').readFileSync('lodynest/package.json','utf8')).version")"
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            release_tag="$REF_NAME"
+            version="${release_tag#lodynest-}"
+            version="${version#v}"
+            should_publish="true"
+          else
+            raw_ver="${INPUT_VERSION:-${pkg_version}-build.${GITHUB_RUN_NUMBER}}"
+            version="${raw_ver#lodynest-}"
+            version="${version#v}"
+            release_tag="lodynest-v${version}"
+            should_publish="${INPUT_PUBLISH_RELEASE}"
+          fi
+
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid semver version: ${version}"
+            exit 1
+          fi
+
+          is_prerelease="false"
+          if [[ "$version" == *-* ]]; then
+            is_prerelease="true"
+          fi
+
+          {
+            echo "version=${version}"
+            echo "release_tag=${release_tag}"
+            echo "should_publish_release=${should_publish}"
+            echo "is_prerelease=${is_prerelease}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Resolved release: version=${version} tag=${release_tag} publish=${should_publish} prerelease=${is_prerelease}"
+
+  build-server-cli-web:
+    name: Build Server + Unified CLI + Web SPA
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Set up upstream workspace toolchain
+        uses: ./.github/actions/setup-workspace
+        with:
+          node-version: ${{ env.UPSTREAM_NODE_VERSION }}
+
+      - name: Install upstream workspace dependencies
+        env:
+          LODY_SKIP_ELECTRON_POSTINSTALL: '1'
+        run: pnpm install --frozen-lockfile --prefer-offline
+
+      - name: Build dual-mode upstream Lody CLI (cloud + local)
+        working-directory: lodynest
+        run: node scripts/build-upstream-cli.mjs --mode both
+
+      - name: Build LodyNest Web SPA
+        working-directory: lodynest
+        run: node scripts/build-web.mjs --out-dir web-dist --version "${{ needs.prepare.outputs.version }}"
+
+      - name: Package portable Server + CLI + Web SPA bundles
+        working-directory: lodynest
+        run: |
+          node scripts/package-release.mjs \
+            --out-dir dist-release \
+            --version "${{ needs.prepare.outputs.version }}" \
+            --web-dist web-dist \
+            --include-web-archive
+
+      - name: Upload Server + CLI + Web SPA release archives
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-server-cli-web
+          path: |
+            lodynest/dist-release/lodynest-server-cli-*.tar.gz
+            lodynest/dist-release/lodynest-server-cli-*.zip
+            lodynest/dist-release/lodynest-web-spa-*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload shared web-dist for SEA, Desktop & Docker jobs
+        uses: actions/upload-artifact@v4
+        with:
+          name: shared-web-dist
+          path: lodynest/web-dist
+          if-no-files-found: error
+          retention-days: 2
+
+      - name: Upload shared vendor-cli for Docker job
+        uses: actions/upload-artifact@v4
+        with:
+          name: shared-vendor-cli
+          path: lodynest/packages/cli/vendor-cli
+          if-no-files-found: error
+          retention-days: 2
+
+  build-sea:
+    name: Build Standalone SEA (${{ matrix.platform }})
+    needs: [prepare, build-server-cli-web]
+    if: github.event_name == 'push' || inputs.build_sea
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            os: ubuntu-latest
+          - platform: linux-arm64
+            os: ubuntu-24.04-arm
+          - platform: darwin-arm64
+            os: macos-15
+          - platform: darwin-x64
+            os: macos-15-intel
+          - platform: win32-x64
+            os: windows-2022
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node ${{ env.SEA_NODE_VERSION }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.SEA_NODE_VERSION }}
+
+      - name: Download shared Web SPA
+        uses: actions/download-artifact@v4
+        with:
+          name: shared-web-dist
+          path: lodynest/web-dist
+
+      - name: Install esbuild bundler
+        run: npm install --no-save --prefix "$RUNNER_TEMP/sea-tools" esbuild@0.28.2
+
+      - name: Build & smoke-test standalone SEA archive (${{ matrix.platform }})
+        working-directory: lodynest
+        env:
+          LODYNEST_ESBUILD_PATH: ${{ runner.temp }}/sea-tools/node_modules/esbuild/lib/main.js
+        run: |
+          node scripts/build-sea.mjs \
+            --out-dir dist-release/sea \
+            --version "${{ needs.prepare.outputs.version }}" \
+            --web-dist web-dist \
+            --archive
+
+      - name: Upload standalone SEA archive (${{ matrix.platform }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-sea-${{ matrix.platform }}
+          path: |
+            lodynest/dist-release/sea/lodynest-standalone-*.tar.gz
+            lodynest/dist-release/sea/lodynest-standalone-*.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  build-lodynest-desktop:
+    name: Build LodyNest Desktop (${{ matrix.target }})
+    needs: [prepare, build-server-cli-web]
+    if: github.event_name == 'push' || inputs.build_lodynest_desktop
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: mac-arm64
+            os: macos-15
+            args: '--mac --arm64'
+          - target: mac-x64
+            os: macos-15-intel
+            args: '--mac --x64'
+          - target: win-x64
+            os: windows-2022
+            args: '--win --x64'
+          - target: linux-x64
+            os: ubuntu-latest
+            args: '--linux --x64'
+          - target: linux-arm64
+            os: ubuntu-24.04-arm
+            args: '--linux --arm64'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node ${{ env.UPSTREAM_NODE_VERSION }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.UPSTREAM_NODE_VERSION }}
+
+      - name: Download shared Web SPA
+        uses: actions/download-artifact@v4
+        with:
+          name: shared-web-dist
+          path: lodynest/web-dist
+
+      - name: Install esbuild & electron-builder
+        run: npm install --no-save --prefix "$RUNNER_TEMP/desktop-tools" esbuild@0.28.2 electron-builder@26.15.3
+
+      - name: Build & package LodyNest Desktop (${{ matrix.target }})
+        working-directory: lodynest
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+          LODYNEST_ESBUILD_PATH: ${{ runner.temp }}/desktop-tools/node_modules/esbuild/lib/main.js
+          LODYNEST_ELECTRON_BUILDER_CLI: ${{ runner.temp }}/desktop-tools/node_modules/electron-builder/cli.js
+        run: |
+          node apps/desktop/scripts/build-desktop.mjs \
+            --version "${{ needs.prepare.outputs.version }}" \
+            --web-dist web-dist \
+            --out-dir apps/desktop/dist-packages \
+            ${{ matrix.args }}
+
+      - name: Collect LodyNest Desktop installers
+        run: |
+          set -euo pipefail
+          mkdir -p collected-desktop
+          find lodynest/apps/desktop/dist-packages -maxdepth 1 -type f \
+            \( -name '*.dmg' -o -name '*.zip' -o -name '*.exe' -o -name '*.AppImage' -o -name '*.deb' \) \
+            -exec cp {} collected-desktop/ \;
+          ls -lh collected-desktop/
+
+      - name: Upload LodyNest Desktop installers (${{ matrix.target }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-lodynest-desktop-${{ matrix.target }}
+          path: collected-desktop/*
+          if-no-files-found: error
+          retention-days: 7
+
+  build-upstream-oss-desktop:
+    name: Build Upstream Lody OSS Desktop (${{ matrix.target }})
+    needs: prepare
+    if: github.event_name == 'push' || inputs.build_upstream_oss_desktop
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: mac-arm64
+            os: macos-15
+            package_args: '--mac --arm64'
+          - target: mac-x64
+            os: macos-15-intel
+            package_args: '--mac --x64'
+          - target: win-x64
+            os: windows-2022
+            package_args: '--win --x64'
+          - target: linux-x64
+            os: ubuntu-latest
+            package_args: '--linux AppImage deb --x64'
+          - target: linux-arm64
+            os: ubuntu-24.04-arm
+            package_args: '--linux AppImage deb --arm64'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      VITE_LODY_PLATFORM: local
+      LODY_PLATFORM: local
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      npm_config_msvs_version: ${{ startsWith(matrix.target, 'win') && '2022' || '' }}
+      npm_config_package_import_method: ${{ startsWith(matrix.target, 'win') && 'copy' || 'auto' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Set up upstream workspace toolchain
+        uses: ./.github/actions/setup-workspace
+        with:
+          node-version: ${{ env.UPSTREAM_NODE_VERSION }}
+
+      - name: Install upstream workspace dependencies
+        run: pnpm install --frozen-lockfile --prefer-offline
+
+      - name: Build upstream Lody OSS Electron app
+        run: pnpm --dir apps/electron build
+
+      - name: Package upstream Lody OSS Desktop (${{ matrix.target }})
+        run: |
+          pnpm --dir apps/electron run package -- \
+            --version="${{ needs.prepare.outputs.version }}" \
+            ${{ matrix.package_args }} \
+            --publish never
+
+      - name: Collect Lody OSS Desktop installers
+        run: |
+          set -euo pipefail
+          mkdir -p collected-oss-desktop
+          find apps/electron/dist -maxdepth 1 -type f \
+            \( -name '*.dmg' -o -name '*.zip' -o -name '*.exe' -o -name '*.AppImage' -o -name '*.deb' \) \
+            -exec cp {} collected-oss-desktop/ \;
+          ls -lh collected-oss-desktop/
+
+      - name: Upload Lody OSS Desktop installers (${{ matrix.target }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-lody-oss-desktop-${{ matrix.target }}
+          path: collected-oss-desktop/*
+          if-no-files-found: error
+          retention-days: 7
+
+  docker:
+    name: Build & Push Multi-Arch Docker Image
+    needs: [prepare, build-server-cli-web]
+    if: github.event_name == 'push' || inputs.publish_docker
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download shared Web SPA
+        uses: actions/download-artifact@v4
+        with:
+          name: shared-web-dist
+          path: lodynest/web-dist
+
+      - name: Download shared vendor-cli
+        uses: actions/download-artifact@v4
+        with:
+          name: shared-vendor-cli
+          path: lodynest/packages/cli/vendor-cli
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve Docker image tags
+        id: docker_meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          owner_lc="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          image="ghcr.io/${owner_lc}/lodynest"
+          version="${{ needs.prepare.outputs.version }}"
+          tags="${image}:${version}"
+          if [[ "${{ needs.prepare.outputs.is_prerelease }}" != "true" ]]; then
+            tags="${tags},${image}:latest"
+          fi
+          echo "image=${image}" >> "$GITHUB_OUTPUT"
+          echo "tags=${tags}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push multi-arch Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./lodynest
+          file: ./lodynest/deploy/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.docker_meta.outputs.tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+  publish-release:
+    name: Assemble Checksums & Publish GitHub Release
+    needs:
+      - prepare
+      - build-server-cli-web
+      - build-sea
+      - build-lodynest-desktop
+      - build-upstream-oss-desktop
+      - docker
+    if: >-
+      !cancelled() &&
+      needs.prepare.result == 'success' &&
+      needs.build-server-cli-web.result == 'success' &&
+      needs.build-sea.result != 'failure' &&
+      needs.build-lodynest-desktop.result != 'failure' &&
+      needs.build-upstream-oss-desktop.result != 'failure' &&
+      needs.docker.result != 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: final-release-assets
+          merge-multiple: true
+
+      - name: Generate unified SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd final-release-assets
+          rm -f SHA256SUMS.txt
+          sha256sum * > SHA256SUMS.txt
+          echo "=== Release Assets ==="
+          ls -lh
+          echo "=== SHA256SUMS.txt ==="
+          cat SHA256SUMS.txt
+
+      - name: Upload consolidated workflow release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: lodynest-release-bundle-${{ needs.prepare.outputs.version }}
+          path: final-release-assets/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish or update GitHub Release
+        if: needs.prepare.outputs.should_publish_release == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          owner_lc="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          notes_file="$RUNNER_TEMP/release-notes.md"
+          cat > "$notes_file" <<EOF
+          ## LodyNest v${RELEASE_VERSION}
+
+          ### Included Runnable Artifacts
+          - **Server + Unified CLI + Web SPA (Portable)**: \`lodynest-server-cli-${RELEASE_VERSION}.tar.gz\` / \`.zip\`
+          - **Standalone Zero-Node SEA Binaries**: \`lodynest-standalone-${RELEASE_VERSION}-{linux,darwin,win32}-{x64,arm64}.{tar.gz,zip}\`
+          - **Standalone Web SPA**: \`lodynest-web-spa-${RELEASE_VERSION}.tar.gz\`
+          - **LodyNest Multi-Server Desktop Installers**: \`LodyNest-${RELEASE_VERSION}-*.{dmg,zip,exe,AppImage,deb}\`
+          - **Upstream Lody OSS Desktop Installers**: \`LodyOSS-${RELEASE_VERSION}-*.{dmg,zip,exe,AppImage,deb}\`
+          - **Multi-Arch Docker Image**: \`docker pull ghcr.io/${owner_lc}/lodynest:${RELEASE_VERSION}\`
+          - **Checksums**: \`SHA256SUMS.txt\`
+
+          > Unsigned macOS/Windows desktop builds: on macOS first launch, clear quarantine with \`xattr -dr com.apple.quarantine /Applications/LodyNest.app\` if prompted by Gatekeeper.
+          EOF
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "Release ${RELEASE_TAG} already exists; uploading runnable assets with --clobber..."
+            gh release upload "$RELEASE_TAG" final-release-assets/* --clobber
+          else
+            extra_flags=()
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
+              extra_flags+=(--prerelease)
+            fi
+            gh release create "$RELEASE_TAG" final-release-assets/* \
+              --target "${{ github.sha }}" \
+              --title "LodyNest v${RELEASE_VERSION}" \
+              --notes-file "$notes_file" \
+              --generate-notes \
+              "${extra_flags[@]}"
+          fi
