@@ -876,6 +876,13 @@ test('selfhost-native-folder-picker gates OS picker to local machine and injects
     transformed
   );
 
+  // Windows CRLF checkout compatibility
+  const crlfSource = upstreamSource.replaceAll('\r\n', '\n').replaceAll('\n', '\r\n');
+  assert.equal(
+    transformUpstreamAddLocalProjectDialog(crlfSource, '/abs/selfhost-native-folder-picker.tsx'),
+    transformed
+  );
+
   // Fails loudly on refactored upstream
   assert.throws(
     () => transformUpstreamAddLocalProjectDialog('export function Other() {}', '/abs/x.tsx'),
@@ -1004,6 +1011,13 @@ test('local-today-companion transforms real upstream today-companion.tsx and mir
   // Idempotent
   assert.equal(
     transformUpstreamTodayCompanion(transformed, '/abs/local-today-companion-styles.ts'),
+    transformed
+  );
+
+  // Windows CRLF checkout compatibility
+  const crlfTodaySource = upstreamSource.replaceAll('\r\n', '\n').replaceAll('\n', '\r\n');
+  assert.equal(
+    transformUpstreamTodayCompanion(crlfTodaySource, '/abs/local-today-companion-styles.ts'),
     transformed
   );
 

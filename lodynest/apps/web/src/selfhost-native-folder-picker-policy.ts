@@ -57,8 +57,9 @@ export function transformUpstreamAddLocalProjectDialog(
   code: string,
   actionModulePath: string
 ): string {
-  if (code.includes(IMPORT_MARKER)) {
-    return code;
+  const normalizedCode = code.replaceAll('\r\n', '\n');
+  if (normalizedCode.includes(IMPORT_MARKER)) {
+    return normalizedCode;
   }
 
   for (const [label, anchor] of [
@@ -68,7 +69,7 @@ export function transformUpstreamAddLocalProjectDialog(
     ['BrowseStep filter comment', FILTER_COMMENT_ANCHOR],
     ['BrowseStep list comment', LIST_COMMENT_ANCHOR],
   ] as const) {
-    if (!code.includes(anchor)) {
+    if (!normalizedCode.includes(anchor)) {
       throw new Error(
         `[lodynest] Unable to inject native folder picker into upstream add-local-project-dialog.tsx: missing anchor (${label}).`
       );
@@ -76,7 +77,7 @@ export function transformUpstreamAddLocalProjectDialog(
   }
 
   const normalizedImportPath = actionModulePath.replaceAll('\\', '/');
-  let next = `import { ${IMPORT_MARKER} } from ${JSON.stringify(normalizedImportPath)};\n${code}`;
+  let next = `import { ${IMPORT_MARKER} } from ${JSON.stringify(normalizedImportPath)};\n${normalizedCode}`;
 
   next = next.replace(
     BROWSE_STEP_PROP_ANCHOR,

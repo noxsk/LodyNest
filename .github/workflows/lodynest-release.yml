@@ -27,12 +27,7 @@ on:
         default: true
         type: boolean
       build_lodynest_desktop:
-        description: 'Build LodyNest Multi-Server Desktop installers (macOS/Windows/Linux)'
-        required: false
-        default: true
-        type: boolean
-      build_upstream_oss_desktop:
-        description: 'Build LodyNest Local (standalone OSS) Desktop installers (macOS/Windows/Linux)'
+        description: 'Build unified LodyNest Desktop installers (macOS/Windows/Linux)'
         required: false
         default: true
         type: boolean
@@ -365,100 +360,6 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  build-upstream-oss-desktop:
-    name: Build LodyNest Local Desktop (${{ matrix.target }})
-    needs: prepare
-    if: github.event_name == 'push' || inputs.build_upstream_oss_desktop
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: mac-arm64
-            os: macos-15
-            package_args: '--mac --arm64'
-          - target: mac-x64
-            os: macos-15-intel
-            package_args: '--mac --x64'
-          - target: win-x64
-            os: windows-2022
-            package_args: '--win --x64'
-          - target: linux-x64
-            os: ubuntu-latest
-            package_args: '--linux AppImage deb --x64'
-          - target: linux-arm64
-            os: ubuntu-24.04-arm
-            package_args: '--linux AppImage deb --arm64'
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 75
-    defaults:
-      run:
-        shell: bash
-    env:
-      VITE_LODY_PLATFORM: local
-      LODY_PLATFORM: local
-      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
-      npm_config_msvs_version: ${{ startsWith(matrix.target, 'win') && '2022' || '' }}
-      npm_config_package_import_method: ${{ startsWith(matrix.target, 'win') && 'copy' || 'auto' }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          submodules: recursive
-          persist-credentials: false
-
-      - name: Set up upstream workspace toolchain
-        uses: ./.github/actions/setup-workspace
-        with:
-          node-version: ${{ env.UPSTREAM_NODE_VERSION }}
-
-      - name: Install upstream workspace dependencies
-        run: pnpm install --frozen-lockfile --prefer-offline
-
-      - name: Build upstream Lody OSS Electron app
-        run: pnpm --dir apps/electron build
-
-      - name: Package LodyNest Local Desktop (${{ matrix.target }})
-        run: |
-          extra_builder_args=()
-          if [[ "${{ matrix.target }}" == mac-* ]]; then
-            extra_builder_args+=(-c.afterPack=../../lodynest/scripts/local-desktop-after-pack.mjs)
-          fi
-          pnpm --dir apps/electron run package -- \
-            --version="${{ needs.prepare.outputs.version }}" \
-            ${{ matrix.package_args }} \
-            -c.appId=org.lodynest.local \
-            -c.productName="LodyNest Local" \
-            -c.mac.icon=../../lodynest/assets/icons/icon.icns \
-            -c.win.icon=../../lodynest/assets/icons/icon.ico \
-            -c.linux.icon=../../lodynest/assets/icons/icon.png \
-            ${extra_builder_args[@]+"${extra_builder_args[@]}"} \
-            -c.win.executableName=lodynest-local \
-            -c.nsis.artifactName='LodyNestLocal-${version}-${arch}-setup.${ext}' \
-            -c.mac.artifactName='LodyNestLocal-${version}-${arch}.${ext}' \
-            -c.dmg.artifactName='LodyNestLocal-${version}-${arch}.${ext}' \
-            -c.linux.executableName=lodynest-local \
-            -c.linux.maintainer="LodyNest <lodynest@users.noreply.github.com>" \
-            -c.appImage.artifactName='LodyNestLocal-${version}-${arch}.${ext}' \
-            -c.deb.artifactName='LodyNestLocal-${version}-${arch}.${ext}' \
-            --publish never
-
-      - name: Collect Lody OSS Desktop installers
-        run: |
-          set -euo pipefail
-          mkdir -p collected-oss-desktop
-          find apps/electron/dist -maxdepth 1 -type f \
-            \( -name '*.dmg' -o -name '*.zip' -o -name '*.exe' -o -name '*.AppImage' -o -name '*.deb' \) \
-            -exec cp {} collected-oss-desktop/ \;
-          ls -lh collected-oss-desktop/
-
-      - name: Upload Lody OSS Desktop installers (${{ matrix.target }})
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-lody-oss-desktop-${{ matrix.target }}
-          path: collected-oss-desktop/*
-          if-no-files-found: error
-          retention-days: 7
-
   docker:
     name: Build & Push Multi-Arch Docker Image
     needs: [prepare, build-server-cli-web]
@@ -542,7 +443,6 @@ jobs:
       - build-server-cli-web
       - build-sea
       - build-lodynest-desktop
-      - build-upstream-oss-desktop
       - docker
     if: >-
       !cancelled() &&
@@ -550,7 +450,6 @@ jobs:
       needs.build-server-cli-web.result == 'success' &&
       needs.build-sea.result != 'failure' &&
       needs.build-lodynest-desktop.result != 'failure' &&
-      needs.build-upstream-oss-desktop.result != 'failure' &&
       needs.docker.result != 'failure'
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -604,8 +503,7 @@ jobs:
           - **Server + Unified CLI + Web SPA (Portable)**: \`lodynest-server-cli-${RELEASE_VERSION}.tar.gz\` / \`.zip\`
           - **Standalone Zero-Node SEA Binaries**: \`lodynest-standalone-${RELEASE_VERSION}-{linux,darwin,win32}-{x64,arm64}.{tar.gz,zip}\`
           - **Standalone Web SPA**: \`lodynest-web-spa-${RELEASE_VERSION}.tar.gz\`
-          - **LodyNest Multi-Server Desktop Installers**: \`LodyNest-${RELEASE_VERSION}-*.{dmg,zip,exe,AppImage,deb}\`
-          - **LodyNest Local (Standalone OSS) Desktop Installers**: \`LodyNestLocal-${RELEASE_VERSION}-*.{dmg,zip,exe,AppImage,deb}\`
+          - **LodyNest Unified Desktop Installers (Local + Cloud + Built-in Server)**: \`LodyNest-${RELEASE_VERSION}-*.{dmg,zip,exe,AppImage,deb}\`
           - **Multi-Arch Docker Image**: \`docker pull ghcr.io/${owner_lc}/lodynest:${RELEASE_VERSION}\`
           - **Checksums**: \`SHA256SUMS.txt\`
 

@@ -114,7 +114,9 @@ function lodynestNativeFusionPlugin(): Plugin {
 
       const resolved = await this.resolve(source, importer, { ...options, skipSelf: true });
       if (!resolved) return null;
-      const cleanId = resolved.id.split('?')[0];
+      const rawCleanId = resolved.id.split('?')[0] ?? '';
+      if (!rawCleanId || rawCleanId.startsWith('\0')) return null;
+      const cleanId = path.resolve(rawCleanId);
       if (cleanId === upstreamLogin) return selfhostLogin;
       if (cleanId === upstreamAbout) return selfhostAbout;
       if (cleanId === upstreamSettingsTabs) return selfhostSettingsTabs;

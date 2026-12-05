@@ -74,8 +74,7 @@ Dedicated zero-conflict workflows live in `.github/workflows/lodynest-ci.yml` an
   - `lodynest-server-cli-<ver>.tar.gz` / `.zip` — portable Server + Unified CLI + auto-detected `web-dist/` + `deploy/`
   - `lodynest-standalone-<ver>-{linux,darwin,win32}-{x64,arm64}.{tar.gz,zip}` — zero-Node single-executable (Node 26 SEA) binaries bundled with `web-dist/`
   - `lodynest-web-spa-<ver>.tar.gz` — standalone compiled Web SPA
-  - `LodyNest-<ver>-*.{dmg,zip,exe,AppImage,deb}` — LodyNest Multi-Server Desktop installers (macOS arm64/x64, Windows x64, Linux x64/arm64)
-  - `LodyOSS-<ver>-*.{dmg,zip,exe,AppImage,deb}` — full upstream Lody OSS native desktop installers
+  - `LodyNest-<ver>-*.{dmg,zip,exe,AppImage,deb}` — LodyNest unified Desktop installers (Local + Cloud + Built-in Server, macOS arm64/x64, Windows x64, Linux x64/arm64)
   - `ghcr.io/<owner>/lodynest:<ver>` — multi-arch (`linux/amd64`, `linux/arm64`) single-container Docker image
   - `SHA256SUMS.txt` — unified checksums across every published asset
 

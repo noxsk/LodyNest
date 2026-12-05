@@ -139,7 +139,9 @@ function lodynestLocalMainFusionPlugin(): Plugin {
 
       const resolved = await this.resolve(source, importer, { ...options, skipSelf: true });
       if (!resolved) return null;
-      const { cleanId, query } = splitIdQuery(resolved.id);
+      const { cleanId: rawCleanId, query } = splitIdQuery(resolved.id);
+      if (rawCleanId.startsWith('\0')) return null;
+      const cleanId = path.resolve(rawCleanId);
       if (cleanId === upstreamBootstrap) return shimBootstrap;
       if (cleanId === upstreamMenu) return shimMenu;
       if (cleanId === upstreamSystemProxy) return shimSystemProxy;
@@ -228,7 +230,9 @@ function lodynestLocalRendererFusionPlugin(): Plugin {
 
       const resolved = await this.resolve(source, importer, { ...options, skipSelf: true });
       if (!resolved) return null;
-      const { cleanId, query } = splitIdQuery(resolved.id);
+      const { cleanId: rawCleanId, query } = splitIdQuery(resolved.id);
+      if (rawCleanId.startsWith('\0')) return null;
+      const cleanId = path.resolve(rawCleanId);
       if (cleanId === upstreamAbout) return selfhostAbout;
       if (cleanId === upstreamSettingsTabs) return selfhostSettingsTabs;
       if (cleanId === upstreamSettingsCode) return selfhostSettingsCode;

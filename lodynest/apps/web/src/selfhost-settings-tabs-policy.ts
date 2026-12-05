@@ -56,15 +56,16 @@ export function transformUpstreamDesktopSettingsModal(
   serverSettingImportPath: string,
   migrationSettingImportPath?: string
 ): string {
+  const normalizedCode = code.replaceAll('\r\n', '\n');
   if (
-    code.includes('LodyNestServerSettingsComponent') &&
-    (!migrationSettingImportPath || code.includes('LodyNestMigrationSettingsComponent'))
+    normalizedCode.includes('LodyNestServerSettingsComponent') &&
+    (!migrationSettingImportPath || normalizedCode.includes('LodyNestMigrationSettingsComponent'))
   ) {
-    return code;
+    return normalizedCode;
   }
 
   const fnAnchor = 'function SettingsTabContent(';
-  const fnIndex = code.indexOf(fnAnchor);
+  const fnIndex = normalizedCode.indexOf(fnAnchor);
   if (fnIndex === -1) {
     throw new Error(
       `[lodynest] Upstream desktop-settings-modal.tsx no longer contains "${fnAnchor}"; update LodyNest settings fusion.`
@@ -72,7 +73,7 @@ export function transformUpstreamDesktopSettingsModal(
   }
 
   const switchAnchor = 'switch (tabId) {';
-  const switchIndex = code.indexOf(switchAnchor, fnIndex);
+  const switchIndex = normalizedCode.indexOf(switchAnchor, fnIndex);
   if (switchIndex === -1) {
     throw new Error(
       `[lodynest] Upstream desktop-settings-modal.tsx no longer contains "${switchAnchor}" inside SettingsTabContent; update LodyNest settings fusion.`
@@ -82,7 +83,7 @@ export function transformUpstreamDesktopSettingsModal(
   const imports: string[] = [];
   const branches: string[] = [];
 
-  if (!code.includes('LodyNestServerSettingsComponent')) {
+  if (!normalizedCode.includes('LodyNestServerSettingsComponent')) {
     const normalizedServer = serverSettingImportPath.replaceAll('\\', '/');
     imports.push(
       `import { LodyNestServerSettingsComponent } from ${JSON.stringify(normalizedServer)};\n`
@@ -92,7 +93,7 @@ export function transformUpstreamDesktopSettingsModal(
     );
   }
 
-  if (migrationSettingImportPath && !code.includes('LodyNestMigrationSettingsComponent')) {
+  if (migrationSettingImportPath && !normalizedCode.includes('LodyNestMigrationSettingsComponent')) {
     const normalizedMigration = migrationSettingImportPath.replaceAll('\\', '/');
     imports.push(
       `import { LodyNestMigrationSettingsComponent } from ${JSON.stringify(normalizedMigration)};\n`
@@ -104,8 +105,8 @@ export function transformUpstreamDesktopSettingsModal(
 
   return (
     imports.join('') +
-    code.slice(0, switchIndex) +
+    normalizedCode.slice(0, switchIndex) +
     branches.join('') +
-    code.slice(switchIndex)
+    normalizedCode.slice(switchIndex)
   );
 }
