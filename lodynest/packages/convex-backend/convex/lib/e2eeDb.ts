@@ -5,7 +5,8 @@ import { getAuthenticatedUser, resolveCliApiKey } from './session';
 
 const MAX_CREATES_PER_HOUR = 10;
 const MAX_CREATES_PER_DAY = 30;
-const HISTORY_PAGE_SIZE = 128;
+const HISTORY_LEGACY_PAGE_SIZE = 64;
+const HISTORY_MAX_PAGE_SIZE = 129;
 
 export const createWorkspaceInternal = internalMutation({
   args: {
@@ -126,6 +127,7 @@ export const appendRecordInternal = internalMutation({
     workspaceId: v.string(),
     requestId: v.string(),
     recordHex: v.string(),
+    evidenceHex: v.optional(v.string()),
     credentialHash: v.optional(v.string()),
     signerCredential: v.optional(v.string()),
     machinePairingSessionId: v.optional(v.string()),
@@ -274,6 +276,8 @@ export const readHistoryPageInternal = internalQuery({
     cursor: v.optional(v.string()),
     after: v.optional(v.string()),
     checkpoint: v.optional(v.object({ headHash: v.string(), length: v.number() })),
+    fromIndex: v.optional(v.number()),
+    limit: v.optional(v.number()),
     callerUserId: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
@@ -312,8 +316,15 @@ export const readHistoryPageInternal = internalQuery({
         ? Number.parseInt(args.cursor, 10) || 0
         : args.after !== undefined
           ? Number.parseInt(args.after, 10) || 0
-          : 0
+          : args.fromIndex !== undefined
+            ? Math.floor(args.fromIndex)
+            : 0
     );
+
+    const pageSize =
+      args.limit !== undefined
+        ? Math.min(HISTORY_MAX_PAGE_SIZE, Math.max(1, Math.floor(args.limit)))
+        : HISTORY_LEGACY_PAGE_SIZE;
 
     const rows = await ctx.db
       .query('e2eeLedgerRecords')
@@ -323,10 +334,10 @@ export const readHistoryPageInternal = internalQuery({
       .collect();
 
     const bounded = rows.filter((r) => r.position < targetLength);
-    const pageRows = bounded.slice(0, HISTORY_PAGE_SIZE);
+    const pageRows = bounded.slice(0, pageSize);
     const endPos =
       pageRows.length > 0 ? pageRows[pageRows.length - 1]!.position + 1 : startIndex;
-    const hasMore = bounded.length > HISTORY_PAGE_SIZE;
+    const hasMore = bounded.length > pageSize;
 
     return {
       workspaceId: args.workspaceId,

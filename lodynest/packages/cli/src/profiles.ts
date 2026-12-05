@@ -6,6 +6,8 @@ import { decodeBootstrapUri, verifyAndExtractPinnedCa } from '../../pki/src/inde
 
 export type ClientMode = 'local' | 'cloud';
 
+export const LOCAL_HOST_PROFILE_ID = 'this-device';
+
 export interface CloudProfile {
   id: string;
   name: string;
@@ -17,6 +19,8 @@ export interface CloudProfile {
   caCertPath: string;
   dataDir: string;
   connectedAt: string;
+  /** True when this profile points to the local machine's built-in LodyNest server. */
+  isLocalHost?: boolean;
 }
 
 export interface ProfilesStore {
@@ -209,6 +213,62 @@ export async function connectProfileFromBootstrapUri(options: {
   }
   store.mode = 'cloud';
   store.activeProfileId = id;
+  writeProfilesStore(home, store);
+  return profile;
+}
+
+/**
+ * Registers or updates the dedicated `'this-device'` profile pointing to this machine's
+ * own built-in LodyNest Server over loopback (`https://127.0.0.1:<port>`) with the local
+ * server's pinned Root CA (`0600`), so Desktop / CLI can connect locally without being
+ * disrupted by LAN IP or Wi-Fi changes.
+ */
+export function upsertLocalHostProfile(options: {
+  port: number;
+  serverName: string;
+  caCertPath: string;
+  caFingerprintHex: string;
+  caFingerprintHuman: string;
+  tailscaleOrigin?: string;
+  activate?: boolean;
+  homeDir?: string;
+}): CloudProfile {
+  const home = resolveLodyNestHome(options.homeDir);
+  const store = readProfilesStore(home);
+  const id = LOCAL_HOST_PROFILE_ID;
+  const profileDir = path.join(home, 'profiles', id);
+  const dataDir = path.join(profileDir, 'lody-data');
+  const caCertDst = path.join(profileDir, 'ca.pem');
+
+  fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  const caPem = fs.readFileSync(options.caCertPath, 'utf8');
+  fs.writeFileSync(caCertDst, caPem, { encoding: 'utf8', mode: 0o600 });
+
+  const localOrigin = `https://127.0.0.1:${options.port}`;
+  const profile: CloudProfile = {
+    id,
+    name: `${options.serverName} (This Device)`,
+    publicOrigin: localOrigin,
+    ...(options.tailscaleOrigin ? { tailscaleOrigin: options.tailscaleOrigin } : {}),
+    preferTailscale: false,
+    caFingerprintHex: options.caFingerprintHex,
+    caFingerprintHuman: options.caFingerprintHuman,
+    caCertPath: caCertDst,
+    dataDir,
+    connectedAt: new Date().toISOString(),
+    isLocalHost: true,
+  };
+
+  const existingIdx = store.profiles.findIndex((p) => p.id === id);
+  if (existingIdx >= 0) {
+    store.profiles[existingIdx] = profile;
+  } else {
+    store.profiles.unshift(profile);
+  }
+  if (options.activate !== false) {
+    store.mode = 'cloud';
+    store.activeProfileId = id;
+  }
   writeProfilesStore(home, store);
   return profile;
 }

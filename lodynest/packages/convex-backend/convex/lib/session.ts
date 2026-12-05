@@ -1,5 +1,5 @@
 import type { GenericMutationCtx, GenericQueryCtx } from 'convex/server';
-import type { DataModel } from './_generated/dataModel';
+import type { DataModel } from '../_generated/dataModel';
 
 type AnyReadCtx = GenericQueryCtx<DataModel> | GenericMutationCtx<DataModel>;
 

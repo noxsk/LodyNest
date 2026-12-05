@@ -20,6 +20,8 @@ import { emojibaseAssetsPlugin } from '../../../packages/components/vite-emojiba
 import { mermaidLazyBoundaryGuardPlugin } from '../../../packages/components/vite-mermaid-lazy-boundary-guard';
 import { bootShellPlugin } from '../../../packages/components/vite-boot-shell';
 import { preservePdfWorkerExports } from '../../../packages/components/vite-pdf-worker';
+import { transformUpstreamDesktopSettingsModal } from './src/selfhost-settings-tabs-policy.ts';
+import { transformUpstreamAddLocalProjectDialog } from './src/selfhost-native-folder-picker-policy.ts';
 
 const webDir = path.dirname(fileURLToPath(import.meta.url));
 const lodyNestRoot = resolve(webDir, '../..');
@@ -59,8 +61,44 @@ function getAppVersion(): string {
 function lodynestNativeFusionPlugin(): Plugin {
   const upstreamLogin = resolve(componentsDir, 'src/components/login-page.tsx');
   const upstreamAbout = resolve(componentsDir, 'src/components/settings/about-setting.tsx');
+  const upstreamSettingsTabs = resolve(componentsDir, 'src/components/settings/settings-tabs.tsx');
+  const upstreamSettingsCode = resolve(componentsDir, 'src/components/settings/settings-code.ts');
+  const upstreamDesktopSettingsModal = resolve(
+    componentsDir,
+    'src/components/settings/desktop-settings-modal.tsx'
+  );
   const selfhostLogin = resolve(webDir, 'src/selfhost-login-page.tsx');
   const selfhostAbout = resolve(webDir, 'src/selfhost-about-setting.tsx');
+  const selfhostSettingsTabs = resolve(webDir, 'src/selfhost-settings-tabs.tsx');
+  const selfhostSettingsCode = resolve(webDir, 'src/selfhost-settings-code.ts');
+  const selfhostDesktopSettingsModal = resolve(webDir, 'src/selfhost-desktop-settings-modal.tsx');
+  const selfhostServerSetting = resolve(webDir, 'src/selfhost-server-setting.tsx');
+  const selfhostMigrationSetting = resolve(webDir, 'src/selfhost-migration-setting.tsx');
+  const upstreamAddLocalProjectDialog = resolve(
+    componentsDir,
+    'src/components/local-projects/add-local-project-dialog.tsx'
+  );
+  const selfhostNativeFolderPicker = resolve(webDir, 'src/selfhost-native-folder-picker.tsx');
+  const upstreamMachinePairingDialog = resolve(
+    componentsDir,
+    'src/components/chat/machine-pairing-dialog.tsx'
+  );
+  const selfhostMachinePairingDialog = resolve(webDir, 'src/selfhost-machine-pairing-dialog.tsx');
+  const upstreamDaemonInstallation = resolve(componentsDir, 'src/lib/daemon-installation.ts');
+  const selfhostDaemonInstallation = resolve(webDir, 'src/selfhost-daemon-installation.ts');
+
+  const wrapperFiles = new Set([
+    selfhostLogin,
+    selfhostAbout,
+    selfhostSettingsTabs,
+    selfhostSettingsCode,
+    selfhostDesktopSettingsModal,
+    selfhostServerSetting,
+    selfhostMigrationSetting,
+    selfhostNativeFolderPicker,
+    selfhostMachinePairingDialog,
+    selfhostDaemonInstallation,
+  ]);
 
   return {
     name: 'lodynest-native-fusion-overrides',
@@ -69,7 +107,8 @@ function lodynestNativeFusionPlugin(): Plugin {
       if (!importer) return null;
       // Preserve explicit `@lody-upstream/...` imports from our wrapper itself.
       if (source.startsWith('@lody-upstream/')) return null;
-      if (path.resolve(importer) === selfhostAbout || path.resolve(importer) === selfhostLogin) {
+      const cleanImporter = path.resolve(importer.split('?')[0]!);
+      if (wrapperFiles.has(cleanImporter)) {
         return null;
       }
 
@@ -78,6 +117,31 @@ function lodynestNativeFusionPlugin(): Plugin {
       const cleanId = resolved.id.split('?')[0];
       if (cleanId === upstreamLogin) return selfhostLogin;
       if (cleanId === upstreamAbout) return selfhostAbout;
+      if (cleanId === upstreamSettingsTabs) return selfhostSettingsTabs;
+      if (cleanId === upstreamSettingsCode) return selfhostSettingsCode;
+      if (cleanId === upstreamDesktopSettingsModal) return selfhostDesktopSettingsModal;
+      if (cleanId === upstreamMachinePairingDialog) return selfhostMachinePairingDialog;
+      if (cleanId === upstreamDaemonInstallation) return selfhostDaemonInstallation;
+      return null;
+    },
+    transform(code, id) {
+      const cleanId = path.resolve(id.split('?')[0]!);
+      if (cleanId === upstreamDesktopSettingsModal) {
+        return {
+          code: transformUpstreamDesktopSettingsModal(
+            code,
+            selfhostServerSetting,
+            selfhostMigrationSetting
+          ),
+          map: null,
+        };
+      }
+      if (cleanId === upstreamAddLocalProjectDialog) {
+        return {
+          code: transformUpstreamAddLocalProjectDialog(code, selfhostNativeFolderPicker),
+          map: null,
+        };
+      }
       return null;
     },
   };
@@ -143,6 +207,26 @@ export default defineConfig(() => {
         {
           find: /^@\/components\/settings\/about-setting$/,
           replacement: resolve(webDir, 'src/selfhost-about-setting.tsx'),
+        },
+        {
+          find: /^@\/components\/settings\/settings-tabs$/,
+          replacement: resolve(webDir, 'src/selfhost-settings-tabs.tsx'),
+        },
+        {
+          find: /^@\/components\/settings\/settings-code$/,
+          replacement: resolve(webDir, 'src/selfhost-settings-code.ts'),
+        },
+        {
+          find: /^@\/components\/settings\/desktop-settings-modal$/,
+          replacement: resolve(webDir, 'src/selfhost-desktop-settings-modal.tsx'),
+        },
+        {
+          find: /^@\/components\/chat\/machine-pairing-dialog$/,
+          replacement: resolve(webDir, 'src/selfhost-machine-pairing-dialog.tsx'),
+        },
+        {
+          find: /^@\/lib\/daemon-installation$/,
+          replacement: resolve(webDir, 'src/selfhost-daemon-installation.ts'),
         },
         {
           find: '@lody-upstream',

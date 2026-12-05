@@ -145,6 +145,10 @@ jobs:
         working-directory: lodynest
         run: node scripts/build-upstream-cli.mjs --mode both
 
+      - name: Build pre-compiled Convex deploy bundle
+        working-directory: lodynest
+        run: node scripts/build-convex-bundle.mjs
+
       - name: Build LodyNest Web SPA
         working-directory: lodynest
         run: node scripts/build-web.mjs --out-dir web-dist --version "${{ needs.prepare.outputs.version }}"
@@ -182,6 +186,14 @@ jobs:
         with:
           name: shared-vendor-cli
           path: lodynest/packages/cli/vendor-cli
+          if-no-files-found: error
+          retention-days: 2
+
+      - name: Upload shared Convex deploy bundle for SEA, Desktop & Docker jobs
+        uses: actions/upload-artifact@v4
+        with:
+          name: shared-convex-bundle
+          path: lodynest/packages/convex-backend/dist/convex-deploy-bundle.json.br
           if-no-files-found: error
           retention-days: 2
 
@@ -224,6 +236,12 @@ jobs:
         with:
           name: shared-web-dist
           path: lodynest/web-dist
+
+      - name: Download shared Convex deploy bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: shared-convex-bundle
+          path: lodynest/packages/convex-backend/dist
 
       - name: Install esbuild bundler
         run: npm install --no-save --prefix "$RUNNER_TEMP/sea-tools" esbuild@0.28.2
@@ -273,20 +291,29 @@ jobs:
             os: ubuntu-24.04-arm
             args: '--linux --arm64'
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 60
     defaults:
       run:
         shell: bash
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      LODY_SKIP_ELECTRON_POSTINSTALL: '1'
+      npm_config_msvs_version: ${{ startsWith(matrix.target, 'win') && '2022' || '' }}
+      npm_config_package_import_method: ${{ startsWith(matrix.target, 'win') && 'copy' || 'auto' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
+          submodules: recursive
           persist-credentials: false
 
-      - name: Setup Node ${{ env.UPSTREAM_NODE_VERSION }}
-        uses: actions/setup-node@v4
+      - name: Set up upstream workspace toolchain
+        uses: ./.github/actions/setup-workspace
         with:
           node-version: ${{ env.UPSTREAM_NODE_VERSION }}
+
+      - name: Install upstream workspace dependencies
+        run: pnpm install --frozen-lockfile --prefer-offline
 
       - name: Download shared Web SPA
         uses: actions/download-artifact@v4
@@ -294,19 +321,25 @@ jobs:
           name: shared-web-dist
           path: lodynest/web-dist
 
-      - name: Install esbuild & electron-builder
-        run: npm install --no-save --prefix "$RUNNER_TEMP/desktop-tools" esbuild@0.28.2 electron-builder@26.15.3
+      - name: Download shared vendor-cli
+        uses: actions/download-artifact@v4
+        with:
+          name: shared-vendor-cli
+          path: lodynest/packages/cli/vendor-cli
 
-      - name: Build & package LodyNest Desktop (${{ matrix.target }})
+      - name: Download shared Convex deploy bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: shared-convex-bundle
+          path: lodynest/packages/convex-backend/dist
+
+      - name: Build & package unified LodyNest Desktop (${{ matrix.target }})
         working-directory: lodynest
-        env:
-          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
-          LODYNEST_ESBUILD_PATH: ${{ runner.temp }}/desktop-tools/node_modules/esbuild/lib/main.js
-          LODYNEST_ELECTRON_BUILDER_CLI: ${{ runner.temp }}/desktop-tools/node_modules/electron-builder/cli.js
         run: |
           node apps/desktop/scripts/build-desktop.mjs \
             --version "${{ needs.prepare.outputs.version }}" \
             --web-dist web-dist \
+            --local-cli-dist packages/cli/vendor-cli/local \
             --out-dir apps/desktop/dist-packages \
             ${{ matrix.args }}
 
@@ -390,6 +423,9 @@ jobs:
             ${{ matrix.package_args }} \
             -c.appId=org.lodynest.local \
             -c.productName="LodyNest Local" \
+            -c.mac.icon=../../lodynest/assets/icons/icon.icns \
+            -c.win.icon=../../lodynest/assets/icons/icon.ico \
+            -c.linux.icon=../../lodynest/assets/icons/icon.png \
             ${extra_builder_args[@]+"${extra_builder_args[@]}"} \
             -c.win.executableName=lodynest-local \
             -c.nsis.artifactName='LodyNestLocal-${version}-${arch}-setup.${ext}' \
@@ -444,6 +480,12 @@ jobs:
         with:
           name: shared-vendor-cli
           path: lodynest/packages/cli/vendor-cli
+
+      - name: Download shared Convex deploy bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: shared-convex-bundle
+          path: lodynest/packages/convex-backend/dist
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3

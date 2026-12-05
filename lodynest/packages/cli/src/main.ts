@@ -3,26 +3,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { createBlobEdgeHandler } from '../../blob-edge/src/index.ts';
 import {
-  buildConvexBackendProcessSpec,
-  buildIrohRelayProcessSpec,
-  createConvexHttpForwarder,
-  createConvexSessionVerifier,
   createInvite,
+  discoverLocalNetworkEndpoints,
   initServerState,
+  isBareIpHost,
   loadServerState,
-  ManagedProcessSupervisor,
+  LodyNestHostController,
   probeLocalTailscale,
-  resolveConvexBackendBinaryPath,
   resolveConvexBackendTarget,
-  startLodyNestGateway,
+  resolveServerDataDir,
+  type HostControllerSnapshot,
 } from '../../server/src/index.ts';
-import {
-  createE2eeStreamAdmissionHook,
-  createStreamsHttpHandler,
-  SqliteDurableStreamsEngine,
-} from '../../streams-gateway/src/index.ts';
 import {
   buildDerperProcessSpec,
   generateTailscaleDerpMapSnippet,
@@ -54,6 +46,19 @@ import {
   selectActiveProfile,
   setClientMode,
 } from './profiles.ts';
+import {
+  ensureLoopbackNoProxy,
+  isLoopbackUrl,
+  startRuntimeArtifactsRelay,
+  type RuntimeArtifactsRelayHandle,
+} from './runtime-relay.ts';
+import {
+  applyDataMigration,
+  discoverDataInstallations,
+  planDataMigration,
+  resolveInstallationDataDir,
+  type ConflictResolution,
+} from './data-migration.ts';
 
 declare const __LODYNEST_VERSION__: string | undefined;
 declare const __LODYNEST_GIT_SHA__: string | undefined;
@@ -270,12 +275,15 @@ async function promptLine(question: string): Promise<string> {
 function printHelp(): void {
   console.log(`LodyNest — Self-hosted cloud hub & upstream-compatible CLI wrapper for Lody
 
-Server commands (run on your public VPS / hub):
-  lodynest server init --public-ip <ip> [--port 8443] [--domain <host>] [--name <label>] [--data-dir <dir>] [--force]
-  lodynest server start [--data-dir <dir>] [--port <port>] [--web-dist <dir>] [--enable-derp]
+Quick host command (turn ANY machine into a LodyNest Server + online Agent Host):
+  lodynest host [--port 8443] [--public-ip <ip>] [--domain <host>] [--name <label>] [--machine-name <name>] [--no-agent] [--enable-derp] [--data-dir <dir>]
+
+Server commands (VPS, LAN desktop, or headless hub):
+  lodynest server init [--public-ip <ip>] [--port 8443] [--domain <host>] [--name <label>] [--data-dir <dir>] [--force]
+  lodynest server start [--data-dir <dir>] [--port <port>] [--public-ip <ip>] [--web-dist <dir>] [--with-agent | --no-agent] [--no-download] [--enable-derp]
   lodynest server status [--data-dir <dir>]
   lodynest server bootstrap [--data-dir <dir>]
-  lodynest server invite create [--uses 1] [--ttl-hours 24] [--data-dir <dir>]
+  lodynest server invite create [--uses 5] [--ttl-hours 24] [--data-dir <dir>]
   lodynest server tailscale sync-certs [--data-dir <dir>]
   lodynest server derp config [--data-dir <dir>] [--derp-port 3443] [--stun-port 3478]
   lodynest server daemon template --platform <systemd|launchd> [--data-dir <dir>] [--enable-derp]
@@ -292,9 +300,185 @@ Client & headless commands (GUI, SSH/headless, or serverless local machines):
   lodynest cloud env [--local] [--headless]
   lodynest cloud daemon template [--local] [--platform <systemd|launchd>] [--headless] [--install]
 
+Data migration commands (bidirectional Lody <-> LodyNest merge with conflict detection):
+  lodynest migrate inspect [--json]
+  lodynest migrate plan --from <lody-oss|lody-cloud|lodynest-local|path> --to <...> [--no-files] [--json]
+  lodynest migrate apply --from <...> --to <...> [--on-conflict <merge|keep-source|keep-target|keep-both>] [--no-files] [--yes] [--json]
+
 Upstream Lody commands (100% pass-through in active cloud OR serverless local mode):
   lodynest [--local] [--headless] <start|login|logout|daemon|session|machine|e2ee|...> [args...]
 `);
+}
+
+function printRunningHostSummary(snapshot: HostControllerSnapshot, webDistDir?: string): void {
+  console.log(`\nLodyNest Server "${snapshot.serverName}" is running (port ${snapshot.port})`);
+  console.log(`  Root CA SPKI:  ${snapshot.caFingerprintHuman ?? 'n/a'}`);
+  if (snapshot.endpoints.length > 0) {
+    console.log('  Reachable endpoints (share any reachable Bootstrap URI with other LodyNest devices):');
+    for (const ep of snapshot.endpoints) {
+      if (ep.kind === 'local') continue;
+      console.log(`    - [${ep.label}] ${ep.origin}`);
+      console.log(`        Browser trust: ${ep.origin}/bootstrap`);
+      if (ep.bootstrapUri) {
+        console.log(`        Bootstrap URI: ${ep.bootstrapUri}`);
+      }
+    }
+  }
+  if (snapshot.localOrigin) {
+    console.log(`  Local Origin:  ${snapshot.localOrigin}`);
+  }
+  if (snapshot.adminEmail) {
+    console.log(`  Admin Email:   ${snapshot.adminEmail}`);
+    if (snapshot.initialAdminPassword) {
+      console.log(`  Initial Pass:  ${snapshot.initialAdminPassword}`);
+    }
+  }
+  const activeInvite = snapshot.invites.find((inv) => inv.used < inv.maxUses);
+  if (activeInvite) {
+    console.log(`  Invite Code:   ${activeInvite.code} (${activeInvite.used}/${activeInvite.maxUses} used)`);
+  }
+  console.log(`  Web SPA:       ${webDistDir ?? 'not bundled (pass --web-dist <dir> or build web-dist/)'}`);
+  console.log(
+    `  Convex DB:     ${snapshot.convexBinaryPath ? (snapshot.convexDeployed ? 'running & deployed' : 'running (deploy pending)') : 'not installed'}`
+  );
+  if (snapshot.agent.enabled) {
+    console.log(
+      `  Local Agent:   ${snapshot.agent.state} (machine="${snapshot.agent.machineName}"${snapshot.agent.pid ? `, pid=${snapshot.agent.pid}` : ''})` +
+        (snapshot.agent.lastError ? ` — ${snapshot.agent.lastError}` : '')
+    );
+  } else {
+    console.log('  Local Agent:   disabled (--no-agent)');
+  }
+  console.log('\nPress Ctrl+C to stop the server cleanly.\n');
+}
+
+async function startUnifiedHostFromCli(options: {
+  flags: Record<string, string | boolean>;
+  defaultWithAgent: boolean;
+}): Promise<void> {
+  const { flags } = options;
+  const dataDir = getStringFlag(flags, 'data-dir');
+  const overridePort = getStringFlag(flags, 'port');
+  const webDistDir = resolveDefaultWebDistDir({
+    explicitDir: getStringFlag(flags, 'web-dist'),
+  });
+  const convexBundlePath = getStringFlag(flags, 'convex-bundle');
+  const withLocalAgent =
+    flags['no-agent'] === true
+      ? false
+      : flags['with-agent'] === true
+        ? true
+        : options.defaultWithAgent;
+
+  const cloudCliEntry = resolveVendorCliEntry({ isCloud: true });
+  const cliExecPath = RUNNING_AS_SEA ? 'node' : process.execPath;
+
+  let runtimeRelay: RuntimeArtifactsRelayHandle | null = null;
+  const cloudCliExtraEnv: Record<string, string | undefined> = {};
+  if (withLocalAgent && process.env.LODY_RUNTIME_RELAY_DISABLE !== '1') {
+    try {
+      runtimeRelay = await startRuntimeArtifactsRelay({
+        upstreamBaseUrl: !isLoopbackUrl(process.env.LODY_RUNTIME_BASE_URL)
+          ? process.env.LODY_RUNTIME_BASE_URL
+          : undefined,
+      });
+      cloudCliExtraEnv.LODY_RUNTIME_BASE_URL = runtimeRelay.origin;
+      ensureLoopbackNoProxy(cloudCliExtraEnv);
+    } catch {
+      runtimeRelay = null;
+    }
+  }
+
+  let lastLoggedPhase = '';
+  let lastLoggedPercent = -1;
+  const controller = new LodyNestHostController({
+    dataDir,
+    onLog: (level, message) => {
+      if (level === 'error') console.error(message);
+      else if (level === 'warn') console.warn(message);
+      else console.log(message);
+    },
+    onStateChange: (snap) => {
+      if (snap.downloadProgress?.percent !== null && snap.downloadProgress?.percent !== undefined) {
+        const bucket = Math.floor(snap.downloadProgress.percent / 10) * 10;
+        if (bucket !== lastLoggedPercent) {
+          lastLoggedPercent = bucket;
+          console.log(`[lodynest] Downloading Convex backend: ${snap.downloadProgress.percent}%`);
+        }
+      } else if (snap.phase !== lastLoggedPhase && snap.status === 'starting') {
+        lastLoggedPhase = snap.phase;
+        console.log(`[lodynest] ${snap.statusMessage}`);
+      }
+    },
+  });
+
+  // Preview proxy uses the server's Ed25519 JWT public key; lazily constructed after init if needed
+  let previewProxy: TailscalePreviewProxy | null = null;
+  const ensurePreviewProxy = (): TailscalePreviewProxy => {
+    if (!previewProxy) {
+      const st = loadServerState(dataDir);
+      previewProxy = new TailscalePreviewProxy({
+        jwtPublicKeyPem: st.secrets.streamsJwtPublicKeyPem,
+      });
+    }
+    return previewProxy;
+  };
+
+  const extraProcesses = [];
+  if (flags['enable-derp'] === true) {
+    // Ensure server config exists so DERP cert dir is ready
+    if (fs.existsSync(path.join(resolveServerDataDir(dataDir), 'config.json'))) {
+      const st = loadServerState(dataDir);
+      extraProcesses.push(
+        buildDerperProcessSpec({
+          publicIp: st.config.publicHost,
+          certDir: st.paths.pkiDir,
+        })
+      );
+    }
+  }
+
+  const snapshot = await controller.start({
+    dataDir,
+    port: overridePort ? Number(overridePort) : undefined,
+    name: getStringFlag(flags, 'name'),
+    publicIp: getStringFlag(flags, 'public-ip'),
+    domain: getStringFlag(flags, 'domain'),
+    adminEmail: getStringFlag(flags, 'admin-email'),
+    adminPassword: getStringFlag(flags, 'admin-password'),
+    webDistDir,
+    convexBundlePath,
+    autoDownloadConvex: flags['no-download'] !== true,
+    withLocalAgent,
+    cloudCliEntry: fs.existsSync(cloudCliEntry) ? cloudCliEntry : undefined,
+    cloudCliExecPath: cliExecPath,
+    cloudCliExtraEnv,
+    machineName: getStringFlag(flags, 'machine-name'),
+    previewProxyHandler: (req, res) => ensurePreviewProxy().handleHttp(req, res),
+    previewProxyUpgrade: (req, socket, head) => ensurePreviewProxy().handleUpgrade(req, socket, head),
+    extraProcesses,
+  });
+
+  printRunningHostSummary(snapshot, webDistDir);
+
+  if (!snapshot.convexBinaryPath) {
+    const target = resolveConvexBackendTarget();
+    console.log(
+      `  Convex Binary: not found (download ${target?.downloadUrl ?? 'from get-convex/convex-backend'} or set LODYNEST_CONVEX_BINARY)`
+    );
+  }
+
+  const shutdown = async () => {
+    console.log('\nShutting down LodyNest server...');
+    await controller.stop();
+    if (runtimeRelay) {
+      await runtimeRelay.close();
+      runtimeRelay = null;
+    }
+    process.exit(0);
+  };
+  process.once('SIGINT', () => void shutdown());
+  process.once('SIGTERM', () => void shutdown());
 }
 
 async function handleServerCommand(args: readonly string[]): Promise<void> {
@@ -304,9 +488,6 @@ async function handleServerCommand(args: readonly string[]): Promise<void> {
 
   if (sub === 'init') {
     const publicIp = getStringFlag(flags, 'public-ip');
-    if (!publicIp) {
-      throw new Error('Missing required flag: --public-ip <ip>');
-    }
     const portStr = getStringFlag(flags, 'port');
     const port = portStr ? Number(portStr) : 8443;
     const result = initServerState({
@@ -339,6 +520,13 @@ async function handleServerCommand(args: readonly string[]): Promise<void> {
 
   if (sub === 'bootstrap') {
     const state = loadServerState(dataDir);
+    const discovery = discoverLocalNetworkEndpoints({
+      port: state.config.ports.publicPort,
+      publicIp: isBareIpHost(state.config.publicHost) ? state.config.publicHost : undefined,
+      domain: state.config.domain,
+      caFingerprint: state.caFingerprint,
+      serverName: state.config.name,
+    });
     console.log(`Server:        ${state.config.name}`);
     console.log(`Public Origin: ${state.config.publicOrigin}`);
     if (state.config.tailscaleOrigin) {
@@ -347,12 +535,30 @@ async function handleServerCommand(args: readonly string[]): Promise<void> {
     console.log(`Root CA SPKI:  ${state.caFingerprint.humanCode}`);
     console.log(`Bootstrap URI: ${state.bootstrapUri}`);
     console.log(`Browser Trust: ${state.config.publicOrigin}/bootstrap`);
+    const extraEndpoints = discovery.endpoints.filter(
+      (ep) => ep.kind !== 'local' && ep.origin !== state.config.publicOrigin
+    );
+    if (extraEndpoints.length > 0) {
+      console.log('Additional local/Tailscale endpoints:');
+      for (const ep of extraEndpoints) {
+        console.log(`  - [${ep.label}] ${ep.origin}`);
+        if (ep.bootstrapUri) console.log(`      ${ep.bootstrapUri}`);
+      }
+    }
     return;
   }
 
   if (sub === 'status') {
     const state = loadServerState(dataDir);
     const ts = probeLocalTailscale();
+    const discovery = discoverLocalNetworkEndpoints({
+      port: state.config.ports.publicPort,
+      publicIp: isBareIpHost(state.config.publicHost) ? state.config.publicHost : undefined,
+      domain: state.config.domain,
+      tailscaleProbeOverride: ts,
+      caFingerprint: state.caFingerprint,
+      serverName: state.config.name,
+    });
     console.log(
       JSON.stringify(
         {
@@ -363,6 +569,8 @@ async function handleServerCommand(args: readonly string[]): Promise<void> {
           caFingerprint: state.caFingerprint.humanCode,
           ports: state.config.ports,
           tailscale: ts,
+          endpoints: discovery.endpoints,
+          invitesCount: state.secrets.invites.length,
         },
         null,
         2
@@ -446,105 +654,10 @@ async function handleServerCommand(args: readonly string[]): Promise<void> {
   }
 
   if (sub === 'start') {
-    const syncRes = syncTailscaleLeafCert({ dataDir });
-    const state = loadServerState(dataDir);
-    const overridePort = getStringFlag(flags, 'port');
-    const webDistDir = resolveDefaultWebDistDir({
-      explicitDir: getStringFlag(flags, 'web-dist'),
+    await startUnifiedHostFromCli({
+      flags,
+      defaultWithAgent: false,
     });
-    const supervisor = new ManagedProcessSupervisor();
-
-    const convexBinary = resolveConvexBackendBinaryPath(state.paths);
-    if (convexBinary) {
-      supervisor.register(
-        buildConvexBackendProcessSpec({
-          binaryPath: convexBinary,
-          paths: state.paths,
-          config: state.config,
-          secrets: state.secrets,
-        })
-      );
-    }
-
-    if (flags['enable-derp'] === true) {
-      supervisor.register(
-        buildDerperProcessSpec({
-          publicIp: state.config.publicHost,
-          certDir: state.paths.certsDir,
-        })
-      );
-    }
-
-    if (state.config.irohEnabled) {
-      supervisor.register(buildIrohRelayProcessSpec({ port: state.config.ports.irohRelayPort }));
-    }
-
-    supervisor.startAll();
-
-    const streamsDbPath = path.join(state.paths.streamsDataDir, 'lodynest-streams.sqlite');
-    const streamsEngine = new SqliteDurableStreamsEngine(streamsDbPath);
-    const streamsHandler = createStreamsHttpHandler({
-      engine: streamsEngine,
-      jwtPublicKeyPem: state.secrets.streamsJwtPublicKeyPem,
-      admissionHook: createE2eeStreamAdmissionHook(streamsEngine),
-    });
-    const blobEdgeHandler = createBlobEdgeHandler({
-      blobsDir: state.paths.blobsDataDir,
-      jwtPublicKeyPem: state.secrets.streamsJwtPublicKeyPem,
-      verifySessionToken: createConvexSessionVerifier({
-        convexHttpPort: state.config.ports.convexHttpPort,
-      }),
-      onMachinePairingClaim: createConvexHttpForwarder(state.config.ports.convexHttpPort),
-    });
-    const previewProxy = new TailscalePreviewProxy({
-      jwtPublicKeyPem: state.secrets.streamsJwtPublicKeyPem,
-    });
-    const gateway = await startLodyNestGateway({
-      config: state.config,
-      caCertPem: state.caCertPem,
-      leafKeyPem: state.leafKeyPem,
-      fullchainPem: state.fullchainPem,
-      caFingerprint: state.caFingerprint,
-      bootstrapUri: state.bootstrapUri,
-      listenPort: overridePort ? Number(overridePort) : state.config.ports.publicPort,
-      upstreams: { webDistDir },
-      streamsHandler,
-      blobEdgeHandler,
-      previewProxyHandler: previewProxy.handleHttp,
-      previewProxyUpgrade: previewProxy.handleUpgrade,
-      getRuntimeStatuses: () => supervisor.statuses(),
-    });
-
-    console.log(`LodyNest HTTPS gateway listening on ${gateway.origin}`);
-    console.log(`  Trust page:    ${gateway.origin}/bootstrap`);
-    console.log(`  Root CA SPKI:  ${state.caFingerprint.humanCode}`);
-    console.log(`  Streams DB:    ${streamsDbPath}`);
-    console.log(`  Blobs Dir:     ${state.paths.blobsDataDir}`);
-    if (webDistDir) {
-      console.log(`  Web SPA:       ${webDistDir}`);
-    } else {
-      console.log('  Web SPA:       not bundled (pass --web-dist <dir> or build web-dist/)');
-    }
-    if (syncRes.renewed) {
-      console.log(`  Tailscale SAN: ${syncRes.reason}`);
-    }
-    if (!convexBinary) {
-      const target = resolveConvexBackendTarget();
-      console.log(
-        `  Convex Binary: not found in ${path.join(state.paths.root, 'bin')}` +
-          (target ? ` (download ${target.downloadUrl} or set LODYNEST_CONVEX_BINARY)` : '')
-      );
-    }
-
-    const shutdown = async () => {
-      console.log('\nShutting down LodyNest server...');
-      await gateway.close();
-      await supervisor.stopAll();
-      streamsEngine.close();
-      process.exit(0);
-    };
-    process.once('SIGINT', () => void shutdown());
-    process.once('SIGTERM', () => void shutdown());
     return;
   }
 
@@ -825,22 +938,165 @@ async function forwardToUpstreamCli(
     );
   }
 
-  const child = spawn(cmd, spawnArgs, {
-    stdio: 'inherit',
-    env,
-  });
+  let runtimeRelay: RuntimeArtifactsRelayHandle | null = null;
+  if (
+    env.LODY_RUNTIME_RELAY_DISABLE !== '1' &&
+    !isLoopbackUrl(env.LODY_RUNTIME_BASE_URL)
+  ) {
+    try {
+      runtimeRelay = await startRuntimeArtifactsRelay({
+        upstreamBaseUrl: env.LODY_RUNTIME_BASE_URL,
+      });
+      env.LODY_RUNTIME_BASE_URL = runtimeRelay.origin;
+      ensureLoopbackNoProxy(env);
+    } catch {
+      // Best-effort resilience layer; fall back to direct upstream downloads if loopback bind fails.
+      runtimeRelay = null;
+    }
+  }
 
-  await new Promise<void>((resolve, reject) => {
-    child.once('error', reject);
-    child.once('exit', (code, signal) => {
-      if (signal) {
-        process.kill(process.pid, signal);
+  try {
+    const child = spawn(cmd, spawnArgs, {
+      stdio: 'inherit',
+      env,
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      child.once('error', reject);
+      child.once('exit', (code, signal) => {
+        if (signal) {
+          process.kill(process.pid, signal);
+          return;
+        }
+        process.exitCode = code ?? 0;
+        resolve();
+      });
+    });
+  } finally {
+    if (runtimeRelay) {
+      await runtimeRelay.close();
+    }
+  }
+}
+
+async function handleMigrateCommand(args: readonly string[]): Promise<void> {
+  const sub = args[0];
+  const { flags } = parseFlags(args.slice(1));
+  const json = flags.json === true;
+
+  if (!sub || sub === '--help' || sub === '-h') {
+    console.log(
+      'Usage:\n' +
+        '  lodynest migrate inspect [--json]\n' +
+        '  lodynest migrate plan --from <lody-oss|lody-cloud|lodynest-local|path> --to <...> [--no-files] [--json]\n' +
+        '  lodynest migrate apply --from <...> --to <...> [--on-conflict <merge|keep-source|keep-target|keep-both>] [--no-files] [--yes] [--json]'
+    );
+    return;
+  }
+
+  if (sub === 'inspect') {
+    const installations = discoverDataInstallations();
+    if (json) {
+      console.log(JSON.stringify({ installations }, null, 2));
+      return;
+    }
+    console.log('Detected Lody & LodyNest data directories (fully isolated):');
+    for (const inst of installations) {
+      const status = !inst.exists
+        ? 'not created'
+        : inst.daemonRunning
+          ? `active daemon PID ${inst.daemonPid}`
+          : 'idle';
+      console.log(`  - [${inst.id}] ${inst.label}: ${inst.dataDir} (${status})`);
+      for (const ws of inst.workspaces) {
+        console.log(
+          `      workspace ${ws.workspaceId} (${ws.name}): ${ws.conversations} chats, ${ws.dailyNotes} daily notes, ${ws.catalogEntries} catalog entries, ${ws.schedules} schedules`
+        );
+      }
+    }
+    return;
+  }
+
+  if (sub === 'plan' || sub === 'apply') {
+    const fromArg = getStringFlag(flags, 'from');
+    const toArg = getStringFlag(flags, 'to');
+    if (!fromArg || !toArg) {
+      throw new Error(`Missing required flags: --from <source> --to <target>`);
+    }
+    const sourceDir = resolveInstallationDataDir(fromArg);
+    const targetDir = resolveInstallationDataDir(toArg);
+    const includeFiles = flags['no-files'] !== true;
+    const sourceWorkspaceId = getStringFlag(flags, 'source-workspace');
+    const targetWorkspaceId = getStringFlag(flags, 'target-workspace');
+
+    const plan = planDataMigration({
+      sourceDir,
+      targetDir,
+      sourceWorkspaceId,
+      targetWorkspaceId,
+      includeFiles,
+    });
+
+    if (sub === 'plan') {
+      if (json) {
+        console.log(JSON.stringify(plan, null, 2));
         return;
       }
-      process.exitCode = code ?? 0;
-      resolve();
+      console.log(`Migration preview: ${plan.sourceDir} -> ${plan.targetDir}`);
+      console.log(
+        `  Workspaces: ${plan.sourceWorkspaceId} -> ${plan.targetWorkspaceId}${plan.targetWillInitialize ? ' (new)' : ''}`
+      );
+      console.log(
+        `  Summary: +${plan.totals.add} new, ~${plan.totals.merge} auto-merge, =${plan.totals.unchanged} unchanged, !${plan.totals.conflicts} conflict(s)`
+      );
+      for (const c of plan.conflicts) {
+        console.log(
+          `  [CONFLICT ${c.id}] (${c.category}) ${c.label} — ${c.reason} | default: ${c.defaultResolution} | allowed: ${c.allowedResolutions.join(', ')}`
+        );
+      }
+      for (const w of plan.warnings) {
+        console.log(`  [WARNING] ${w}`);
+      }
+      return;
+    }
+
+    const onConflictRaw = getStringFlag(flags, 'on-conflict');
+    const validResolutions = new Set(['merge', 'keep-source', 'keep-target', 'keep-both']);
+    if (onConflictRaw && !validResolutions.has(onConflictRaw)) {
+      throw new Error(
+        `Invalid --on-conflict value "${onConflictRaw}". Use merge, keep-source, keep-target, or keep-both.`
+      );
+    }
+    if (plan.conflicts.length > 0 && flags.yes !== true && !onConflictRaw) {
+      throw new Error(
+        `Detected ${plan.conflicts.length} conflict(s). Run "lodynest migrate plan" to review them, then re-run with --on-conflict <merge|keep-source|keep-target|keep-both> --yes.`
+      );
+    }
+
+    const result = applyDataMigration({
+      sourceDir,
+      targetDir,
+      sourceWorkspaceId,
+      targetWorkspaceId,
+      includeFiles,
+      defaultConflictResolution: onConflictRaw as ConflictResolution | undefined,
     });
-  });
+
+    if (json) {
+      console.log(JSON.stringify(result, null, 2));
+      return;
+    }
+    console.log(`Migration completed: ${result.sourceDir} -> ${result.targetDir}`);
+    console.log(
+      `  Added: ${result.applied.added}, Merged: ${result.applied.merged}, Overwritten: ${result.applied.overwritten}, Kept both: ${result.applied.keptBoth}, Skipped: ${result.applied.skipped}`
+    );
+    if (result.backupDir) {
+      console.log(`  Backup: ${result.backupDir}`);
+    }
+    return;
+  }
+
+  throw new Error(`Unknown migrate subcommand "${sub}". Use inspect, plan, or apply.`);
 }
 
 export async function runCli(argv: readonly string[]): Promise<void> {
@@ -878,12 +1134,24 @@ export async function runCli(argv: readonly string[]): Promise<void> {
   }
 
   const [command, ...rest] = restArgs;
+  if (command === 'host') {
+    const { flags } = parseFlags(rest);
+    await startUnifiedHostFromCli({
+      flags,
+      defaultWithAgent: true,
+    });
+    return;
+  }
   if (command === 'server') {
     await handleServerCommand(rest);
     return;
   }
   if (command === 'cloud') {
     await handleCloudCommand(rest);
+    return;
+  }
+  if (command === 'migrate' && !rest.includes('--from-oss')) {
+    await handleMigrateCommand(rest);
     return;
   }
   await forwardToUpstreamCli(restArgs, { forceLocal, explicitHeadless });

@@ -17,8 +17,23 @@ export const contentStreamsToken = action({
     rejectedToken: v.optional(v.string()),
     rpcOnly: v.optional(v.literal(true)),
   },
-  handler: async (ctx, args) => {
-    const resolved = await ctx.runQuery(internal.lib.e2eeDb.resolveContentAccessInternal, {
+  handler: async (
+    ctx,
+    args
+  ): Promise<{
+    attachmentToken?: string;
+    token: string;
+    bucketId: string;
+    gatewayBaseUrl: string;
+    expiresIn: number;
+    expiresAt: number;
+  }> => {
+    const resolved: {
+      accountId: string;
+      workspaceId: string;
+      genesisHash: string;
+      deviceKeyHex: string;
+    } = await ctx.runQuery(internal.lib.e2eeDb.resolveContentAccessInternal, {
       workspaceId: args.workspaceId,
       credential: args.credential,
       cliToken: args.cliToken,
@@ -28,16 +43,19 @@ export const contentStreamsToken = action({
     const bucketId = 'e2ee';
     const ttlSeconds = 300; // <= 8 minutes (480s)
 
-    const streamJwt = await ctx.runAction(internal.lib.jwtAction.mintEdDsaJwt, {
-      sub: resolved.accountId,
-      workspaceId: resolved.workspaceId,
-      kind: 'streams',
-      ttlSeconds,
-      bucketId,
-      genesisHash: resolved.genesisHash,
-      deviceKeyHex: resolved.deviceKeyHex,
-      ...(args.rpcOnly ? { rpcOnly: true } : {}),
-    });
+    const streamJwt: { token: string; expiresIn: number; expiresAt: number } = await ctx.runAction(
+      internal.lib.jwtAction.mintEdDsaJwt,
+      {
+        sub: resolved.accountId,
+        workspaceId: resolved.workspaceId,
+        kind: 'streams',
+        ttlSeconds,
+        bucketId,
+        genesisHash: resolved.genesisHash,
+        deviceKeyHex: resolved.deviceKeyHex,
+        ...(args.rpcOnly ? { rpcOnly: true } : {}),
+      }
+    );
 
     if (args.rpcOnly) {
       return {
@@ -49,14 +67,15 @@ export const contentStreamsToken = action({
       };
     }
 
-    const attachmentJwt = await ctx.runAction(internal.lib.jwtAction.mintEdDsaJwt, {
-      sub: resolved.accountId,
-      workspaceId: resolved.workspaceId,
-      kind: 'attachment',
-      ttlSeconds,
-      genesisHash: resolved.genesisHash,
-      deviceKeyHex: resolved.deviceKeyHex,
-    });
+    const attachmentJwt: { token: string; expiresIn: number; expiresAt: number } =
+      await ctx.runAction(internal.lib.jwtAction.mintEdDsaJwt, {
+        sub: resolved.accountId,
+        workspaceId: resolved.workspaceId,
+        kind: 'attachment',
+        ttlSeconds,
+        genesisHash: resolved.genesisHash,
+        deviceKeyHex: resolved.deviceKeyHex,
+      });
 
     return {
       attachmentToken: attachmentJwt.token,

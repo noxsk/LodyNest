@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -8,11 +10,71 @@ import {
   generatePrivateRootCa,
   generateServerLeafCert,
 } from '../../../packages/pki/src/index.ts';
-import type { CloudProfile } from '../../../packages/cli/src/profiles.ts';
+import {
+  LOCAL_HOST_PROFILE_ID,
+  upsertLocalHostProfile,
+  type CloudProfile,
+} from '../../../packages/cli/src/profiles.ts';
+import { initServerState } from '../../../packages/server/src/index.ts';
+import {
+  readDesktopHostPreferences,
+  renderLocalHostBootingHtml,
+  writeDesktopHostPreferences,
+} from '../src/embedded-server.ts';
+import { startLocalRendererServer } from '../src/local-renderer-server.ts';
+import { resolveLocalOnboardingWorkspaceContext } from '../src/local-onboarding-context.ts';
+import { resolveLodyNestWorkspaceBrandName } from '../src/local-sidebar-brand-policy.ts';
+import {
+  insertLodyNestServerTab,
+  insertLodyNestSettingsTabs,
+  LODYNEST_MIGRATION_TAB_ID,
+  LODYNEST_SERVER_TAB_ID,
+  transformUpstreamDesktopSettingsModal,
+} from '../../web/src/selfhost-settings-tabs-policy.ts';
+import {
+  buildDaemonInstallCommands,
+  LODYNEST_SERVER_QUICKSTART_COMMAND,
+  shouldShowLodyNestLocalInterconnectGuide,
+} from '../../web/src/selfhost-daemon-installation.ts';
+import {
+  buildLodyNestAboutLinks,
+  LODYNEST_DOCKER_URL,
+  LODYNEST_ISSUES_URL,
+  LODYNEST_RELEASES_URL,
+  LODYNEST_REPO_URL,
+  LODYNEST_SELFHOST_DOCS_URL,
+  LODY_UPSTREAM_DISCORD_URL,
+  LODY_UPSTREAM_LICENSE_URL,
+  LODY_UPSTREAM_REPO_URL,
+  resolveLodySiteLocalePrefix,
+} from '../../web/src/selfhost-about-links.ts';
+import {
+  canUseNativeSystemFolderPicker,
+  transformUpstreamAddLocalProjectDialog,
+} from '../../web/src/selfhost-native-folder-picker-policy.ts';
+import { transformUpstreamTodayCompanion } from '../src/local-today-companion-policy.ts';
+import {
+  collectSourceDocumentStyles,
+  mirrorTodayCompanionDocumentStyles,
+  readStyleElementCss,
+} from '../src/local-today-companion-styles.ts';
+import {
+  getDesktopMenuCopy,
+  readPreferredSystemLanguagesArg,
+  resolveDesktopLocale,
+  serializePreferredSystemLanguagesArg,
+} from '../src/desktop-i18n.ts';
+import {
+  injectServerSubmenuIntoTemplate,
+  isApplicationMenuTemplate,
+  SERVER_MENU_ID,
+} from '../src/menu-injection.ts';
 import {
   getDesktopConnectionStateSnapshot,
+  renderCloudLoadFailureHtml,
   resolveDesktopLaunchContext,
   resolveDesktopProfileContext,
+  resolveLocalEngineEntry,
   verifyElectronCertWithPinnedCa,
 } from '../src/profile-bridge.ts';
 import { sanitizeBundleSymlinks } from '../../../scripts/local-desktop-after-pack.mjs';
@@ -227,4 +289,837 @@ test('sanitizeBundleSymlinks preserves valid internal framework symlinks and fix
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('startLocalRendererServer never serves SPA HTML on API routes and returns JSON null for Better Auth get-session', async () => {
+  const webDist = fs.mkdtempSync(path.join(os.tmpdir(), 'lodynest-local-renderer-'));
+  let server: { origin: string; close: () => Promise<void> } | null = null;
+  try {
+    fs.mkdirSync(path.join(webDist, 'assets'), { recursive: true });
+    fs.writeFileSync(path.join(webDist, 'index.html'), '<!doctype html><html><body>SPA</body></html>', 'utf8');
+    fs.writeFileSync(path.join(webDist, 'assets', 'app.js'), 'console.log("ok");', 'utf8');
+
+    server = await startLocalRendererServer(webDist);
+
+    // 1. Better Auth get-session must return 200 JSON null (never index.html)
+    const sessionRes = await fetch(`${server.origin}/api/auth/get-session`);
+    assert.equal(sessionRes.status, 200);
+    assert.match(sessionRes.headers.get('content-type') ?? '', /^application\/json/);
+    assert.equal(await sessionRes.json(), null);
+
+    // 2. Time sync endpoint returns valid JSON with numeric serverTime
+    const timeRes = await fetch(`${server.origin}/api/time`);
+    assert.equal(timeRes.status, 200);
+    const timeBody = (await timeRes.json()) as { serverTime?: unknown };
+    assert.equal(typeof timeBody.serverTime, 'number');
+
+    // 3. Other backend paths return structured JSON 404 (never index.html)
+    for (const apiPath of ['/api/query', '/ds/stream', '/bootstrap', '/files/abc']) {
+      const res = await fetch(`${server.origin}${apiPath}`);
+      assert.equal(res.status, 404, `expected 404 for ${apiPath}`);
+      assert.match(res.headers.get('content-type') ?? '', /^application\/json/);
+      const body = (await res.json()) as { error?: string };
+      assert.equal(body.error, 'no_server_connected');
+    }
+
+    // 4. /runtime-env.js returns JS bound to the loopback origin
+    const envRes = await fetch(`${server.origin}/runtime-env.js`);
+    assert.equal(envRes.status, 200);
+    assert.match(envRes.headers.get('content-type') ?? '', /^application\/javascript/);
+    const envJs = await envRes.text();
+    assert.ok(envJs.includes(server.origin));
+
+    // 5. Static assets and SPA deep routes work normally
+    const assetRes = await fetch(`${server.origin}/assets/app.js`);
+    assert.equal(assetRes.status, 200);
+    assert.equal(await assetRes.text(), 'console.log("ok");');
+
+    const loginRes = await fetch(`${server.origin}/login`);
+    assert.equal(loginRes.status, 200);
+    assert.match(loginRes.headers.get('content-type') ?? '', /^text\/html/);
+    assert.ok((await loginRes.text()).includes('SPA'));
+
+    // 6. Malformed URI encoding returns 400 JSON instead of crashing
+    const malformedRes = await new Promise<number>((resolve, reject) => {
+      const parsed = new URL(server!.origin);
+      const req = http.request(
+        { hostname: parsed.hostname, port: parsed.port, path: '/%E0%A4%A', method: 'GET' },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode ?? 0);
+        }
+      );
+      req.on('error', reject);
+      req.end();
+    });
+    assert.equal(malformedRes, 400);
+
+    // 7. WebSocket upgrades are rejected cleanly with 404
+    const upgradeLine = await new Promise<string>((resolve, reject) => {
+      const parsed = new URL(server!.origin);
+      const sock = net.connect(Number(parsed.port), parsed.hostname, () => {
+        sock.write(
+          'GET /api/1.33.1/sync HTTP/1.1\r\n' +
+            `Host: ${parsed.host}\r\n` +
+            'Upgrade: websocket\r\n' +
+            'Connection: Upgrade\r\n' +
+            'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n' +
+            'Sec-WebSocket-Version: 13\r\n\r\n'
+        );
+      });
+      let data = '';
+      sock.on('data', (chunk) => {
+        data += chunk.toString('utf8');
+      });
+      sock.on('end', () => resolve(data.split('\r\n')[0] ?? ''));
+      sock.on('error', reject);
+    });
+    assert.equal(upgradeLine, 'HTTP/1.1 404 Not Found');
+  } finally {
+    if (server) await server.close();
+    fs.rmSync(webDist, { recursive: true, force: true });
+  }
+});
+
+test('resolveLocalEngineEntry detects bundled local-engine.js and reports localRuntimeAvailable', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lodynest-local-engine-'));
+  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lodynest-local-state-'));
+  try {
+    assert.equal(resolveLocalEngineEntry([tmpDir]), null);
+
+    const enginePath = path.join(tmpDir, 'local-engine.js');
+    fs.writeFileSync(enginePath, '// bundled local engine\n', 'utf8');
+    assert.equal(resolveLocalEngineEntry([tmpDir]), enginePath);
+
+    const snapshot = getDesktopConnectionStateSnapshot(homeDir, { localRuntimeAvailable: true });
+    assert.equal(snapshot.mode, 'local');
+    assert.equal(snapshot.localRuntimeAvailable, true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(homeDir, { recursive: true, force: true });
+  }
+});
+
+test('renderCloudLoadFailureHtml escapes untrusted inputs and exposes one-click Local Mode fallback', () => {
+  const htmlWithLocal = renderCloudLoadFailureHtml({
+    serverName: 'Homelab <script>alert(1)</script>',
+    targetOrigin: 'https://203.0.113.10:8443/</script>',
+    errorDescription: 'ERR_CONNECTION_REFUSED (-102)',
+    localRuntimeAvailable: true,
+  });
+  assert.ok(htmlWithLocal.includes('Homelab &lt;script&gt;alert(1)&lt;/script&gt;'));
+  assert.ok(htmlWithLocal.includes('Use Local Mode (No Server)'));
+  assert.ok(htmlWithLocal.includes('Retry connection'));
+  assert.ok(!htmlWithLocal.includes('203.0.113.10:8443/</script>'));
+
+  const htmlWithoutLocal = renderCloudLoadFailureHtml({
+    serverName: 'Homelab',
+    targetOrigin: 'https://203.0.113.10:8443',
+    errorDescription: 'ERR_CONNECTION_REFUSED (-102)',
+    localRuntimeAvailable: false,
+  });
+  assert.ok(!htmlWithoutLocal.includes('Use Local Mode (No Server)'));
+});
+
+test('injectServerSubmenuIntoTemplate injects Server menu into macOS/Linux app menus and ignores context menus', () => {
+  const contextMenu = [{ label: 'Copy' }, { label: 'Paste' }];
+  assert.equal(isApplicationMenuTemplate(contextMenu), false);
+
+  const macTemplate = [
+    {
+      label: 'LodyNest',
+      submenu: [
+        { label: 'About LodyNest' },
+        { type: 'separator' as const },
+        { label: 'Settings…' },
+        { label: 'Check for Updates' },
+        { type: 'separator' as const },
+        { role: 'services' as const },
+        { type: 'separator' as const },
+        { role: 'quit' as const },
+      ],
+    },
+    { label: 'File', submenu: [{ label: 'Open Project' }] },
+    { label: 'Edit', submenu: [{ role: 'copy' as const }] },
+    { label: 'Help', role: 'help' as const, submenu: [{ label: 'Docs' }] },
+  ];
+  assert.equal(isApplicationMenuTemplate(macTemplate), true);
+
+  const serverItems = [
+    { label: 'Local Mode (No Server)', type: 'radio' as const, checked: true },
+    { label: 'Connect a Server…' },
+  ];
+
+  const macInjected = injectServerSubmenuIntoTemplate(macTemplate, serverItems, 'darwin');
+  const macAppSubmenu = macInjected[0]!.submenu as Array<{ id?: string; role?: string }>;
+  const serverIdx = macAppSubmenu.findIndex((item) => item.id === SERVER_MENU_ID);
+  const servicesIdx = macAppSubmenu.findIndex((item) => item.role === 'services');
+  assert.ok(serverIdx > 0, 'expected Server menu injected into macOS app submenu');
+  assert.ok(serverIdx < servicesIdx, 'expected Server menu placed before Services');
+
+  const linuxTemplate = [
+    {
+      label: 'File',
+      submenu: [
+        { label: 'Open Project' },
+        { type: 'separator' as const },
+        { label: 'Settings…' },
+        { type: 'separator' as const },
+        { role: 'quit' as const },
+      ],
+    },
+    { label: 'Edit', submenu: [{ role: 'copy' as const }] },
+    { label: 'View', submenu: [{ role: 'reload' as const }] },
+    { label: 'Help', role: 'help' as const, submenu: [{ label: 'Docs' }] },
+  ];
+  const linuxInjected = injectServerSubmenuIntoTemplate(linuxTemplate, serverItems, 'linux');
+  const fileSubmenu = linuxInjected[0]!.submenu as Array<{ id?: string; role?: string }>;
+  const linuxServerIdx = fileSubmenu.findIndex((item) => item.id === SERVER_MENU_ID);
+  const quitIdx = fileSubmenu.findIndex((item) => item.role === 'quit');
+  assert.ok(linuxServerIdx > 0 && linuxServerIdx < quitIdx);
+});
+
+test('desktop-i18n resolves system languages, round-trips preferred languages arg, and localizes menu & offline page', () => {
+  assert.equal(resolveDesktopLocale(['zh-Hans-SG', 'en-SG']), 'zh_CN');
+  assert.equal(resolveDesktopLocale(['zh-Hant-TW', 'en-US']), 'zh_Hant');
+  assert.equal(resolveDesktopLocale(['zh_HK']), 'zh_Hant');
+  assert.equal(resolveDesktopLocale(['ja-JP']), 'ja');
+  assert.equal(resolveDesktopLocale(['ko-KR']), 'ko');
+  assert.equal(resolveDesktopLocale(['es-ES']), 'es');
+  assert.equal(resolveDesktopLocale(['fr-FR']), 'fr');
+  assert.equal(resolveDesktopLocale(['ru-RU']), 'ru');
+  assert.equal(resolveDesktopLocale(['xx-Unknown']), 'en');
+
+  const serialized = serializePreferredSystemLanguagesArg(['zh-Hans-SG', 'en-SG']);
+  assert.deepEqual(
+    readPreferredSystemLanguagesArg(['--foo', serialized, '--bar']),
+    ['zh-Hans-SG', 'en-SG']
+  );
+  assert.deepEqual(readPreferredSystemLanguagesArg(['--foo']), []);
+
+  const zhMenu = getDesktopMenuCopy('zh_CN');
+  assert.equal(zhMenu.serverMenuLabel, '服务器');
+  assert.equal(zhMenu.localModeLabel, '本地模式（无需服务器）');
+
+  const zhHtml = renderCloudLoadFailureHtml({
+    serverName: '家庭节点',
+    targetOrigin: 'https://203.0.113.10:8443',
+    errorDescription: 'ERR_CONNECTION_REFUSED (-102)',
+    localRuntimeAvailable: true,
+    locale: 'zh_CN',
+  });
+  assert.ok(zhHtml.includes('<html lang="zh-CN">'));
+  assert.ok(zhHtml.includes('无法连接到 家庭节点'));
+  assert.ok(zhHtml.includes('使用本地模式（无需服务器）'));
+  assert.ok(zhHtml.includes('重新连接'));
+});
+
+test('resolveLocalOnboardingWorkspaceContext commits implicit local workspace during Local Mode onboarding', () => {
+  // Cloud mode never auto-commits
+  assert.equal(
+    resolveLocalOnboardingWorkspaceContext({
+      isLocalPlatform: false,
+      implicitWorkspace: { id: 'lw_123', slug: 'local' },
+      currentSlug: null,
+      currentWorkspaceId: null,
+    }),
+    null
+  );
+
+  // Pending implicit workspace (CLI still booting)
+  assert.equal(
+    resolveLocalOnboardingWorkspaceContext({
+      isLocalPlatform: true,
+      implicitWorkspace: null,
+      currentSlug: null,
+      currentWorkspaceId: null,
+    }),
+    null
+  );
+
+  // Fresh onboarding window with missing workspaceSlug -> commits implicit local workspace
+  assert.deepEqual(
+    resolveLocalOnboardingWorkspaceContext({
+      isLocalPlatform: true,
+      implicitWorkspace: { id: 'lw_abc', slug: 'local' },
+      currentSlug: null,
+      currentWorkspaceId: null,
+    }),
+    { slug: 'local', workspaceId: 'lw_abc' }
+  );
+
+  // Missing slug defaults to 'local'
+  assert.deepEqual(
+    resolveLocalOnboardingWorkspaceContext({
+      isLocalPlatform: true,
+      implicitWorkspace: { id: 'lw_abc', slug: null },
+      currentSlug: null,
+      currentWorkspaceId: null,
+    }),
+    { slug: 'local', workspaceId: 'lw_abc' }
+  );
+
+  // Already committed -> idempotent no-op
+  assert.equal(
+    resolveLocalOnboardingWorkspaceContext({
+      isLocalPlatform: true,
+      implicitWorkspace: { id: 'lw_abc', slug: 'local' },
+      currentSlug: 'local',
+      currentWorkspaceId: 'lw_abc',
+    }),
+    null
+  );
+});
+
+test('resolveLodyNestWorkspaceBrandName rebrands Local Mode sidebar nameplate to LodyNest without altering Cloud workspaces', () => {
+  assert.equal(
+    resolveLodyNestWorkspaceBrandName({ workspaceName: 'Lody', workspaceSwitcherEnabled: false }),
+    'LodyNest'
+  );
+  assert.equal(
+    resolveLodyNestWorkspaceBrandName({ workspaceName: 'local', workspaceSwitcherEnabled: false }),
+    'LodyNest'
+  );
+  assert.equal(
+    resolveLodyNestWorkspaceBrandName({ workspaceName: '', workspaceSwitcherEnabled: false }),
+    'LodyNest'
+  );
+  assert.equal(
+    resolveLodyNestWorkspaceBrandName({ workspaceName: 'Team Alpha', workspaceSwitcherEnabled: true }),
+    'Team Alpha'
+  );
+  assert.equal(
+    resolveLodyNestWorkspaceBrandName({ workspaceName: 'Lody', workspaceSwitcherEnabled: true }),
+    'Lody'
+  );
+});
+
+test('insertLodyNestServerTab places Server Management directly below preferences without duplicating', () => {
+  const upstream = [
+    { id: 'account' },
+    { id: 'preferences' },
+    { id: 'machines' },
+    { id: 'about' },
+  ];
+  const serverTab = { id: LODYNEST_SERVER_TAB_ID };
+
+  const inserted = insertLodyNestServerTab(upstream, serverTab);
+  assert.deepEqual(
+    inserted.map((t) => t.id),
+    ['account', 'preferences', LODYNEST_SERVER_TAB_ID, 'machines', 'about']
+  );
+
+  // Idempotent when already present
+  const again = insertLodyNestServerTab(inserted, serverTab);
+  assert.deepEqual(
+    again.map((t) => t.id),
+    ['account', 'preferences', LODYNEST_SERVER_TAB_ID, 'machines', 'about']
+  );
+
+  // Fallback when preferences is absent
+  const withoutPrefs = insertLodyNestServerTab([{ id: 'about' }], serverTab);
+  assert.deepEqual(
+    withoutPrefs.map((t) => t.id),
+    [LODYNEST_SERVER_TAB_ID, 'about']
+  );
+});
+
+test('transformUpstreamDesktopSettingsModal cleanly injects Server Management and Data Migration panels into real upstream modal', () => {
+  const upstreamModalPath = path.resolve(
+    import.meta.dirname,
+    '../../../../packages/components/src/components/settings/desktop-settings-modal.tsx'
+  );
+  const upstreamSource = fs.readFileSync(upstreamModalPath, 'utf8');
+  const transformed = transformUpstreamDesktopSettingsModal(
+    upstreamSource,
+    '/abs/selfhost-server-setting.tsx',
+    '/abs/selfhost-migration-setting.tsx'
+  );
+
+  assert.ok(
+    transformed.includes(
+      'import { LodyNestServerSettingsComponent } from "/abs/selfhost-server-setting.tsx";\n'
+    )
+  );
+  assert.ok(
+    transformed.includes(
+      'import { LodyNestMigrationSettingsComponent } from "/abs/selfhost-migration-setting.tsx";\n'
+    )
+  );
+  const hookIdx = transformed.indexOf('useAtom(settingsSelectedMachineIdAtom)');
+  const serverBranchIdx = transformed.indexOf(
+    `if ((tabId as string) === "${LODYNEST_SERVER_TAB_ID}") return <LodyNestServerSettingsComponent />;`
+  );
+  const migBranchIdx = transformed.indexOf(
+    `if ((tabId as string) === "${LODYNEST_MIGRATION_TAB_ID}") return <LodyNestMigrationSettingsComponent />;`
+  );
+  const switchIdx = transformed.indexOf('switch (tabId) {');
+  assert.ok(hookIdx > 0 && serverBranchIdx > hookIdx && migBranchIdx > serverBranchIdx && switchIdx > migBranchIdx);
+
+  // Idempotent
+  assert.equal(
+    transformUpstreamDesktopSettingsModal(
+      transformed,
+      '/abs/selfhost-server-setting.tsx',
+      '/abs/selfhost-migration-setting.tsx'
+    ),
+    transformed
+  );
+
+  // Guardrail fails loudly if upstream refactors the anchor
+  assert.throws(
+    () => transformUpstreamDesktopSettingsModal('export function Other() {}', '/abs/x.tsx'),
+    /SettingsTabContent/
+  );
+
+  // Multi-tab placement directly below preferences
+  const ordered = insertLodyNestSettingsTabs(
+    [{ id: 'account' }, { id: 'preferences' }, { id: 'machines' }],
+    [{ id: LODYNEST_SERVER_TAB_ID }, { id: LODYNEST_MIGRATION_TAB_ID }]
+  );
+  assert.deepEqual(
+    ordered.map((t) => t.id),
+    ['account', 'preferences', LODYNEST_SERVER_TAB_ID, LODYNEST_MIGRATION_TAB_ID, 'machines']
+  );
+});
+
+test('lodynest-i18n defines Server Management, Data Migration, and LodyNest developer attribution across all 8 languages', () => {
+  const i18nPath = path.resolve(import.meta.dirname, '../../web/src/lodynest-i18n.ts');
+  const source = fs.readFileSync(i18nPath, 'utf8');
+  for (const key of [
+    "'settings.tabs.serverManagement'",
+    "'settings.tabs.dataMigration'",
+    "'settings.serverManagement.lead'",
+    "'settings.serverManagement.developedByBadge'",
+    "'settings.serverManagement.developedByHelper'",
+    "'settings.migration.lead'",
+    "'settings.migration.shortLead'",
+    "'settings.migration.importFromLody'",
+    "'settings.migration.exportToLody'",
+    "'settings.migration.advancedToggle'",
+    "'settings.migration.summaryCounts'",
+    "'settings.migration.conflictsTitle'",
+    "'settings.migration.developedByHelper'",
+    "'settings.migration.footerAttribution'",
+  ]) {
+    const matches = source.split(key).length - 1;
+    assert.equal(matches, 8, `expected ${key} in all 8 locales, found ${matches}`);
+  }
+  assert.ok(source.includes('由 LodyNest 开发'));
+  assert.ok(source.includes('Developed by LodyNest'));
+});
+
+test('selfhost-daemon-installation builds LodyNest pairing commands and routes Local Mode to interconnect guide', () => {
+  assert.equal(shouldShowLodyNestLocalInterconnectGuide({ isLocalPlatform: true, createError: 'missing_context' }), true);
+  assert.equal(shouldShowLodyNestLocalInterconnectGuide({ isLocalPlatform: true, createError: null }), true);
+  assert.equal(shouldShowLodyNestLocalInterconnectGuide({ isLocalPlatform: false, createError: 'network' }), false);
+
+  const withToken = buildDaemonInstallCommands({ auth: 'tok_abc123' });
+  assert.equal(withToken.command, "lodynest cloud pair --token 'tok_abc123' && lodynest start");
+  assert.equal(withToken.windowsCommand, "lodynest cloud pair --token 'tok_abc123'; lodynest start");
+  assert.equal(withToken.command.includes('lody.ai'), false);
+
+  const generic = buildDaemonInstallCommands();
+  assert.ok(generic.command.includes('lodynest cloud connect'));
+  assert.ok(LODYNEST_SERVER_QUICKSTART_COMMAND.includes('lodynest server init'));
+  assert.throws(() => buildDaemonInstallCommands({ auth: 'bad\ntoken' }), /Invalid machine pairing credential/);
+
+  const i18nPath = path.resolve(import.meta.dirname, '../../web/src/lodynest-i18n.ts');
+  const i18nSource = fs.readFileSync(i18nPath, 'utf8');
+  for (const key of [
+    "'pairing.local.title'",
+    "'pairing.local.description'",
+    "'pairing.local.openServerSettings'",
+    "'pairing.cloud.bootstrapTitle'",
+  ]) {
+    const matches = i18nSource.split(key).length - 1;
+    assert.equal(matches, 8, `expected ${key} in all 8 locales, found ${matches}`);
+  }
+});
+
+test('selfhost-about-links points primary links to LodyNest and resolves upstream Lody links across locales', () => {
+  assert.equal(resolveLodySiteLocalePrefix('zh_CN'), '/zh');
+  assert.equal(resolveLodySiteLocalePrefix('zh-TW'), '/zh-hant');
+  assert.equal(resolveLodySiteLocalePrefix('ja-JP'), '/ja');
+  assert.equal(resolveLodySiteLocalePrefix('en-US'), '');
+  assert.equal(resolveLodySiteLocalePrefix(undefined), '');
+
+  const zhLinks = buildLodyNestAboutLinks('zh_CN');
+  assert.deepEqual(zhLinks.lodyNest, {
+    repo: LODYNEST_REPO_URL,
+    releases: LODYNEST_RELEASES_URL,
+    docs: LODYNEST_SELFHOST_DOCS_URL,
+    issues: LODYNEST_ISSUES_URL,
+    docker: LODYNEST_DOCKER_URL,
+  });
+  assert.equal(zhLinks.lodyNest.repo, 'https://github.com/noxsk/LodyNest');
+  assert.equal(zhLinks.lodyUpstream.website, 'https://lody.ai/zh/');
+  assert.equal(zhLinks.lodyUpstream.docs, 'https://lody.ai/zh/docs/');
+  assert.equal(zhLinks.lodyUpstream.download, 'https://lody.ai/zh/download');
+  assert.equal(zhLinks.lodyUpstream.repo, LODY_UPSTREAM_REPO_URL);
+  assert.equal(zhLinks.lodyUpstream.license, LODY_UPSTREAM_LICENSE_URL);
+  assert.equal(zhLinks.lodyUpstream.discord, LODY_UPSTREAM_DISCORD_URL);
+
+  const enLinks = buildLodyNestAboutLinks('en');
+  assert.equal(enLinks.lodyUpstream.website, 'https://lody.ai/');
+  assert.equal(enLinks.lodyUpstream.docs, 'https://lody.ai/docs/');
+  assert.equal(enLinks.lodyUpstream.download, 'https://lody.ai/download');
+
+  const i18nPath = path.resolve(import.meta.dirname, '../../web/src/lodynest-i18n.ts');
+  const i18nSource = fs.readFileSync(i18nPath, 'utf8');
+  for (const key of [
+    "'settings.about.lodyNestVersionLine'",
+    "'settings.about.lodyNestRepo'",
+    "'settings.about.upstreamBadge'",
+    "'settings.about.upstreamTitle'",
+    "'settings.about.upstreamDescription'",
+    "'settings.about.lodyWebsite'",
+    "'settings.about.lodyRepo'",
+    "'settings.about.lodyDocs'",
+    "'settings.about.lodyDownload'",
+    "'settings.about.lodyCommunity'",
+  ]) {
+    const matches = i18nSource.split(key).length - 1;
+    assert.equal(matches, 8, `expected ${key} in all 8 locales, found ${matches}`);
+  }
+});
+
+test('selfhost-native-folder-picker gates OS picker to local machine and injects cleanly into real upstream dialog', () => {
+  // Desktop Local Mode -> eligible
+  assert.equal(
+    canUseNativeSystemFolderPicker({
+      hasNativePicker: true,
+      isLocalPlatform: true,
+      localMachineId: null,
+      selectedMachineId: 'machine_local',
+      selectedMachineOnline: true,
+      selectedMachineCanAdd: true,
+    }),
+    true
+  );
+
+  // Desktop Cloud Mode browsing THIS local machine -> eligible
+  assert.equal(
+    canUseNativeSystemFolderPicker({
+      hasNativePicker: true,
+      isLocalPlatform: false,
+      localMachineId: 'machine_mac',
+      selectedMachineId: 'machine_mac',
+      selectedMachineOnline: true,
+      selectedMachineCanAdd: true,
+    }),
+    true
+  );
+
+  // Desktop Cloud Mode browsing a REMOTE Linux VPS -> ineligible
+  assert.equal(
+    canUseNativeSystemFolderPicker({
+      hasNativePicker: true,
+      isLocalPlatform: false,
+      localMachineId: 'machine_mac',
+      selectedMachineId: 'machine_remote_vps',
+      selectedMachineOnline: true,
+      selectedMachineCanAdd: true,
+    }),
+    false
+  );
+
+  // Regular web browser (no Electron dialog IPC) -> ineligible
+  assert.equal(
+    canUseNativeSystemFolderPicker({
+      hasNativePicker: false,
+      isLocalPlatform: true,
+      localMachineId: 'machine_mac',
+      selectedMachineId: 'machine_mac',
+      selectedMachineOnline: true,
+      selectedMachineCanAdd: true,
+    }),
+    false
+  );
+
+  // Offline or read-only machine -> ineligible
+  assert.equal(
+    canUseNativeSystemFolderPicker({
+      hasNativePicker: true,
+      isLocalPlatform: true,
+      localMachineId: 'machine_mac',
+      selectedMachineId: 'machine_mac',
+      selectedMachineOnline: false,
+      selectedMachineCanAdd: true,
+    }),
+    false
+  );
+
+  // Transform against REAL upstream add-local-project-dialog.tsx
+  const upstreamDialogPath = path.resolve(
+    import.meta.dirname,
+    '../../../../packages/components/src/components/local-projects/add-local-project-dialog.tsx'
+  );
+  const upstreamSource = fs.readFileSync(upstreamDialogPath, 'utf8');
+  const transformed = transformUpstreamAddLocalProjectDialog(
+    upstreamSource,
+    '/abs/selfhost-native-folder-picker.tsx'
+  );
+
+  assert.ok(
+    transformed.includes(
+      'import { LodyNestNativeFolderPickerAction } from "/abs/selfhost-native-folder-picker.tsx";\n'
+    )
+  );
+  assert.ok(transformed.includes('nativePickerAction={'));
+  assert.ok(transformed.includes('nativePickerAction?: ReactNode;'));
+  assert.ok(transformed.includes('{nativePickerAction}'));
+
+  // Idempotent
+  assert.equal(
+    transformUpstreamAddLocalProjectDialog(transformed, '/abs/selfhost-native-folder-picker.tsx'),
+    transformed
+  );
+
+  // Fails loudly on refactored upstream
+  assert.throws(
+    () => transformUpstreamAddLocalProjectDialog('export function Other() {}', '/abs/x.tsx'),
+    /add-local-project-dialog\.tsx/
+  );
+
+  // 8-language coverage
+  const i18nPath = path.resolve(import.meta.dirname, '../../web/src/lodynest-i18n.ts');
+  const i18nSource = fs.readFileSync(i18nPath, 'utf8');
+  for (const key of [
+    "'localProjects.add.systemPicker'",
+    "'localProjects.add.systemPickerHint'",
+    "'localProjects.add.systemPickerHomeNotice'",
+    "'localProjects.add.systemPickerFailed'",
+  ]) {
+    const matches = i18nSource.split(key).length - 1;
+    assert.equal(matches, 8, `expected ${key} in all 8 locales, found ${matches}`);
+  }
+});
+
+test('Desktop Built-in Server preferences, local-host loopback CA pinning, booting splash, and 8-language host i18n', () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'lodynest-desktop-host-home-'));
+  const tmpServer = fs.mkdtempSync(path.join(os.tmpdir(), 'lodynest-desktop-host-srv-'));
+  try {
+    // 1. Default preferences & round-trip persistence
+    const defaults = readDesktopHostPreferences(tmpServer);
+    assert.equal(defaults.enabled, false);
+    assert.equal(defaults.port, 8443);
+    assert.equal(defaults.withLocalAgent, true);
+
+    writeDesktopHostPreferences(
+      { version: 1, enabled: true, port: 9443, name: 'Studio Mac', withLocalAgent: true },
+      tmpServer
+    );
+    const reloaded = readDesktopHostPreferences(tmpServer);
+    assert.equal(reloaded.enabled, true);
+    assert.equal(reloaded.port, 9443);
+    assert.equal(reloaded.name, 'Studio Mac');
+
+    // 2. Local host profile registers loopback origin + passes strict SPKI CA pin verification
+    const init = initServerState({
+      dataDir: tmpServer,
+      port: 9443,
+      name: 'Studio Mac',
+      detectTailscale: false,
+    });
+    const profile = upsertLocalHostProfile({
+      port: 9443,
+      serverName: 'Studio Mac',
+      caCertPath: init.paths.caCertPath,
+      caFingerprintHex: init.caFingerprint.hex,
+      caFingerprintHuman: init.caFingerprint.humanCode,
+      homeDir: tmpHome,
+    });
+    assert.equal(profile.id, LOCAL_HOST_PROFILE_ID);
+    assert.equal(profile.publicOrigin, 'https://127.0.0.1:9443');
+    assert.equal(profile.isLocalHost, true);
+
+    const leafCertPem = fs.readFileSync(init.paths.leafCertPath, 'utf8');
+    const caCertPem = fs.readFileSync(profile.caCertPath, 'utf8');
+    assert.equal(
+      verifyElectronCertWithPinnedCa({
+        hostname: '127.0.0.1',
+        leafCertPem,
+        profile,
+        caCertPem,
+      }),
+      0
+    );
+
+    // 3. Booting splash escapes untrusted HTML
+    const splash = renderLocalHostBootingHtml({
+      title: 'Starting <script>x</script>',
+      subtitle: 'Preparing & verifying',
+    });
+    assert.ok(splash.includes('Starting &lt;script&gt;x&lt;/script&gt;'));
+    assert.ok(splash.includes('Preparing &amp; verifying'));
+
+    // 4. All 8 languages define Built-in Server UI keys
+    const i18nPath = path.resolve(import.meta.dirname, '../../web/src/lodynest-i18n.ts');
+    const i18nSource = fs.readFileSync(i18nPath, 'utf8');
+    for (const key of [
+      "'settings.serverManagement.shortLead'",
+      "'settings.serverManagement.connectionsTitle'",
+      "'settings.serverManagement.footerAttribution'",
+      "'settings.host.sectionTitle'",
+      "'settings.host.startButton'",
+      "'settings.host.stopButton'",
+      "'settings.host.connectSelfButton'",
+      "'settings.host.withAgentLabel'",
+      "'settings.host.advancedToggle'",
+      "'settings.host.credentialsToggle'",
+      "'settings.host.endpointsLabel'",
+      "'settings.host.invitesLabel'",
+      "'settings.host.kind.lan'",
+    ]) {
+      const matches = i18nSource.split(key).length - 1;
+      assert.equal(matches, 8, `expected ${key} in all 8 locales, found ${matches}`);
+    }
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+    fs.rmSync(tmpServer, { recursive: true, force: true });
+  }
+});
+
+test('local-today-companion transforms real upstream today-companion.tsx and mirrors body entry stylesheets + CSSOM plugin styles', async () => {
+  const upstreamPath = path.resolve(
+    import.meta.dirname,
+    '../../../../packages/components/src/components/today/today-companion.tsx'
+  );
+  const upstreamSource = fs.readFileSync(upstreamPath, 'utf8');
+  const transformed = transformUpstreamTodayCompanion(
+    upstreamSource,
+    '/abs/local-today-companion-styles.ts'
+  );
+
+  assert.ok(
+    transformed.includes(
+      'import { mirrorTodayCompanionDocumentStyles } from "/abs/local-today-companion-styles.ts";\n'
+    )
+  );
+  assert.ok(transformed.includes('mirrorTodayCompanionDocumentStyles(window.document, document)'));
+  assert.ok(transformed.includes('stylesReadyRef.current'));
+  assert.equal(transformed.includes("source.head.querySelectorAll('link[rel=\"stylesheet\"], style')"), false);
+
+  // Idempotent
+  assert.equal(
+    transformUpstreamTodayCompanion(transformed, '/abs/local-today-companion-styles.ts'),
+    transformed
+  );
+
+  // Guardrail fails loudly if upstream refactors anchors
+  assert.throws(
+    () => transformUpstreamTodayCompanion('export function TodayCompanion() {}', '/abs/x.ts'),
+    /today-companion\.tsx/
+  );
+
+  // Unit-verify style collection & CSSOM rule serialization with synthetic DOM stubs
+  type FakeEl = {
+    tagName: string;
+    href?: string;
+    textContent: string | null;
+    sheet?: { cssRules: Array<{ cssText: string }> } | null;
+    attributes: Record<string, string>;
+    listeners: Record<string, Array<() => void>>;
+    removed?: boolean;
+    setAttribute(k: string, v: string): void;
+    getAttribute(k: string): string | null;
+    removeAttribute(k: string): void;
+    addEventListener(type: string, fn: () => void): void;
+    remove(): void;
+  };
+  const makeEl = (tagName: string, extra?: Partial<FakeEl>): FakeEl => {
+    const el: FakeEl = {
+      tagName,
+      textContent: '',
+      attributes: {},
+      listeners: {},
+      setAttribute(k, v) {
+        this.attributes[k] = v;
+      },
+      getAttribute(k) {
+        return k in this.attributes ? this.attributes[k]! : null;
+      },
+      removeAttribute(k) {
+        delete this.attributes[k];
+      },
+      addEventListener(type, fn) {
+        (this.listeners[type] ??= []).push(fn);
+      },
+      remove() {
+        this.removed = true;
+      },
+      ...extra,
+    };
+    return el;
+  };
+
+  const headStyle = makeEl('STYLE', { textContent: 'html, body { margin: 0; }' });
+  const cssomPluginStyle = makeEl('STYLE', {
+    textContent: '',
+    sheet: { cssRules: [{ cssText: '@layer lody-plugin { .aqua { color: blue; } }' }] },
+  });
+  const bodyEntryLink = makeEl('LINK', {
+    href: 'file:///Applications/LodyNest.app/Contents/Resources/app.asar/out/renderer/assets/main-abc.css',
+  });
+
+  const sourceDoc = {
+    documentElement: Object.assign(makeEl('HTML'), {
+      className: 'dark palette-a',
+      style: { cssText: '--accent: red;' },
+      lang: 'zh-CN',
+      dir: 'ltr',
+      attributes: { 'data-theme': 'dark' } as Record<string, string>,
+    }),
+    head: {
+      querySelectorAll: (sel: string) =>
+        sel === 'link[rel="stylesheet"], style' ? [headStyle, cssomPluginStyle] : [],
+    },
+    body: {
+      querySelectorAll: (sel: string) =>
+        sel === ':scope > link[rel="stylesheet"]' ? [bodyEntryLink] : [],
+    },
+    defaultView: {},
+  } as unknown as Document;
+
+  assert.deepEqual(collectSourceDocumentStyles(sourceDoc), [
+    headStyle,
+    cssomPluginStyle,
+    bodyEntryLink,
+  ]);
+  assert.equal(readStyleElementCss(headStyle as unknown as Element), 'html, body { margin: 0; }');
+  assert.equal(
+    readStyleElementCss(cssomPluginStyle as unknown as Element),
+    '@layer lody-plugin { .aqua { color: blue; } }'
+  );
+
+  const appended: FakeEl[] = [];
+  const targetDoc = {
+    documentElement: Object.assign(makeEl('HTML'), {
+      className: '',
+      style: { cssText: '' },
+      lang: '',
+      dir: '',
+    }),
+    head: {
+      append: (el: FakeEl) => {
+        appended.push(el);
+      },
+    },
+    importNode: (orig: FakeEl) =>
+      makeEl(orig.tagName, { textContent: orig.textContent, sheet: null }),
+  } as unknown as Document;
+
+  const mirrored = mirrorTodayCompanionDocumentStyles(sourceDoc, targetDoc, { readyTimeoutMs: 50 });
+  assert.equal(appended.length, 3);
+  assert.equal(appended[0]!.textContent, 'html, body { margin: 0; }');
+  assert.equal(appended[1]!.textContent, '@layer lody-plugin { .aqua { color: blue; } }');
+  assert.equal(appended[2]!.attributes['href'], bodyEntryLink.href);
+  assert.equal(targetDoc.documentElement.className, 'dark palette-a');
+  assert.equal(targetDoc.documentElement.getAttribute('data-theme'), 'dark');
+
+  // Trigger load on the mirrored <link> and verify waitUntilReady resolves promptly
+  for (const fn of appended[2]!.listeners['load'] ?? []) fn();
+  await mirrored.waitUntilReady();
+  mirrored.dispose();
 });

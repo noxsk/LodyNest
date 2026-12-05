@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import http from 'node:http';
-import https from 'node:https';
+import http2 from 'node:http2';
 import net from 'node:net';
 import path from 'node:path';
 import type { Duplex } from 'node:stream';
@@ -51,10 +51,12 @@ export interface StartGatewayOptions {
 }
 
 export interface RunningGateway {
-  server: https.Server;
+  server: http2.Http2SecureServer;
   host: string;
   port: number;
   origin: string;
+  /** Hot-swaps the Leaf TLS certificate/key without restarting listeners or dropping the Root CA pin. */
+  updateTlsContext(input: { leafKeyPem: string; fullchainPem: string }): void;
   close(): Promise<void>;
 }
 
@@ -118,19 +120,62 @@ function buildWebCspHeader(): string {
   ].join('; ');
 }
 
+const HTTP2_FORBIDDEN_HEADERS = new Set([
+  'connection',
+  'keep-alive',
+  'proxy-connection',
+  'transfer-encoding',
+  'upgrade',
+]);
+
+function copyUpstreamRequestHeaders(req: http.IncomingMessage): http.OutgoingHttpHeaders {
+  const headers: http.OutgoingHttpHeaders = {};
+  for (const [key, value] of Object.entries(req.headers)) {
+    if (value === undefined) continue;
+    if (key.startsWith(':')) continue;
+    if (HTTP2_FORBIDDEN_HEADERS.has(key.toLowerCase())) continue;
+    headers[key] = value;
+  }
+  if (!headers.host) {
+    const authority = req.headers[':authority'];
+    if (typeof authority === 'string' && authority.length > 0) {
+      headers.host = authority;
+    }
+  }
+  return headers;
+}
+
+function sanitizeResponseHeaders(
+  req: http.IncomingMessage,
+  rawHeaders: http.IncomingHttpHeaders
+): http.OutgoingHttpHeaders {
+  const isHttp2 = req.httpVersionMajor >= 2;
+  const headers: http.OutgoingHttpHeaders = {};
+  for (const [key, value] of Object.entries(rawHeaders)) {
+    if (value === undefined) continue;
+    if (isHttp2 && HTTP2_FORBIDDEN_HEADERS.has(key.toLowerCase())) continue;
+    headers[key] = value;
+  }
+  return headers;
+}
+
 function proxyHttpRequest(
   req: http.IncomingMessage,
   res: http.ServerResponse,
   targetPort: number,
   prebufferedBody?: Buffer
 ): void {
-  const headers: http.OutgoingHttpHeaders = { ...req.headers };
-  delete headers['transfer-encoding'];
+  const headers = copyUpstreamRequestHeaders(req);
   if (prebufferedBody !== undefined) {
     headers['content-length'] = String(prebufferedBody.length);
   }
   headers['x-forwarded-proto'] = 'https';
-  if (req.socket.remoteAddress) {
+  if (typeof headers.host === 'string' && headers.host.trim().length > 0) {
+    const cleanHost = headers.host.trim();
+    headers['x-forwarded-host'] = cleanHost;
+    headers['x-lodynest-origin'] = `https://${cleanHost}`;
+  }
+  if (req.socket?.remoteAddress) {
     headers['x-forwarded-for'] = req.socket.remoteAddress;
   }
 
@@ -143,7 +188,10 @@ function proxyHttpRequest(
       headers,
     },
     (upstreamRes) => {
-      res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers);
+      res.writeHead(
+        upstreamRes.statusCode ?? 502,
+        sanitizeResponseHeaders(req, upstreamRes.headers)
+      );
       upstreamRes.pipe(res);
     }
   );
@@ -255,16 +303,35 @@ export async function startLodyNestGateway(options: StartGatewayOptions): Promis
     webDistDir: options.upstreams?.webDistDir,
   };
 
-  const server = https.createServer(
+  const activeH2Sessions = new Set<http2.ServerHttp2Session>();
+  const activeSockets = new Set<Duplex>();
+  const server = http2.createSecureServer(
     {
       key: options.leafKeyPem,
       cert: options.fullchainPem,
       minVersion: 'TLSv1.2',
+      allowHTTP1: true,
+      settings: {
+        // Single-origin Lody Web opens 8-15+ simultaneous SSE streams (presence,
+        // meta, workspace flock, shortcuts, RPC, per-machine flocks). HTTP/2
+        // multiplexing eliminates Chromium/Safari/Firefox's 6-connection HTTP/1.1 cap.
+        maxConcurrentStreams: 256,
+      },
     },
     (req, res) => {
-      void handleRequest(req, res);
+      void handleRequest(req as unknown as http.IncomingMessage, res as unknown as http.ServerResponse);
     }
   );
+  const trackSocket = (socket: Duplex) => {
+    activeSockets.add(socket);
+    socket.once('close', () => activeSockets.delete(socket));
+  };
+  server.on('connection', trackSocket);
+  server.on('secureConnection', trackSocket);
+  server.on('session', (session) => {
+    activeH2Sessions.add(session);
+    session.once('close', () => activeH2Sessions.delete(session));
+  });
 
   async function handleRequest(
     req: http.IncomingMessage,
@@ -476,9 +543,41 @@ export async function startLodyNestGateway(options: StartGatewayOptions): Promis
     host: actualHost,
     port: actualPort,
     origin,
+    updateTlsContext: (next) => {
+      server.setSecureContext({
+        key: next.leafKeyPem,
+        cert: next.fullchainPem,
+        minVersion: 'TLSv1.2',
+      });
+    },
     close: () =>
       new Promise<void>((resolve, reject) => {
-        server.close((err) => (err ? reject(err) : resolve()));
+        let settled = false;
+        const finish = (err?: Error) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(fallbackTimer);
+          if (err) reject(err);
+          else resolve();
+        };
+        const fallbackTimer = setTimeout(() => finish(), 3_000);
+        server.close((err) => finish(err ?? undefined));
+        for (const session of activeH2Sessions) {
+          try {
+            session.destroy();
+          } catch {
+            // Ignore already-closed sessions during shutdown
+          }
+        }
+        activeH2Sessions.clear();
+        for (const socket of activeSockets) {
+          try {
+            socket.destroy();
+          } catch {
+            // Ignore already-closed sockets during shutdown
+          }
+        }
+        activeSockets.clear();
       }),
   };
 }

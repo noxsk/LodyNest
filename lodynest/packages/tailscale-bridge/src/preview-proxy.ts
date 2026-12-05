@@ -272,7 +272,14 @@ export class TailscalePreviewProxy {
     }
 
     const { entry, upstreamPath } = resolved;
-    const headers: http.OutgoingHttpHeaders = { ...req.headers };
+    const headers: http.OutgoingHttpHeaders = {};
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (v === undefined || k.startsWith(':')) continue;
+      if (/^(?:connection|keep-alive|proxy-connection|transfer-encoding|upgrade)$/i.test(k)) {
+        continue;
+      }
+      headers[k] = v;
+    }
     headers.host = `${entry.targetHost}:${entry.targetPort}`;
     headers['x-forwarded-proto'] = 'https';
     headers['x-lodynest-preview-machine'] = entry.machineId;
@@ -286,7 +293,16 @@ export class TailscalePreviewProxy {
         headers,
       },
       (upstreamRes) => {
-        res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers);
+        const resHeaders: http.OutgoingHttpHeaders = {};
+        const isH2 = req.httpVersionMajor >= 2;
+        for (const [k, v] of Object.entries(upstreamRes.headers)) {
+          if (v === undefined) continue;
+          if (isH2 && /^(?:connection|keep-alive|proxy-connection|transfer-encoding|upgrade)$/i.test(k)) {
+            continue;
+          }
+          resHeaders[k] = v;
+        }
+        res.writeHead(upstreamRes.statusCode ?? 502, resHeaders);
         upstreamRes.pipe(res);
       }
     );

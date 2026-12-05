@@ -4,14 +4,16 @@ import { randomHex, requireE2eeDeviceAccess } from './lib/e2eeAuth';
 import { getAuthenticatedUser, requireAuthenticatedUser } from './lib/session';
 
 const offerValidator = v.object({
-  version: v.literal(1),
+  version: v.union(v.literal(1), v.literal(2)),
   workspaceId: v.string(),
   genesisHash: v.string(),
-  genesisRecordHex: v.string(),
+  genesisRecordHex: v.optional(v.string()),
   endorser: v.string(),
   token: v.string(),
   mode: v.union(v.literal('email'), v.literal('link')),
   expiresAt: v.number(),
+  checkpointPosition: v.optional(v.number()),
+  checkpointHash: v.optional(v.string()),
   signature: v.optional(v.string()),
 });
 
@@ -160,6 +162,7 @@ export const preview = query({
       workspaceName: ws?.name ?? inv.workspaceId,
       workspaceSlug: ws?.slug ?? null,
       offer: stripOfferSignature(parsedOffer),
+      ...(ws?.genesisRecordHex ? { genesisRecordHex: ws.genesisRecordHex } : {}),
       recipientEmailMasked: inv.recipientEmail ? maskEmail(inv.recipientEmail) : null,
       matchesRecipient,
     };

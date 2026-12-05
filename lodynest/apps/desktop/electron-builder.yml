@@ -4,15 +4,23 @@ protocols:
   - name: LodyNest Desktop
     schemes:
       - lodynest
+      - lody-oss
 directories:
   buildResources: build
   output: ../dist-packages
+beforePack: before-pack.mjs
+afterPack: after-pack.mjs
 files:
-  - dist-electron/**
+  - out/**
+  - resources/**
   - package.json
+asarUnpack:
+  - resources/**
 extraResources:
   - from: web-dist
     to: web-dist
+  - from: server
+    to: server
 # Keep both underscore (macOS) and hyphenated (Windows/Linux) en-US locales
 # so Chromium on Windows never crashes on localized native UI controls.
 electronLanguages:
@@ -24,6 +32,17 @@ mac:
   hardenedRuntime: false
   gatekeeperAssess: false
   notarize: false
+  extendInfo:
+    CFBundleLocalizations:
+      - en
+      - zh_CN
+      - zh_TW
+      - zh-Hant
+      - ja
+      - ko
+      - es
+      - fr
+      - ru
   target:
     - dmg
     - zip

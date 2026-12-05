@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import http from 'node:http';
 import { verifyEdDsaJwt, JwtVerificationError, type LodyNestJwtPayload } from './jwt.ts';
 import {
@@ -33,6 +34,25 @@ export interface StreamsHttpHandlerOptions {
   jwtPublicKeyPem: string;
   admissionHook?: E2eeStreamAdmissionHook;
   defaultLongPollTimeoutMs?: number;
+}
+
+function encodeMultipartMixed(
+  parts: ReadonlyArray<{ contentType: string; body: Buffer }>
+): { contentType: string; body: Buffer } {
+  const boundary = `lodynest-ds-${crypto.randomBytes(12).toString('hex')}`;
+  const chunks: Buffer[] = [];
+  for (const part of parts) {
+    chunks.push(
+      Buffer.from(`--${boundary}\r\nContent-Type: ${part.contentType}\r\n\r\n`, 'utf8'),
+      part.body,
+      Buffer.from('\r\n', 'utf8')
+    );
+  }
+  chunks.push(Buffer.from(`--${boundary}--\r\n`, 'utf8'));
+  return {
+    contentType: `multipart/mixed; boundary="${boundary}"`,
+    body: Buffer.concat(chunks),
+  };
 }
 
 function writeJson(res: http.ServerResponse, status: number, body: unknown): void {
@@ -158,8 +178,9 @@ export function createStreamsHttpHandler(
       return;
     }
 
-    // 3. Ephemeral presence channel (`?ephemeral=presence`)
-    const ephemeralChannel = url.searchParams.get('ephemeral')?.trim();
+    // 3. Ephemeral presence channel (`?ephemeral=presence` or compatibility alias `?awareness=presence`)
+    const ephemeralChannel =
+      url.searchParams.get('ephemeral')?.trim() || url.searchParams.get('awareness')?.trim();
     if (ephemeralChannel) {
       await handleEphemeral(req, res, url, bucketId, streamId, ephemeralChannel);
       return;
@@ -269,7 +290,7 @@ export function createStreamsHttpHandler(
       return;
     }
 
-    // 6. `/bootstrap`
+    // 6. `/bootstrap` (multipart/mixed contract required by `@loro-dev/streams-client`)
     if (subroute === 'bootstrap' && method === 'GET') {
       const stream = engine.getStream(bucketId, streamId);
       if (!stream) {
@@ -277,22 +298,29 @@ export function createStreamsHttpHandler(
         return;
       }
       const latestSnapOffset = engine.getLatestSnapshotOffset(bucketId, streamId);
-      const snap = latestSnapOffset !== null ? engine.getSnapshot(bucketId, streamId, latestSnapOffset) : null;
+      const snap =
+        latestSnapOffset !== null ? engine.getSnapshot(bucketId, streamId, latestSnapOffset) : null;
       const tail = engine.readFromOffset(bucketId, streamId, snap ? snap.snapshotOffset : 0);
-      const body = snap
-        ? Buffer.concat([snap.body, ...tail.entries.map((e) => e.body)])
-        : Buffer.concat(tail.entries.map((e) => e.body));
+      const parts: Array<{ contentType: string; body: Buffer }> = [
+        snap
+          ? { contentType: snap.contentType, body: snap.body }
+          : { contentType: stream.contentType, body: Buffer.alloc(0) },
+        ...tail.entries.map((entry) => ({ contentType: entry.contentType, body: entry.body })),
+      ];
+      const encoded = encodeMultipartMixed(parts);
+      const nextOffsetStr = encodeStreamOffset(stream.nextOffset);
       const headers: http.OutgoingHttpHeaders = {
-        'Content-Type': stream.contentType,
-        'Content-Length': body.length,
-        'Stream-Next-Offset': encodeStreamOffset(stream.nextOffset),
+        'Content-Type': encoded.contentType,
+        'Content-Length': encoded.body.length,
+        'Stream-Next-Offset': nextOffsetStr,
+        'Stream-Snapshot-Offset': snap ? encodeStreamOffset(snap.snapshotOffset) : '-1',
         'Stream-Up-To-Date': 'true',
+        'Stream-Closed': stream.closed ? 'true' : 'false',
+        'Stream-Cursor': nextOffsetStr,
+        'Cache-Control': 'no-store',
       };
-      if (snap) {
-        headers['Stream-Snapshot-Offset'] = encodeStreamOffset(snap.snapshotOffset);
-      }
       res.writeHead(200, headers);
-      res.end(body);
+      res.end(encoded.body);
       return;
     }
 
@@ -346,6 +374,8 @@ export function createStreamsHttpHandler(
         if (err instanceof StreamConflictError) {
           res.writeHead(409, {
             'Content-Type': 'application/json; charset=utf-8',
+            'Stream-CAS-Mismatch': 'true',
+            'Stream-Expected-Offset': encodeStreamOffset(expectedOffset),
             'Stream-Next-Offset': encodeStreamOffset(err.currentHead),
           });
           res.end(
@@ -403,6 +433,7 @@ export function createStreamsHttpHandler(
         'Content-Type': stream.contentType,
         'Stream-Next-Offset': encodeStreamOffset(stream.nextOffset),
         'Stream-Closed': stream.closed ? 'true' : 'false',
+        'Stream-Extensions': 'append-cas',
         'Cache-Control': 'no-store',
       };
       if (latestSnap !== null) {
@@ -457,12 +488,23 @@ export function createStreamsHttpHandler(
 
     if (method === 'GET') {
       const offsetParam = url.searchParams.get('offset') ?? '0';
-      let offset: number;
-      try {
-        offset = decodeStreamOffset(offsetParam);
-      } catch {
-        writeJson(res, 400, { error: 'invalid_offset' });
+      const isNowOffset = offsetParam === 'now';
+      const streamMeta = engine.getStream(bucketId, streamId);
+      if (!streamMeta) {
+        writeJson(res, 404, { error: 'stream_not_found' });
         return;
+      }
+
+      let offset: number;
+      if (isNowOffset) {
+        offset = streamMeta.nextOffset;
+      } else {
+        try {
+          offset = decodeStreamOffset(offsetParam);
+        } catch {
+          writeJson(res, 400, { error: 'invalid_offset' });
+          return;
+        }
       }
       const liveMode = url.searchParams.get('live');
 
@@ -479,7 +521,9 @@ export function createStreamsHttpHandler(
 
       if (liveMode === 'long-poll' && readResult.entries.length === 0) {
         const ac = new AbortController();
-        req.once('close', () => ac.abort());
+        res.once('close', () => {
+          if (!res.writableEnded) ac.abort();
+        });
         const timeoutParam = Number(url.searchParams.get('timeout'));
         const timeoutMs =
           Number.isFinite(timeoutParam) && timeoutParam > 0
@@ -488,10 +532,15 @@ export function createStreamsHttpHandler(
         const woke = await engine.waitForUpdate(bucketId, streamId, offset, timeoutMs, ac.signal);
         if (res.writableEnded || ac.signal.aborted) return;
         if (!woke) {
-          const headNow = engine.getStream(bucketId, streamId)?.nextOffset ?? offset;
+          const latestStream = engine.getStream(bucketId, streamId);
+          const headNow = latestStream?.nextOffset ?? offset;
+          const headStr = encodeStreamOffset(headNow);
           res.writeHead(204, {
-            'Stream-Next-Offset': encodeStreamOffset(headNow),
+            'Stream-Next-Offset': headStr,
             'Stream-Up-To-Date': 'true',
+            'Stream-Closed': latestStream?.closed ? 'true' : 'false',
+            'Stream-Cursor': headStr,
+            ...(isNowOffset ? { 'Stream-Content-Offset': encodeStreamOffset(offset) } : {}),
             'Cache-Control': 'no-store',
           });
           res.end();
@@ -501,27 +550,32 @@ export function createStreamsHttpHandler(
       }
 
       if (liveMode === 'sse') {
+        const initialHeadStr = encodeStreamOffset(offset);
         res.writeHead(200, {
           'Content-Type': 'text/event-stream; charset=utf-8',
+          'Stream-SSE-Data-Encoding': 'base64',
+          'Stream-Next-Offset': initialHeadStr,
+          'Stream-Cursor': initialHeadStr,
+          'Stream-Closed': streamMeta.closed ? 'true' : 'false',
+          ...(isNowOffset ? { 'Stream-Content-Offset': initialHeadStr } : {}),
           'Cache-Control': 'no-cache, no-transform',
-          Connection: 'keep-alive',
+          ...(req.httpVersionMajor < 2 ? { Connection: 'keep-alive' } : {}),
         });
 
         let cursorOffset = offset;
         const flushNewEntries = () => {
           const latest = engine.readFromOffset(bucketId, streamId, cursorOffset);
           for (const entry of latest.entries) {
-            const payload =
-              entry.contentType.includes('json') || entry.contentType.startsWith('text/')
-                ? entry.body.toString('utf8')
-                : entry.body.toString('base64');
-            res.write(`event: data\ndata: ${payload}\n\n`);
+            res.write(`event: data\ndata: ${entry.body.toString('base64')}\n\n`);
           }
           cursorOffset = latest.nextOffset;
+          const nextStr = encodeStreamOffset(cursorOffset);
           res.write(
             `event: control\ndata: ${JSON.stringify({
-              streamNextOffset: encodeStreamOffset(cursorOffset),
+              streamNextOffset: nextStr,
+              streamCursor: nextStr,
               upToDate: true,
+              streamClosed: latest.stream.closed,
             })}\n\n`
           );
         };
@@ -530,24 +584,57 @@ export function createStreamsHttpHandler(
         const unsubscribe = engine.subscribe(bucketId, streamId, () => {
           if (!res.writableEnded) flushNewEntries();
         });
-        req.once('close', () => {
+        const keepaliveTimer = setInterval(() => {
+          if (res.writableEnded) return;
+          const latestStream = engine.getStream(bucketId, streamId);
+          const nextStr = encodeStreamOffset(cursorOffset);
+          res.write(
+            `: keepalive\n\nevent: control\ndata: ${JSON.stringify({
+              streamNextOffset: nextStr,
+              streamCursor: nextStr,
+              upToDate: true,
+              streamClosed: latestStream?.closed ?? false,
+            })}\n\n`
+          );
+        }, 25_000);
+        keepaliveTimer.unref?.();
+        res.once('close', () => {
+          clearInterval(keepaliveTimer);
           unsubscribe();
           if (!res.writableEnded) res.end();
         });
         return;
       }
 
-      const payload = Buffer.concat(readResult.entries.map((e) => e.body));
+      const nextStr = encodeStreamOffset(readResult.nextOffset);
+      let outContentType = readResult.stream.contentType;
+      let outPayload: Buffer;
+      if (readResult.entries.length === 0) {
+        outPayload = Buffer.alloc(0);
+      } else if (readResult.entries.length === 1) {
+        outContentType = readResult.entries[0]!.contentType;
+        outPayload = readResult.entries[0]!.body;
+      } else {
+        const encoded = encodeMultipartMixed(
+          readResult.entries.map((entry) => ({
+            contentType: entry.contentType,
+            body: entry.body,
+          }))
+        );
+        outContentType = encoded.contentType;
+        outPayload = encoded.body;
+      }
       res.writeHead(200, {
-        'Content-Type': readResult.stream.contentType,
-        'Content-Length': payload.length,
-        'Stream-Next-Offset': encodeStreamOffset(readResult.nextOffset),
+        'Content-Type': outContentType,
+        'Content-Length': outPayload.length,
+        'Stream-Next-Offset': nextStr,
         'Stream-Up-To-Date': readResult.upToDate ? 'true' : 'false',
         'Stream-Closed': readResult.stream.closed ? 'true' : 'false',
-        'Stream-Cursor': encodeStreamOffset(readResult.nextOffset),
+        'Stream-Cursor': nextStr,
+        ...(isNowOffset ? { 'Stream-Content-Offset': encodeStreamOffset(offset) } : {}),
         'Cache-Control': 'no-store',
       });
-      res.end(payload);
+      res.end(outPayload);
       return;
     }
 
@@ -577,28 +664,43 @@ export function createStreamsHttpHandler(
 
     if (method === 'GET') {
       const liveMode = url.searchParams.get('live');
-      const existing = engine.readEphemeral(bucketId, streamId, channel);
+      const activeEntries = engine.readAllEphemeral(bucketId, streamId, channel);
       if (liveMode === 'sse') {
         res.writeHead(200, {
           'Content-Type': 'text/event-stream; charset=utf-8',
+          'Stream-SSE-Data-Encoding': 'base64',
           'Cache-Control': 'no-cache, no-transform',
-          Connection: 'keep-alive',
+          ...(req.httpVersionMajor < 2 ? { Connection: 'keep-alive' } : {}),
         });
-        if (existing) {
-          res.write(`event: data\ndata: ${existing.payload.toString('base64')}\n\n`);
+        // `@loro-dev/streams-crdt` ephemeral SSE contract requires the very first
+        // frame to be `event: bootstrap` (empty data when no peers are cached yet),
+        // followed by `event: data` for any remaining cached peer snapshots and live updates.
+        const firstPayload =
+          activeEntries.length > 0 ? activeEntries[0]!.payload.toString('base64') : '';
+        res.write(`event: bootstrap\ndata: ${firstPayload}\n\n`);
+        for (let i = 1; i < activeEntries.length; i += 1) {
+          res.write(`event: data\ndata: ${activeEntries[i]!.payload.toString('base64')}\n\n`);
         }
         const unsub = engine.subscribeEphemeral(bucketId, streamId, channel, (entry) => {
           if (!res.writableEnded) {
             res.write(`event: data\ndata: ${entry.payload.toString('base64')}\n\n`);
           }
         });
-        req.once('close', () => {
+        const keepaliveTimer = setInterval(() => {
+          if (!res.writableEnded) {
+            res.write(': keepalive\n\n');
+          }
+        }, 15_000);
+        keepaliveTimer.unref?.();
+        res.once('close', () => {
+          clearInterval(keepaliveTimer);
           unsub();
           if (!res.writableEnded) res.end();
         });
         return;
       }
 
+      const existing = activeEntries.length > 0 ? activeEntries[activeEntries.length - 1]! : null;
       if (!existing) {
         res.writeHead(204);
         res.end();

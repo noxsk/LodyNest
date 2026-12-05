@@ -19,7 +19,7 @@
 <p align="center">
   <a href="https://github.com/noxsk/LodyNest">
     <picture>
-      <img src="./site-docs/public/icon-mac.png" width="128"/>
+      <img src="./lodynest/assets/icons/icon-mac.png" width="128"/>
     </picture>
   </a>
 </p>

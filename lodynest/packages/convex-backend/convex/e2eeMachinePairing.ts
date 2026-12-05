@@ -3,7 +3,7 @@ import { v } from 'convex/values';
 import { hashDeviceCredential, requireE2eeDeviceAccess } from './lib/e2eeAuth';
 import { sha256Hex } from './lib/session';
 
-const remoteMachineOfferValidator = v.object({
+const remoteMachineOfferV1Validator = v.object({
   version: v.literal(1),
   accountId: v.string(),
   workspaceId: v.string(),
@@ -18,6 +18,29 @@ const remoteMachineOfferValidator = v.object({
   token: v.string(),
   signature: v.string(),
 });
+
+const remoteMachineOfferV2Validator = v.object({
+  version: v.literal(2),
+  accountId: v.string(),
+  workspaceId: v.string(),
+  genesisHash: v.string(),
+  membershipId: v.string(),
+  approverDeviceId: v.string(),
+  approverSigningPublicKey: v.string(),
+  checkpointPosition: v.number(),
+  checkpointHash: v.string(),
+  pairingSessionId: v.string(),
+  deploymentUrl: v.string(),
+  ingressUrl: v.string(),
+  expiresAt: v.number(),
+  token: v.string(),
+  signature: v.string(),
+});
+
+const remoteMachineOfferValidator = v.union(
+  remoteMachineOfferV1Validator,
+  remoteMachineOfferV2Validator
+);
 
 function toPairingStatus(row: {
   pairingSessionId: string;
@@ -162,6 +185,7 @@ export const authorizeExisting = mutation({
     if (row.materialJson) {
       const material = JSON.parse(row.materialJson) as {
         machineId?: string;
+        deviceId?: string;
         signingPublicKey?: string;
         credentialHash?: string;
       };
@@ -179,7 +203,7 @@ export const authorizeExisting = mutation({
             workspaceId: args.workspaceId,
             accountId: device.accountId,
             credentialHash: material.credentialHash.toLowerCase(),
-            signingPublicKey: material.signingPublicKey,
+            signingPublicKey: material.deviceId ?? material.signingPublicKey,
             machineId: material.machineId,
             kind: 'machine',
             createdAt: Date.now(),

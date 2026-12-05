@@ -167,6 +167,9 @@ try {
       vendorCloudCli: fs.existsSync(vendorCloudEntry),
       vendorLocalCli: fs.existsSync(vendorLocalEntry),
       convexBackendSchema: fs.existsSync(path.join(stageDir, 'packages/convex-backend/convex/schema.ts')),
+      convexDeployBundle: fs.existsSync(
+        path.join(stageDir, 'packages/convex-backend/dist/convex-deploy-bundle.json.br')
+      ),
     },
   };
   fs.writeFileSync(path.join(stageDir, 'BUILD_INFO.json'), `${JSON.stringify(buildInfo, null, 2)}\n`);

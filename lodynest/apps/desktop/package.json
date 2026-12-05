@@ -16,9 +16,13 @@
     "test": "node --test test/*.test.ts"
   },
   "dependencies": {
+    "@lodynest/blob-edge": "workspace:*",
     "@lodynest/cli": "workspace:*",
     "@lodynest/pki": "workspace:*",
-    "@lodynest/runtime-env-shim": "workspace:*"
+    "@lodynest/runtime-env-shim": "workspace:*",
+    "@lodynest/server": "workspace:*",
+    "@lodynest/streams-gateway": "workspace:*",
+    "@lodynest/tailscale-bridge": "workspace:*"
   },
   "devDependencies": {
     "electron": "44.9.3",

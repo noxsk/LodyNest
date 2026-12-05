@@ -67,11 +67,54 @@ export class StreamNotFoundError extends Error {
   }
 }
 
-interface EphemeralEntry {
+export interface EphemeralEntry {
   seq: number;
   payload: Buffer;
   contentType: string;
   updatedAt: number;
+}
+
+const EPHEMERAL_ENTRY_TTL_MS = 5 * 60 * 1000;
+const EPHEMERAL_MAX_ENTRIES_PER_CHANNEL = 256;
+const utf8FatalDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+function readPostcardVarUint(bytes: Uint8Array, offset: number): { value: number; next: number } | null {
+  let value = 0;
+  for (let i = 0; i < 5; i += 1) {
+    const idx = offset + i;
+    if (idx >= bytes.byteLength) return null;
+    const byte = bytes[idx]!;
+    value += (byte & 0x7f) * 2 ** (7 * i);
+    if ((byte & 0x80) === 0) {
+      return { value, next: idx + 1 };
+    }
+  }
+  return null;
+}
+
+/**
+ * Extracts the key of a single-entry Loro `EphemeralStore` update
+ * (`varint(1)`, `varint(keyLen)`, UTF-8 key bytes) so concurrent devices in the
+ * same workspace preserve independent presence slots instead of overwriting
+ * each other before a new client bootstraps.
+ */
+export function extractLoroEphemeralKey(payload: Uint8Array): string | null {
+  const count = readPostcardVarUint(payload, 0);
+  if (!count || count.value !== 1) return null;
+  const keyLen = readPostcardVarUint(payload, count.next);
+  if (!keyLen) return null;
+  const end = keyLen.next + keyLen.value;
+  if (end > payload.byteLength) return null;
+  try {
+    return utf8FatalDecoder.decode(payload.subarray(keyLen.next, end));
+  } catch {
+    return null;
+  }
+}
+
+interface EphemeralChannelBucket {
+  nextSeq: number;
+  entries: Map<string, EphemeralEntry>;
 }
 
 /**
@@ -84,7 +127,7 @@ interface EphemeralEntry {
 export class SqliteDurableStreamsEngine {
   private readonly db: DatabaseSync;
   private readonly emitter = new EventEmitter();
-  private readonly ephemeralState = new Map<string, EphemeralEntry>();
+  private readonly ephemeralState = new Map<string, EphemeralChannelBucket>();
   private closed = false;
 
   constructor(dbPath: string) {
@@ -413,6 +456,26 @@ export class SqliteDurableStreamsEngine {
 
   // --- Ephemeral presence side-channel (process-local, volatile) ---
 
+  private pruneExpiredEphemeral(bucket: EphemeralChannelBucket, now: number): void {
+    for (const [slotKey, entry] of bucket.entries) {
+      if (now - entry.updatedAt > EPHEMERAL_ENTRY_TTL_MS) {
+        bucket.entries.delete(slotKey);
+      }
+    }
+    while (bucket.entries.size > EPHEMERAL_MAX_ENTRIES_PER_CHANNEL) {
+      let oldestKey: string | null = null;
+      let oldestSeq = Infinity;
+      for (const [slotKey, entry] of bucket.entries) {
+        if (entry.seq < oldestSeq) {
+          oldestSeq = entry.seq;
+          oldestKey = slotKey;
+        }
+      }
+      if (oldestKey === null) break;
+      bucket.entries.delete(oldestKey);
+    }
+  }
+
   publishEphemeral(
     bucketId: string,
     streamId: string,
@@ -421,20 +484,36 @@ export class SqliteDurableStreamsEngine {
     contentType = 'application/octet-stream'
   ): EphemeralEntry {
     const key = this.ephemeralKey(bucketId, streamId, channel);
-    const prev = this.ephemeralState.get(key);
+    let bucket = this.ephemeralState.get(key);
+    if (!bucket) {
+      bucket = { nextSeq: 0, entries: new Map() };
+      this.ephemeralState.set(key, bucket);
+    }
+    const now = Date.now();
+    this.pruneExpiredEphemeral(bucket, now);
+    const seq = ++bucket.nextSeq;
     const next: EphemeralEntry = {
-      seq: (prev?.seq ?? 0) + 1,
+      seq,
       payload: Buffer.from(payload),
       contentType,
-      updatedAt: Date.now(),
+      updatedAt: now,
     };
-    this.ephemeralState.set(key, next);
+    const slotKey = extractLoroEphemeralKey(next.payload) ?? '__default__';
+    bucket.entries.set(slotKey, next);
     this.emitter.emit(key, next);
     return next;
   }
 
+  readAllEphemeral(bucketId: string, streamId: string, channel: string): EphemeralEntry[] {
+    const bucket = this.ephemeralState.get(this.ephemeralKey(bucketId, streamId, channel));
+    if (!bucket) return [];
+    this.pruneExpiredEphemeral(bucket, Date.now());
+    return [...bucket.entries.values()].sort((a, b) => a.seq - b.seq);
+  }
+
   readEphemeral(bucketId: string, streamId: string, channel: string): EphemeralEntry | null {
-    return this.ephemeralState.get(this.ephemeralKey(bucketId, streamId, channel)) ?? null;
+    const entries = this.readAllEphemeral(bucketId, streamId, channel);
+    return entries.length > 0 ? entries[entries.length - 1]! : null;
   }
 
   subscribeEphemeral(

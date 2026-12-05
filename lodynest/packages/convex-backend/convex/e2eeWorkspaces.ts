@@ -22,6 +22,7 @@ const appendRecordArgs = {
   workspaceId: v.string(),
   requestId: v.string(),
   recordHex: v.string(),
+  evidenceHex: v.optional(v.string()),
   credentialHash: v.optional(v.string()),
   signerCredential: v.optional(v.string()),
   machinePairingSessionId: v.optional(v.string()),
@@ -35,6 +36,8 @@ const historyArgs = {
   cursor: v.optional(v.string()),
   after: v.optional(v.string()),
   checkpoint: v.optional(v.object({ headHash: v.string(), length: v.number() })),
+  fromIndex: v.optional(v.number()),
+  limit: v.optional(v.number()),
 };
 
 // --- CloudApi `e2eeWorkspaces` namespace (10 public functions) ---
@@ -102,7 +105,7 @@ export const create = action({
     deviceCredentialHash: v.string(),
     developerMode: v.literal(true),
   },
-  handler: async (ctx, args) => {
+  handler: async (ctx, args): Promise<unknown> => {
     const identity = await ctx.auth.getUserIdentity();
     if (!identity) throw new Error('Unauthorized');
     return ctx.runMutation(internal.lib.e2eeDb.createWorkspaceInternal, {
@@ -116,7 +119,7 @@ export const create = action({
 
 export const deleteWorkspace = action({
   args: { workspaceId: v.string() },
-  handler: async (ctx, args) => {
+  handler: async (ctx, args): Promise<unknown> => {
     const identity = await ctx.auth.getUserIdentity();
     if (!identity) throw new Error('Unauthorized');
     return ctx.runMutation(internal.lib.e2eeDb.deleteWorkspaceInternal, {
@@ -128,7 +131,7 @@ export const deleteWorkspace = action({
 
 export const appendRecord = action({
   args: appendRecordArgs,
-  handler: async (ctx, args) => {
+  handler: async (ctx, args): Promise<unknown> => {
     const identity = await ctx.auth.getUserIdentity();
     return ctx.runMutation(internal.lib.e2eeDb.appendRecordInternal, {
       ...args,
@@ -139,12 +142,12 @@ export const appendRecord = action({
 
 export const appendRecordsBatch = action({
   args: { items: v.array(v.object(appendRecordArgs)) },
-  handler: async (ctx, args) => {
+  handler: async (ctx, args): Promise<{ items: unknown[] }> => {
     const identity = await ctx.auth.getUserIdentity();
-    const results = [];
+    const results: unknown[] = [];
     for (const item of args.items) {
       try {
-        const result = await ctx.runMutation(internal.lib.e2eeDb.appendRecordInternal, {
+        const result: unknown = await ctx.runMutation(internal.lib.e2eeDb.appendRecordInternal, {
           ...item,
           callerUserId: identity?.subject,
         });
@@ -163,7 +166,7 @@ export const appendRecordsBatch = action({
 
 export const history = action({
   args: historyArgs,
-  handler: async (ctx, args) => {
+  handler: async (ctx, args): Promise<unknown> => {
     const identity = await ctx.auth.getUserIdentity();
     return ctx.runQuery(internal.lib.e2eeDb.readHistoryPageInternal, {
       ...args,
@@ -174,12 +177,12 @@ export const history = action({
 
 export const historyBatch = action({
   args: { items: v.array(v.object(historyArgs)) },
-  handler: async (ctx, args) => {
+  handler: async (ctx, args): Promise<{ items: unknown[] }> => {
     const identity = await ctx.auth.getUserIdentity();
-    const results = [];
+    const results: unknown[] = [];
     for (const item of args.items) {
       try {
-        const result = await ctx.runQuery(internal.lib.e2eeDb.readHistoryPageInternal, {
+        const result: unknown = await ctx.runQuery(internal.lib.e2eeDb.readHistoryPageInternal, {
           ...item,
           callerUserId: identity?.subject,
         });

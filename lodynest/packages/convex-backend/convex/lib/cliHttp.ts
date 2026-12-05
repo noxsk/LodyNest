@@ -205,12 +205,48 @@ export const consumeInviteCode = internalMutation({
       .withIndex('by_code', (q) => q.eq('code', normalized))
       .first();
     if (!row) {
+      // Check synced invite records (pushed from server secrets.json on start / invite creation)
+      const syncedRaw = process.env.LODYNEST_SYNCED_INVITES_JSON?.trim();
+      if (syncedRaw) {
+        try {
+          const synced = JSON.parse(syncedRaw) as Array<{
+            code?: string;
+            maxUses?: number;
+            expiresAt?: string | null;
+          }>;
+          if (Array.isArray(synced)) {
+            const match = synced.find((item) => item?.code?.trim() === normalized);
+            if (match) {
+              const expiresAtMs = match.expiresAt ? Date.parse(match.expiresAt) : undefined;
+              if (expiresAtMs !== undefined && !Number.isNaN(expiresAtMs) && Date.now() > expiresAtMs) {
+                return { valid: false as const, reason: 'invite_expired' };
+              }
+              const maxUses =
+                typeof match.maxUses === 'number' && match.maxUses > 0 ? match.maxUses : 1;
+              await ctx.db.insert('invites', {
+                code: normalized,
+                maxUses,
+                used: 1,
+                createdAt: Date.now(),
+                ...(expiresAtMs !== undefined && !Number.isNaN(expiresAtMs)
+                  ? { expiresAt: expiresAtMs }
+                  : {}),
+                revoked: false,
+              });
+              return { valid: true as const };
+            }
+          }
+        } catch {
+          // Ignore malformed synced invite JSON
+        }
+      }
+
       // Allow matching configured bootstrap invite env var on first run
       const bootstrapCode = process.env.LODYNEST_BOOTSTRAP_INVITE_CODE?.trim();
       if (bootstrapCode && normalized === bootstrapCode) {
         await ctx.db.insert('invites', {
           code: bootstrapCode,
-          maxUses: 1,
+          maxUses: 5,
           used: 1,
           createdAt: Date.now(),
           revoked: false,

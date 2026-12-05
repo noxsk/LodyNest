@@ -177,19 +177,30 @@ export const getStreamToken = action({
     target: targetValidator,
     write: v.boolean(),
   },
-  handler: async (ctx, args) => {
+  handler: async (
+    ctx,
+    args
+  ): Promise<{
+    token: string;
+    expiresIn: number;
+    gatewayBaseUrl: string;
+    streamId: string;
+  }> => {
     const identity = await ctx.auth.getUserIdentity();
     if (!identity) throw new Error('Unauthorized');
     const streamId = buildShortcutStreamId(args.workspaceId, args.target);
     const gatewayBaseUrl = process.env.SITE_URL || 'https://127.0.0.1:8443';
-    const minted = await ctx.runAction(internal.lib.jwtAction.mintEdDsaJwt, {
-      sub: identity.subject,
-      workspaceId: args.workspaceId,
-      kind: 'streams',
-      ttlSeconds: 300,
-      streamId,
-      write: args.write,
-    });
+    const minted: { token: string; expiresIn: number; expiresAt: number } = await ctx.runAction(
+      internal.lib.jwtAction.mintEdDsaJwt,
+      {
+        sub: identity.subject,
+        workspaceId: args.workspaceId,
+        kind: 'streams',
+        ttlSeconds: 300,
+        streamId,
+        write: args.write,
+      }
+    );
     return {
       token: minted.token,
       expiresIn: minted.expiresIn,
@@ -205,7 +216,29 @@ export const getStreamTokenV2 = action({
     target: targetValidator,
     write: v.boolean(),
   },
-  handler: async (ctx, args) => {
+  handler: async (
+    ctx,
+    args
+  ): Promise<
+    | {
+        ok: false;
+        failure: {
+          kind: 'denied';
+          code: 'unauthenticated';
+          phase: 'authorize';
+          status: 401;
+        };
+      }
+    | {
+        ok: true;
+        grant: {
+          token: string;
+          expiresIn: number;
+          gatewayBaseUrl: string;
+          streamId: string;
+        };
+      }
+  > => {
     const identity = await ctx.auth.getUserIdentity();
     if (!identity) {
       return {
@@ -221,14 +254,17 @@ export const getStreamTokenV2 = action({
 
     const streamId = buildShortcutStreamId(args.workspaceId, args.target);
     const gatewayBaseUrl = process.env.SITE_URL || 'https://127.0.0.1:8443';
-    const minted = await ctx.runAction(internal.lib.jwtAction.mintEdDsaJwt, {
-      sub: identity.subject,
-      workspaceId: args.workspaceId,
-      kind: 'streams',
-      ttlSeconds: 300,
-      streamId,
-      write: args.write,
-    });
+    const minted: { token: string; expiresIn: number; expiresAt: number } = await ctx.runAction(
+      internal.lib.jwtAction.mintEdDsaJwt,
+      {
+        sub: identity.subject,
+        workspaceId: args.workspaceId,
+        kind: 'streams',
+        ttlSeconds: 300,
+        streamId,
+        write: args.write,
+      }
+    );
 
     return {
       ok: true as const,

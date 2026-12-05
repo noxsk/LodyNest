@@ -1,6 +1,6 @@
 # LodyNest
 
-**LodyNest** (`lodynest/`) is the self-hosted cloud hub and upstream-compatible client companion subtree inside the `LodyNest` fork of [Lody](..) (`v0.113.1` / `b04825a43`).
+**LodyNest** (`lodynest/`) is the self-hosted cloud hub and upstream-compatible client companion subtree inside the `LodyNest` fork of [Lody](..) (`v0.113.1` / `58825d683`).
 
 It provides full multi-device collaboration, zero-knowledge E2EE sync & recovery, Web / CLI / Electron desktop access, headless SSH & serverless local support, and Tailscale hybrid mesh networking **without modifying a single line of upstream Lody source code outside `lodynest/`** (keeping upstream sync 100% conflict-free).
 
@@ -8,27 +8,34 @@ It provides full multi-device collaboration, zero-knowledge E2EE sync & recovery
 
 - **Zero-Domain / Arbitrary Public Port Entry (`https://<public-ip>:8443`)**: Single-origin HTTPS reverse proxy unifying Convex RPC/WS, Better Auth & HTTP Actions, Loro Durable Streams, Blob/Attachment storage, Tailscale preview proxy, and Web SPA on ONE port.
 - **Zero-MITM Private PKI (`@lodynest/pki`)**: Pure Node `node:crypto` ECDSA P-256 10-year Private Root CA + multi-SAN Leaf certificates (IPv4, IPv6, Tailscale IP, MagicDNS, optional domain) with out-of-band SPKI SHA-256 fingerprint pinning via `lodynest://v1?url=...&ca=...` Bootstrap URIs and `/bootstrap` trust downloads (`.crt` + Apple `.mobileconfig`).
-- **100% Upstream CloudApi Compatibility (`packages/convex-backend`)**: Implements all **31/31 namespaces (184/184 functions)** of upstream `@lody/cloud-api` including full M2 E2EE (ledger, key mailbox, epoch staging, join/account/auto/member/machine pairing, machine sharing CAS, recovery vault, security events), P0 core, P1 collab (usage, prompt shortcuts, session sharing), cloudMachines stub, and invite-only email/password Better Auth.
+- **100% Upstream CloudApi Compatibility (`packages/convex-backend`)**: Implements all **31/31 namespaces (186/186 functions)** of upstream `@lody/cloud-api` including full M2 E2EE (ledger, key mailbox, epoch staging, join/account/auto/member/machine pairing, machine sharing CAS, recovery vault, security events), P0 core, P1 collab (usage, prompt shortcuts, session sharing), cloudMachines stub, and invite-only email/password Better Auth.
 - **SQLite-First Zero-External-DB Architecture**: Embedded WAL `node:sqlite` Durable Streams (`@lodynest/streams-gateway`) with LSCE v2 + Content v0 Ed25519 E2EE admission, disk-backed Blob/Attachment edge (`@lodynest/blob-edge`), and managed `convex-local-backend` SQLite runtime — no external Postgres, Redis, S3, or mandatory Docker.
 - **Tailscale Hybrid Mesh (`@lodynest/tailscale-bridge`)**: Dynamic Leaf SAN cert sync (preserving pinned Root CA SPKI), SSRF-guarded authenticated `/preview-proxy/:machineId/:token/*` replacing `cloudflared`, and optional self-hosted `derper` strictly enforcing `--verify-clients`.
+- **Universal Host Mode (Any LodyNest Can Be a Server — GUI or Terminal)**:
+  - **One-Command Terminal Host (`lodynest host`)**: Auto-discovers LAN + Tailscale endpoints, generates multi-SAN Private PKI, auto-downloads & extracts `convex-local-backend` (macOS/Linux/Windows), auto-deploys the pre-compiled pure-V8 Convex bundle (`convex-deploy-bundle.json.br`, zero `npm`/`npx`/Node worker dependency), and automatically connects the local machine as an online Agent Host.
+  - **Built-in Desktop Server (`apps/desktop`)**: Enable **This Device as Server** right inside `Settings → Server Management` or the native `Server` menu to host a full LodyNest Hub + embedded Cloud Agent Host from `LodyNest.app` (bound strictly to the Desktop process lifecycle — stops cleanly on quit), complete with live LAN/Tailscale Bootstrap URIs, Root CA fingerprint, admin credentials, instant live-synced invite codes, and one-click local Desktop self-connect.
 - **Native UI Fusion & Zero-Friction Multi-Mode Clients**:
-  - **CLI (`@lodynest/cli`)**: Supports **Serverless Local mode** (`lodynest cloud mode local` / `lodynest --local ...`), **Headless / SSH mode** (auto-detects no-display/SSH, `lodynest cloud login --email ... --password-stdin`, `lodynest cloud pair --token ...`, `--install` systemd/launchd daemons), and multi-server Cloud profiles with isolated `LODY_DATA_DIR` & `NODE_EXTRA_CA_CERTS`.
-  - **Web SPA (`@lodynest/web`)**: Zero-edit reuse of upstream `Lody/packages/components/src` via `/runtime-env.js`, `@lodynest/runtime-env-shim`, native `@lody/ui` StyleX `LoginPage` (`LoginDitherVisual` + `WindowDragStrip`), and native `CompactSection` inside `Settings → About`.
-  - **Electron Desktop (`apps/desktop`)**: Launches straight into Local (serverless) or active Cloud mode with zero blocking wall, isolated `userData` per mode/server, strict SPKI-pinned `setCertificateVerifyProc`, native OS `Lody → Server` radio menu, and in-place `Settings → About → Server` management.
+  - **CLI (`@lodynest/cli`)**: Supports **Universal Host mode** (`lodynest host`), **Serverless Local mode** (`lodynest cloud mode local` / `lodynest --local ...`), **Headless / SSH mode** (auto-detects no-display/SSH, `lodynest cloud login --email ... --password-stdin`, `lodynest cloud pair --token ...`, `--install` systemd/launchd daemons), and multi-server Cloud profiles with isolated `LODY_DATA_DIR` & `NODE_EXTRA_CA_CERTS`.
+  - **Web SPA (`@lodynest/web`)**: Zero-edit reuse of upstream `Lody/packages/components/src` via `/runtime-env.js`, `@lodynest/runtime-env-shim`, native `@lody/ui` StyleX `LoginPage` (`LoginDitherVisual` + `WindowDragStrip`), and native `Settings → Server Management` + `Settings → Data Migration`.
+  - **Electron Desktop (`apps/desktop`)**: Launches straight into Local (serverless), Remote Cloud, or Built-in Server mode with zero blocking wall, isolated `userData` per mode/server, strict SPKI-pinned `setCertificateVerifyProc`, native OS `Server` menu, and in-place Built-in Server & profile management.
 
 ## Quick Start
 
-### 1. Initialize & Start Hub on a Public VPS
+### 1. Turn Any Machine Into a Server + Agent Host (Zero Config)
 
 ```bash
-# Initialize Private Root CA, multi-SAN Leaf cert, admin credentials, and initial invite code
-node packages/cli/bin/lodynest.mjs server init --public-ip <YOUR_PUBLIC_IP> --port 8443
+# Terminal / VPS / Homelab / LAN Desktop (auto-discovers LAN + Tailscale IPs,
+# auto-downloads Convex, auto-deploys backend, and brings this machine online as an Agent Host)
+node packages/cli/bin/lodynest.mjs host
 
-# Start the single-origin HTTPS gateway (plus embedded Streams, Blob Edge, Preview Proxy & Convex if installed)
+# Or explicit VPS initialization & server-only start:
+node packages/cli/bin/lodynest.mjs server init --public-ip <YOUR_PUBLIC_IP> --port 8443
 node packages/cli/bin/lodynest.mjs server start
 ```
 
-Open `https://<YOUR_PUBLIC_IP>:8443/bootstrap` in a browser to download the Root CA (`.crt` or Apple `.mobileconfig`), or copy the printed `lodynest://v1?...` Bootstrap URI.
+Or open **LodyNest Desktop → Settings → Server Management → This Device as Server → Start Server**.
+
+Open `https://<HOST>:8443/bootstrap` in a browser to download the Root CA (`.crt` or Apple `.mobileconfig`), or copy any printed/displayed `lodynest://v1?...` Bootstrap URI.
 
 ### 2. Connect a Development Machine (GUI, Headless SSH, or Serverless Local)
 
@@ -75,7 +82,7 @@ Dedicated zero-conflict workflows live in `.github/workflows/lodynest-ci.yml` an
 ## Upstream Sync & Verification
 
 ```bash
-# Verify all 4 upstream contract guards (21/21 VITE_* vars, 12 HTTP contracts, patches, 184/184 CloudApi)
+# Verify all 4 upstream contract guards (21/21 VITE_* vars, 12 HTTP contracts, patches, 186/186 CloudApi)
 npm run check:upstream-contracts
 
 # Run full unit, TLS pinning, HTTPS gateway, E2EE canary, Tailscale SSRF, desktop CA & daemon tests
@@ -94,7 +101,7 @@ LodyNest/
 │   ├── tailscale-bridge/  # SSRF-guarded /preview-proxy, --verify-clients derper spec & dynamic SAN cert sync
 │   ├── server/            # Single-origin HTTPS/WS gateway, Convex auth bridge & managed runtime supervisor
 │   ├── cli/               # Unified `lodynest` CLI (`server`, `cloud`, autostart templates & upstream pass-through)
-│   └── convex-backend/    # Complete 31/31 namespace (184/184 fn) Convex schema, functions & Better Auth HTTP router
+│   └── convex-backend/    # Complete 31/31 namespace (186/186 fn) Convex schema, functions & Better Auth HTTP router
 ├── apps/
 │   ├── web/               # Thin zero-edit Web SPA shell reusing ../packages/components
 │   └── desktop/           # Thin Electron multi-server launcher with isolated userData & pinned CA verifier

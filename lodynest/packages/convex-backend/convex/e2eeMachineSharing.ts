@@ -37,7 +37,7 @@ export const readHead = action({
     ...scopeArgs,
     includeVersion: v.optional(v.literal(true)),
   },
-  handler: async (ctx, args) => {
+  handler: async (ctx, args): Promise<unknown> => {
     return ctx.runQuery(internal.lib.e2eeMachineSharingDb.readHeadInternal, args);
   },
 });
@@ -47,7 +47,7 @@ export const readVersion = action({
     ...scopeArgs,
     revision: v.number(),
   },
-  handler: async (ctx, args) => {
+  handler: async (ctx, args): Promise<unknown> => {
     return ctx.runQuery(internal.lib.e2eeMachineSharingDb.readVersionInternal, args);
   },
 });
@@ -57,7 +57,7 @@ export const readRequest = action({
     ...scopeArgs,
     requestId: v.string(),
   },
-  handler: async (ctx, args) => {
+  handler: async (ctx, args): Promise<unknown> => {
     return ctx.runQuery(internal.lib.e2eeMachineSharingDb.readRequestInternal, args);
   },
 });
@@ -83,7 +83,7 @@ export const commit = action({
     requestId: v.string(),
     frameHex: v.string(),
   },
-  handler: async (ctx, args) => {
+  handler: async (ctx, args): Promise<unknown> => {
     return ctx.runMutation(internal.lib.e2eeMachineSharingDb.commitInternal, args);
   },
 });

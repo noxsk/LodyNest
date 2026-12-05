@@ -4,6 +4,7 @@ web-dist/
 dist-release/
 vendor-cli/
 apps/desktop/dist-electron/
+apps/desktop/dist-local-out/
 apps/desktop/dist-stage/
 apps/desktop/dist-packages/
 .env

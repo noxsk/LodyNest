@@ -9,7 +9,7 @@ import {
   generateServerLeafCert,
   type CaFingerprint,
 } from '../../pki/src/index.ts';
-import { probeLocalTailscale } from './tailscale.ts';
+import { discoverLocalNetworkEndpoints, formatHttpsOrigin } from './network.ts';
 
 export interface ServerPortsConfig {
   publicPort: number;
@@ -44,6 +44,7 @@ export interface InviteRecord {
 
 export interface ServerSecrets {
   version: 1;
+  convexInstanceName?: string;
   convexInstanceSecret: string;
   betterAuthSecret: string;
   streamsJwtPrivateKeyPem: string;
@@ -52,6 +53,8 @@ export interface ServerSecrets {
     email: string;
     passwordSaltHex: string;
     passwordHashHex: string;
+    /** Optional owner-only (`0600`) bootstrap password for local host agent auto-sign-in & first-run reveal. */
+    initialPassword?: string;
     createdAt: string;
   };
   invites: InviteRecord[];
@@ -128,7 +131,8 @@ function formatOrigin(host: string, port: number): string {
 
 export interface InitServerOptions {
   dataDir?: string;
-  publicIp: string;
+  /** Optional explicit public IP / host. When omitted, auto-discovers LAN / Tailscale / loopback addresses. */
+  publicIp?: string;
   port?: number;
   listenHost?: string;
   domain?: string;
@@ -137,6 +141,7 @@ export interface InitServerOptions {
   adminEmail?: string;
   adminPassword?: string;
   detectTailscale?: boolean;
+  includeLanIps?: boolean;
   force?: boolean;
 }
 
@@ -190,27 +195,41 @@ export function initServerState(options: InitServerOptions): InitServerResult {
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new RangeError(`Invalid port: ${port}`);
   }
-  const publicIp = options.publicIp.trim();
-  if (!publicIp) {
-    throw new Error('publicIp is required');
+  const explicitPublicIp = options.publicIp?.trim() || undefined;
+  if (options.publicIp !== undefined && !explicitPublicIp) {
+    throw new Error('publicIp cannot be empty when explicitly provided');
   }
   const domain = options.domain?.trim().toLowerCase() || undefined;
-  const tsProbe =
-    options.detectTailscale !== false ? probeLocalTailscale() : { available: false, running: false };
-  const tailscaleIp = options.tailscaleIp?.trim() || (tsProbe.running ? tsProbe.ipv4 : undefined);
+
+  const discovered = discoverLocalNetworkEndpoints({
+    port,
+    publicIp: explicitPublicIp,
+    domain,
+    tailscaleIp: options.tailscaleIp?.trim(),
+    detectTailscale: options.detectTailscale,
+  });
+
+  const publicIp = explicitPublicIp ?? discovered.primaryHost;
+  const tailscaleIp =
+    options.tailscaleIp?.trim() || (discovered.tailscale.running ? discovered.tailscale.ipv4 : undefined);
 
   const publicHost = domain ?? publicIp;
-  const publicOrigin = formatOrigin(publicHost, port);
-  const tailscaleOrigin = tailscaleIp ? formatOrigin(tailscaleIp, port) : undefined;
+  const publicOrigin = formatHttpsOrigin(publicHost, port);
+  const tailscaleOrigin = tailscaleIp ? formatHttpsOrigin(tailscaleIp, port) : undefined;
 
-  // 1. Generate Private Root CA + Multi-SAN Leaf
+  // 1. Generate Private Root CA + Multi-SAN Leaf (automatically includes LAN + Tailscale + loopback)
   const ca = generatePrivateRootCa({ commonName: `LodyNest Root CA (${publicHost})` });
-  const sanIps = [publicIp, '127.0.0.1', ...(tailscaleIp ? [tailscaleIp] : [])];
-  const sanDns = [
-    ...(domain ? [domain] : []),
-    ...(tsProbe.magicDnsName ? [tsProbe.magicDnsName] : []),
-    'localhost',
-  ];
+  const sanIps =
+    options.includeLanIps === false
+      ? Array.from(
+          new Set([
+            ...( /^\d{1,3}(\.\d{1,3}){3}$/.test(publicIp) || publicIp.includes(':') ? [publicIp] : []),
+            '127.0.0.1',
+            ...(tailscaleIp ? [tailscaleIp] : []),
+          ])
+        )
+      : discovered.sanIps;
+  const sanDns = discovered.sanDns;
   const leaf = generateServerLeafCert({
     caCertPem: ca.certPem,
     caKeyPem: ca.keyPem,
@@ -238,6 +257,7 @@ export function initServerState(options: InitServerOptions): InitServerResult {
 
   const secrets: ServerSecrets = {
     version: 1,
+    convexInstanceName: 'lodynest',
     convexInstanceSecret: crypto.randomBytes(32).toString('hex'),
     betterAuthSecret: crypto.randomBytes(32).toString('base64url'),
     streamsJwtPrivateKeyPem: jwtPair.privateKey
@@ -248,6 +268,7 @@ export function initServerState(options: InitServerOptions): InitServerResult {
       email: adminEmail,
       passwordSaltHex: hashed.saltHex,
       passwordHashHex: hashed.hashHex,
+      initialPassword: plainPassword,
       createdAt: nowIso,
     },
     invites: [
@@ -322,6 +343,9 @@ export function loadServerState(dataDir?: string): {
   }
   const config = JSON.parse(fs.readFileSync(paths.configPath, 'utf8')) as ServerConfig;
   const secrets = JSON.parse(fs.readFileSync(paths.secretsPath, 'utf8')) as ServerSecrets;
+  if (!secrets.convexInstanceName) {
+    secrets.convexInstanceName = 'lodynest';
+  }
   const caCertPem = fs.readFileSync(paths.caCertPath, 'utf8');
   const leafKeyPem = fs.readFileSync(paths.leafKeyPath, 'utf8');
   const fullchainPem = fs.readFileSync(paths.fullchainPath, 'utf8');
@@ -364,4 +388,23 @@ export function createInvite(options: {
   loaded.secrets.invites.push(record);
   writeSecretFile(loaded.paths.secretsPath, `${JSON.stringify(loaded.secrets, null, 2)}\n`);
   return record;
+}
+
+export function listInvites(dataDir?: string): InviteRecord[] {
+  const loaded = loadServerState(dataDir);
+  return loaded.secrets.invites;
+}
+
+export function updateServerConfig(
+  dataDir: string | undefined,
+  patch: Partial<Pick<ServerConfig, 'name' | 'publicHost' | 'publicOrigin' | 'tailscaleOrigin' | 'domain' | 'ports'>>
+): ServerConfig {
+  const loaded = loadServerState(dataDir);
+  const next: ServerConfig = {
+    ...loaded.config,
+    ...patch,
+    ports: patch.ports ? { ...loaded.config.ports, ...patch.ports } : loaded.config.ports,
+  };
+  fs.writeFileSync(loaded.paths.configPath, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
+  return next;
 }

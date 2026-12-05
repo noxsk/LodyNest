@@ -121,6 +121,13 @@ const webDistCandidates = [
 ].filter(Boolean);
 const webDistDir = webDistCandidates.find((dir) => fs.existsSync(path.join(dir, 'index.html')));
 
+const explicitConvexBundle = getArgValue('--convex-bundle');
+const convexBundleCandidates = [
+  explicitConvexBundle ? path.resolve(explicitConvexBundle) : undefined,
+  path.join(LODYNEST_ROOT, 'packages/convex-backend/dist/convex-deploy-bundle.json.br'),
+].filter(Boolean);
+const convexBundlePath = convexBundleCandidates.find((file) => fs.existsSync(file));
+
 // Verify Node binary supports `--build-sea`
 const helpCheck = spawnSync(process.execPath, ['--help'], { encoding: 'utf8' });
 if (!helpCheck.stdout?.includes('--build-sea')) {
@@ -233,6 +240,9 @@ runCli(process.argv.slice(2)).catch((error) => {
     if (webDistDir) {
       fs.cpSync(webDistDir, path.join(stageDir, 'web-dist'), { recursive: true });
     }
+    if (convexBundlePath) {
+      fs.copyFileSync(convexBundlePath, path.join(stageDir, 'convex-deploy-bundle.json.br'));
+    }
     fs.writeFileSync(
       path.join(stageDir, 'BUILD_INFO.json'),
       `${JSON.stringify(
@@ -244,6 +254,7 @@ runCli(process.argv.slice(2)).catch((error) => {
           nodeVersion: process.versions.node,
           builtAt: new Date().toISOString(),
           includesWebSpa: Boolean(webDistDir),
+          includesConvexBundle: Boolean(convexBundlePath),
         },
         null,
         2
@@ -256,11 +267,14 @@ runCli(process.argv.slice(2)).catch((error) => {
 
 Zero-dependency native binary for LodyNest Server & Cloud/Headless CLI.
 
-Quick start (VPS / Self-Hosted Hub):
+Quick start — Turn ANY machine into a LodyNest Server + Agent Host:
+  ./${binaryName} host
+
+Quick start — Dedicated VPS / Custom IP Hub:
   ./${binaryName} server init --public-ip <YOUR_PUBLIC_IP> --port 8443
   ./${binaryName} server start
 
-${webDistDir ? 'The bundled ./web-dist/ Web SPA is auto-detected and served automatically at https://<YOUR_PUBLIC_IP>:8443/.' : 'Pass --web-dist <path> to serve a pre-built Web SPA.'}
+${webDistDir ? 'The bundled ./web-dist/ Web SPA is auto-detected and served automatically at https://<HOST>:8443/.' : 'Pass --web-dist <path> to serve a pre-built Web SPA.'}
 
 Quick start (Client / Headless SSH machine):
   ./${binaryName} cloud connect "lodynest://v1?..."

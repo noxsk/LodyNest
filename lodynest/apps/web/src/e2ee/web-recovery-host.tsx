@@ -40,9 +40,17 @@ export function WebRecoveryHostProvider({
 }) {
   const enabled = useAtomValue(e2eeRecoveryVaultFeatureEnabledAtom);
   const session = authClient.useSession();
-  const identity = session.data
-    ? { accountId: session.data.user.id, sessionId: session.data.session.id }
-    : null;
+  const rawSession = session.data as
+    | { user?: { id?: unknown }; session?: { id?: unknown } }
+    | null
+    | undefined;
+  const identity =
+    rawSession &&
+    typeof rawSession === 'object' &&
+    typeof rawSession.user?.id === 'string' &&
+    typeof rawSession.session?.id === 'string'
+      ? { accountId: rawSession.user.id, sessionId: rawSession.session.id }
+      : null;
   const live = useRef(identity);
   live.current = identity;
 

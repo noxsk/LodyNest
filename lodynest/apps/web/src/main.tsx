@@ -12,6 +12,7 @@ import {
   initI18n,
   readStoredLanguagePreference,
 } from '@lody/components/i18n';
+import { languageAtom } from '@lody/components/atoms/settings';
 import { installClientLog } from '@lody/components/lib/client-log';
 import { installResizeObserverLoopErrorHandler } from '@lody/components/lib/resize-observer';
 import { convexClient } from '@lody/components/providers/convex-provider';
@@ -19,8 +20,10 @@ import { RecoveryAccountPage } from '@lody/components/components/settings/e2ee/r
 import { ErrorBoundary } from '@/components/error-boundary';
 import type { E2eeRuntimeFactory, E2eeWorkspaceRuntime } from '@lody/platform';
 import { authClient } from './auth';
+import { getDesktopBridge } from './desktop-bridge';
 import { webPersonalHost } from './e2ee/web-host';
 import { WebRecoveryHostProvider } from './e2ee/web-recovery-host';
+import { detectDesktopBridgeLanguage, ensureLodyNestI18nOverlay } from './lodynest-i18n';
 
 const stopDiagnostics = installClientLog();
 import.meta.hot?.dispose(stopDiagnostics);
@@ -33,8 +36,15 @@ if (!rootElement) {
 }
 
 async function boot(): Promise<void> {
-  const language = readStoredLanguagePreference() ?? detectBrowserLanguage() ?? fallbackLanguage;
+  const storedLanguage = readStoredLanguagePreference();
+  const detectedLanguage =
+    storedLanguage ?? detectDesktopBridgeLanguage(getDesktopBridge()) ?? detectBrowserLanguage();
+  const language = detectedLanguage ?? fallbackLanguage;
   await initI18n(language);
+  ensureLodyNestI18nOverlay(language);
+  if (!storedLanguage && detectedLanguage) {
+    jotaiStore.set(languageAtom, detectedLanguage);
+  }
 
   const encryptedHost = webPersonalHost(convexClient, Effect.runPromise);
   let activeRuntime: E2eeWorkspaceRuntime | undefined;

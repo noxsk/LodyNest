@@ -90,13 +90,17 @@ jobs:
         working-directory: lodynest
         run: node scripts/build-upstream-cli.mjs --mode both
 
+      - name: Build pre-compiled Convex deploy bundle
+        working-directory: lodynest
+        run: node scripts/build-convex-bundle.mjs
+
       - name: Build LodyNest Web SPA
         working-directory: lodynest
         run: node scripts/build-web.mjs --out-dir web-dist --version "${{ steps.meta.outputs.version }}"
 
-      - name: Verify LodyNest Desktop main & preload staging
+      - name: Verify unified LodyNest Desktop staging (Local + Cloud)
         working-directory: lodynest
-        run: node apps/desktop/scripts/build-desktop.mjs --stage-only --version "${{ steps.meta.outputs.version }}" --web-dist web-dist
+        run: node apps/desktop/scripts/build-desktop.mjs --stage-only --version "${{ steps.meta.outputs.version }}" --web-dist web-dist --local-cli-dist packages/cli/vendor-cli/local
 
       - name: Package runnable Server + CLI + Web SPA bundle (with smoke test)
         working-directory: lodynest
@@ -137,6 +141,14 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+      - name: Upload shared Convex deploy bundle for SEA job
+        uses: actions/upload-artifact@v4
+        with:
+          name: lodynest-ci-convex-bundle
+          path: lodynest/packages/convex-backend/dist/convex-deploy-bundle.json.br
+          if-no-files-found: error
+          retention-days: 1
+
   build-sea-linux:
     name: Build Standalone Linux x64 SEA Binary
     needs: [verify, build-runnable-bundle]
@@ -158,6 +170,12 @@ jobs:
         with:
           name: lodynest-ci-web-dist
           path: lodynest/web-dist
+
+      - name: Download pre-compiled Convex deploy bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: lodynest-ci-convex-bundle
+          path: lodynest/packages/convex-backend/dist
 
       - name: Install esbuild bundler
         shell: bash

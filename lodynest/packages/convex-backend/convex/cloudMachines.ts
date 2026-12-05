@@ -1,7 +1,7 @@
 import { action, mutation, query } from './_generated/server';
 import { ConvexError, v } from 'convex/values';
 
-// --- CloudApi `cloudMachines` namespace (8 public functions — managed Tonbo sandboxes disabled in self-hosted mode) ---
+// --- CloudApi `cloudMachines` namespace (10 public functions — managed Cloud Machines disabled in self-hosted mode) ---
 
 const cloudMachineShapeValidator = v.union(v.literal('m-4'), v.literal('m-8'), v.literal('b-16'));
 
@@ -22,7 +22,7 @@ export const getWorkspaceAccess = query({
     activeMachineCount: 0,
     defaultShape: 'm-4' as const,
     allowedShapes: [] as Array<'m-4' | 'm-8' | 'b-16'>,
-    tonboRegion: '',
+    region: '',
     activatedAt: null,
   }),
 });
@@ -69,4 +69,25 @@ export const sleep = action({
 export const remove = action({
   args: { workspaceId: v.string(), lodyMachineId: v.string() },
   handler: async () => cloudMachinesUnavailable(),
+});
+
+export const upsertScheduleAlarm = mutation({
+  args: {
+    workspaceId: v.string(),
+    lodyMachineId: v.string(),
+    scheduleId: v.string(),
+    enabled: v.boolean(),
+    trigger: v.any(),
+    activeFrom: v.number(),
+  },
+  handler: async () => ({ synced: false as const }),
+});
+
+export const deleteScheduleAlarm = mutation({
+  args: {
+    workspaceId: v.string(),
+    lodyMachineId: v.string(),
+    scheduleId: v.string(),
+  },
+  handler: async () => ({ deleted: false }),
 });

@@ -3,8 +3,11 @@ import crypto from 'node:crypto';
 import http from 'node:http';
 import test from 'node:test';
 import {
+  admitE2eeSnapshotBuffer,
+  admitE2eeUpdateBatchBuffer,
   createStreamsHttpHandler,
   encodeStreamOffset,
+  extractLoroEphemeralKey,
   JwtVerificationError,
   signEdDsaJwt,
   SqliteDurableStreamsEngine,
@@ -256,4 +259,306 @@ test('Durable Streams HTTP gateway enforces workspace prefix, rpcOnly, CAS, snap
     await new Promise<void>((r) => server.close(() => r()));
     engine.close();
   }
+});
+
+function makeLoroSingleEntryEphemeralPayload(key: string, valueBytes: Buffer): Buffer {
+  const keyBuf = Buffer.from(key, 'utf8');
+  return Buffer.concat([Buffer.from([1, keyBuf.length]), keyBuf, valueBytes]);
+}
+
+function readSseUntil(
+  port: number,
+  reqPath: string,
+  headers: Record<string, string>,
+  stopWhen: (raw: string) => boolean
+): Promise<{ status: number; headers: http.IncomingHttpHeaders; raw: string }> {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ hostname: '127.0.0.1', port, path: reqPath, method: 'GET', headers }, (res) => {
+      let raw = '';
+      const timer = setTimeout(() => {
+        req.destroy();
+        reject(new Error(`SSE timeout. Collected so far: ${JSON.stringify(raw)}`));
+      }, 4_000);
+      res.on('data', (chunk: Buffer) => {
+        raw += chunk.toString('utf8');
+        if (stopWhen(raw)) {
+          clearTimeout(timer);
+          req.destroy();
+          resolve({ status: res.statusCode ?? 0, headers: res.headers, raw });
+        }
+      });
+      res.on('error', () => {
+        // Ignore expected destroy-induced error after resolve
+      });
+    });
+    req.on('error', (err) => {
+      if ((err as NodeJS.ErrnoException).code !== 'ECONNRESET') reject(err);
+    });
+    req.end();
+  });
+}
+
+test('Durable Streams wire protocol supports multipart /bootstrap, CAS mismatch headers, offset=now, base64 SSE, and multi-device ephemeral bootstrap', async () => {
+  const pair = crypto.generateKeyPairSync('ed25519');
+  const privPem = pair.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+  const pubPem = pair.publicKey.export({ type: 'spki', format: 'pem' }).toString();
+
+  const engine = new SqliteDurableStreamsEngine(':memory:');
+  const handler = createStreamsHttpHandler({
+    engine,
+    jwtPublicKeyPem: pubPem,
+    defaultLongPollTimeoutMs: 5_000,
+  });
+  const server = http.createServer((req, res) => {
+    void handler(req, res);
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+  const port = (server.address() as { port: number }).port;
+
+  const token = signEdDsaJwt(
+    { kind: 'streams', sub: 'u1', workspaceId: 'ws_proto', scope: 'ordinary' },
+    privPem,
+    { expiresInSeconds: 600 }
+  ).token;
+  const authHeaders = { Authorization: `Bearer ${token}` };
+  const streamPath = '/ds/lody/ws_proto%3Ameta';
+
+  try {
+    // 1. Multi-entry stream -> GET /bootstrap returns multipart/mixed with Stream-Snapshot-Offset: -1
+    await request(port, { method: 'PUT', path: streamPath, headers: authHeaders });
+    await request(port, {
+      method: 'POST',
+      path: streamPath,
+      headers: { ...authHeaders, 'Content-Type': 'application/octet-stream' },
+      body: Buffer.from('chunk-1'),
+    });
+    await request(port, {
+      method: 'POST',
+      path: streamPath,
+      headers: { ...authHeaders, 'Content-Type': 'application/octet-stream' },
+      body: Buffer.from('chunk-2'),
+    });
+
+    const headRes = await request(port, { method: 'HEAD', path: streamPath, headers: authHeaders });
+    assert.equal(headRes.status, 200);
+    assert.equal(headRes.headers['stream-extensions'], 'append-cas');
+
+    const casConflict = await request(port, {
+      method: 'POST',
+      path: `${streamPath}/append-cas?offset=${encodeStreamOffset(0)}`,
+      headers: authHeaders,
+      body: Buffer.from('stale'),
+    });
+    assert.equal(casConflict.status, 409);
+    assert.equal(casConflict.headers['stream-cas-mismatch'], 'true');
+    assert.equal(casConflict.headers['stream-expected-offset'], encodeStreamOffset(0));
+    assert.equal(casConflict.headers['stream-next-offset'], encodeStreamOffset(14));
+
+    const bootNoSnap = await request(port, {
+      path: `${streamPath}/bootstrap`,
+      headers: authHeaders,
+    });
+    assert.equal(bootNoSnap.status, 200);
+    assert.match(String(bootNoSnap.headers['content-type']), /^multipart\/mixed; boundary="/);
+    assert.equal(bootNoSnap.headers['stream-snapshot-offset'], '-1');
+    assert.equal(bootNoSnap.headers['stream-next-offset'], encodeStreamOffset(14));
+    assert.equal(bootNoSnap.headers['stream-up-to-date'], 'true');
+    assert.equal(bootNoSnap.headers['stream-closed'], 'false');
+    assert.equal(bootNoSnap.headers['stream-cursor'], encodeStreamOffset(14));
+    const bootText = bootNoSnap.body.toString('utf8');
+    assert.ok(bootText.includes('chunk-1'));
+    assert.ok(bootText.includes('chunk-2'));
+
+    // Multi-entry GET from offset 0 also preserves discrete boundaries via multipart/mixed
+    const multiGet = await request(port, {
+      path: `${streamPath}?offset=0`,
+      headers: authHeaders,
+    });
+    assert.equal(multiGet.status, 200);
+    assert.match(String(multiGet.headers['content-type']), /^multipart\/mixed; boundary="/);
+
+    // 2. offset=now&live=long-poll emits Stream-Content-Offset and wakes on next append
+    const nowPoll = request(port, {
+      path: `${streamPath}?offset=now&live=long-poll&timeout=4000`,
+      headers: authHeaders,
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    await request(port, {
+      method: 'POST',
+      path: streamPath,
+      headers: authHeaders,
+      body: Buffer.from('chunk-3'),
+    });
+    const wokeNow = await nowPoll;
+    assert.equal(wokeNow.status, 200);
+    assert.equal(wokeNow.headers['stream-content-offset'], encodeStreamOffset(14));
+    assert.equal(wokeNow.headers['stream-next-offset'], encodeStreamOffset(21));
+    assert.equal(wokeNow.body.toString('utf8'), 'chunk-3');
+
+    // 3. Durable SSE sets Stream-SSE-Data-Encoding: base64 and delivers live base64 frames + control
+    const ssePromise = readSseUntil(
+      port,
+      `${streamPath}?offset=now&live=sse`,
+      authHeaders,
+      (raw) => raw.includes(Buffer.from('live-frame').toString('base64'))
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    await request(port, {
+      method: 'POST',
+      path: streamPath,
+      headers: authHeaders,
+      body: Buffer.from('live-frame'),
+    });
+    const sseRes = await ssePromise;
+    assert.equal(sseRes.status, 200);
+    assert.equal(sseRes.headers['stream-sse-data-encoding'], 'base64');
+    assert.ok(sseRes.raw.includes('event: control\n'));
+    assert.ok(sseRes.raw.includes('"streamCursor"'));
+    assert.ok(sseRes.raw.includes(`event: data\ndata: ${Buffer.from('live-frame').toString('base64')}\n\n`));
+
+    // 4. Ephemeral presence SSE: empty channel immediately emits `event: bootstrap`
+    const emptyPresence = await readSseUntil(
+      port,
+      `${streamPath}?ephemeral=presence&live=sse`,
+      authHeaders,
+      (raw) => raw.includes('event: bootstrap\ndata: \n\n')
+    );
+    assert.equal(emptyPresence.status, 200);
+    assert.equal(emptyPresence.headers['stream-sse-data-encoding'], 'base64');
+
+    // 5. Multi-device Loro ephemeral isolation: Device A and Device B preserve independent presence slots
+    const devAFrame = makeLoroSingleEntryEphemeralPayload('machine:dev-a', Buffer.from([0xaa, 0x01]));
+    const devBFrame = makeLoroSingleEntryEphemeralPayload('machine:dev-b', Buffer.from([0xbb, 0x02]));
+    assert.equal(extractLoroEphemeralKey(devAFrame), 'machine:dev-a');
+    assert.equal(extractLoroEphemeralKey(devBFrame), 'machine:dev-b');
+
+    await request(port, {
+      method: 'POST',
+      path: `${streamPath}?ephemeral=presence`,
+      headers: authHeaders,
+      body: devAFrame,
+    });
+    await request(port, {
+      method: 'POST',
+      path: `${streamPath}?awareness=presence`,
+      headers: authHeaders,
+      body: devBFrame,
+    });
+
+    const bothPeersSse = await readSseUntil(
+      port,
+      `${streamPath}?ephemeral=presence&live=sse`,
+      authHeaders,
+      (raw) =>
+        raw.includes(`event: bootstrap\ndata: ${devAFrame.toString('base64')}\n\n`) &&
+        raw.includes(`event: data\ndata: ${devBFrame.toString('base64')}\n\n`)
+    );
+    assert.equal(bothPeersSse.status, 200);
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()));
+    engine.close();
+  }
+});
+
+test('E2EE streams admission supports Content v1 frames (upstream #3860) and rejects forged/mismatched v1 frames', () => {
+  const genesisHash = '11'.repeat(32);
+  const signerDeviceId = crypto.randomBytes(32);
+  const signerDeviceHex = signerDeviceId.toString('hex');
+  const otherDeviceHex = '22'.repeat(32);
+
+  // Build valid LSCE v2 + Content v1 update batch (39 prefix + 24 nonce + 8 ct + 16 tag + 96 P-384 sig)
+  const lsceUpdateHeader = Buffer.from([76, 83, 67, 69, 2, 1, 0, 1, 0, 0, 3]);
+  const v1Prefix = Buffer.alloc(39);
+  v1Prefix[0] = 1; // Content v1
+  v1Prefix.writeUInt32BE(3, 1); // epoch = 3
+  v1Prefix.writeUInt16BE(0, 5); // docEpoch = 0
+  signerDeviceId.copy(v1Prefix, 7);
+  const v1Body = Buffer.concat([
+    v1Prefix,
+    crypto.randomBytes(24), // nonce
+    crypto.randomBytes(8), // ciphertext
+    crypto.randomBytes(16), // AEAD tag
+    crypto.randomBytes(96), // P-384 signature
+  ]);
+  const updateItem = Buffer.concat([lsceUpdateHeader, v1Body]);
+  const updateBatch = Buffer.alloc(4 + updateItem.length);
+  updateBatch.writeUInt32BE(updateItem.length, 0);
+  updateItem.copy(updateBatch, 4);
+
+  const admitted = admitE2eeUpdateBatchBuffer({
+    genesisHash,
+    resource: 'doc:abc',
+    streamId: 'ws1:doc:abc',
+    body: updateBatch,
+    expectedDeviceHex: signerDeviceHex,
+  });
+  assert.deepEqual(admitted, { frameCount: 1, epochs: [3] });
+
+  // Mismatched signerDeviceId rejected
+  assert.throws(
+    () =>
+      admitE2eeUpdateBatchBuffer({
+        genesisHash,
+        resource: 'doc:abc',
+        streamId: 'ws1:doc:abc',
+        body: updateBatch,
+        expectedDeviceHex: otherDeviceHex,
+      }),
+    /signer device/
+  );
+
+  // All-zero P-384 signature rejected
+  const zeroSigBatch = Buffer.from(updateBatch);
+  zeroSigBatch.fill(0, zeroSigBatch.length - 96);
+  assert.throws(
+    () =>
+      admitE2eeUpdateBatchBuffer({
+        genesisHash,
+        resource: 'doc:abc',
+        streamId: 'ws1:doc:abc',
+        body: zeroSigBatch,
+        expectedDeviceHex: signerDeviceHex,
+      }),
+    /P-384 content v1 signature/
+  );
+
+  // Valid LSCE v2 + Content v1 snapshot frame with exact continuationOffset
+  const offsetStr = encodeStreamOffset(42);
+  const offsetBuf = Buffer.from(offsetStr, 'ascii');
+  const snapPrefix = Buffer.alloc(39 + 2 + offsetBuf.length);
+  v1Prefix.copy(snapPrefix, 0);
+  snapPrefix.writeUInt16BE(offsetBuf.length, 39);
+  offsetBuf.copy(snapPrefix, 41);
+  const lsceSnapHeader = Buffer.from([76, 83, 67, 69, 2, 2, 0, 1, 0, 0, 4]);
+  const snapBody = Buffer.concat([
+    lsceSnapHeader,
+    snapPrefix,
+    crypto.randomBytes(24),
+    crypto.randomBytes(16),
+    crypto.randomBytes(16),
+    crypto.randomBytes(96),
+  ]);
+  const snapRes = admitE2eeSnapshotBuffer({
+    genesisHash,
+    resource: 'doc:abc',
+    streamId: 'ws1:doc:abc',
+    continuationOffset: offsetStr,
+    body: snapBody,
+    expectedDeviceHex: signerDeviceHex,
+  });
+  assert.deepEqual(snapRes, { epoch: 3, deviceHex: signerDeviceHex });
+
+  // Wrong continuationOffset rejected
+  assert.throws(
+    () =>
+      admitE2eeSnapshotBuffer({
+        genesisHash,
+        resource: 'doc:abc',
+        streamId: 'ws1:doc:abc',
+        continuationOffset: encodeStreamOffset(99),
+        body: snapBody,
+        expectedDeviceHex: signerDeviceHex,
+      }),
+    /invalid-snapshot-offset/
+  );
 });

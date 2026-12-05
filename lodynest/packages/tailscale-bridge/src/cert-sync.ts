@@ -2,9 +2,11 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { generateServerLeafCert } from '../../pki/src/index.ts';
 import {
+  discoverLocalNetworkEndpoints,
   getServerPaths,
   loadServerState,
   probeLocalTailscale,
+  resolveServerDataDir,
   type TailscaleProbeResult,
 } from '../../server/src/index.ts';
 
@@ -59,9 +61,10 @@ function parseCertSans(pem: string): { ips: Set<string>; dns: Set<string> } {
 export function syncTailscaleLeafCert(options?: {
   dataDir?: string;
   probeOverride?: TailscaleProbeResult;
+  includeLanIps?: boolean;
 }): CertSanSyncResult {
   const state = loadServerState(options?.dataDir);
-  const paths = getServerPaths(options?.dataDir);
+  const paths = getServerPaths(resolveServerDataDir(options?.dataDir));
   const ts = options?.probeOverride ?? probeLocalTailscale();
   const existing = parseCertSans(state.fullchainPem);
 
@@ -73,12 +76,31 @@ export function syncTailscaleLeafCert(options?: {
   let needsRenewal = false;
   const changes: string[] = [];
 
-  if (ts.tailscaleIp && !desiredIps.has(ts.tailscaleIp)) {
-    desiredIps.add(ts.tailscaleIp);
-    needsRenewal = true;
-    changes.push(`added Tailscale IP ${ts.tailscaleIp}`);
+  if (options?.includeLanIps !== false) {
+    const net = discoverLocalNetworkEndpoints({
+      port: state.config.ports.publicPort,
+      domain: state.config.domain,
+      detectTailscale: false,
+      tailscaleProbeOverride: ts,
+    });
+    for (const lanIp of net.lanIpv4s) {
+      if (!desiredIps.has(lanIp)) {
+        desiredIps.add(lanIp);
+        needsRenewal = true;
+        changes.push(`added LAN IP ${lanIp}`);
+      }
+    }
   }
-  if (ts.magicDnsName && !desiredDns.has(ts.magicDnsName.toLowerCase())) {
+
+  const tsIp = ts.running
+    ? (ts.ipv4 ?? (ts as { tailscaleIp?: string }).tailscaleIp)
+    : undefined;
+  if (tsIp && !desiredIps.has(tsIp)) {
+    desiredIps.add(tsIp);
+    needsRenewal = true;
+    changes.push(`added Tailscale IP ${tsIp}`);
+  }
+  if (ts.running && ts.magicDnsName && !desiredDns.has(ts.magicDnsName.toLowerCase())) {
     desiredDns.add(ts.magicDnsName.toLowerCase());
     needsRenewal = true;
     changes.push(`added MagicDNS ${ts.magicDnsName}`);
@@ -92,7 +114,7 @@ export function syncTailscaleLeafCert(options?: {
   if (!needsRenewal) {
     return {
       renewed: false,
-      reason: 'Leaf certificate SANs already include current Tailscale endpoints.',
+      reason: 'Leaf certificate SANs already include current LAN & Tailscale endpoints.',
       tailscale: ts,
       sanIps: Array.from(desiredIps),
       sanDns: Array.from(desiredDns),
@@ -113,9 +135,9 @@ export function syncTailscaleLeafCert(options?: {
   fs.writeFileSync(paths.leafCertPath, renewedLeaf.certPem, { mode: 0o644 });
   fs.writeFileSync(paths.fullchainPath, renewedLeaf.fullchainPem, { mode: 0o644 });
 
-  // Persist updated tailscaleOrigin in server.json
+  // Persist updated tailscaleOrigin in config.json
   const port = state.config.ports.publicPort;
-  const tsHost = ts.tailscaleIp ?? ts.magicDnsName;
+  const tsHost = tsIp ?? ts.magicDnsName;
   if (tsHost) {
     const nextConfig = {
       ...state.config,

@@ -11,6 +11,7 @@ export interface ManagedProcessSpec {
   optional?: boolean;
   autoRestart?: boolean;
   maxRestarts?: number;
+  onOutput?: (stream: 'stdout' | 'stderr', chunk: string) => void;
 }
 
 export type ManagedProcessState = 'stopped' | 'running' | 'missing' | 'failed';
@@ -53,6 +54,9 @@ export class ManagedProcessSupervisor {
   startAll(): void {
     this.stopping = false;
     for (const entry of this.entries.values()) {
+      if (entry.child && !entry.child.killed && entry.state === 'running') {
+        continue;
+      }
       this.startEntry(entry);
     }
   }
@@ -73,6 +77,20 @@ export class ManagedProcessSupervisor {
 
     entry.child = child;
     entry.state = 'running';
+
+    // Always drain piped stdio so long-lived daemons (Convex / Cloud Agent CLI)
+    // never stall on a full 64 KiB OS pipe buffer.
+    child.stdout?.on('data', (chunk: Buffer) => {
+      entry.spec.onOutput?.('stdout', chunk.toString('utf8'));
+    });
+    child.stderr?.on('data', (chunk: Buffer) => {
+      const text = chunk.toString('utf8');
+      entry.spec.onOutput?.('stderr', text);
+      const trimmed = text.trim();
+      if (trimmed) {
+        entry.lastError = trimmed.slice(-500);
+      }
+    });
 
     child.once('error', (err) => {
       entry.child = null;

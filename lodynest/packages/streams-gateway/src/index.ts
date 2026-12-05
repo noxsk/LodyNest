@@ -9,10 +9,12 @@ export {
 export {
   decodeStreamOffset,
   encodeStreamOffset,
+  extractLoroEphemeralKey,
   SqliteDurableStreamsEngine,
   StreamConflictError,
   StreamNotFoundError,
   type AppendResult,
+  type EphemeralEntry,
   type RecordBoundaryResult,
   type StreamMetaRow,
   type StreamRecordEntry,

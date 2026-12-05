@@ -40,6 +40,9 @@ import {
   redirectToElectronDeepLink,
 } from '@lody/components/lib/electron-oauth';
 import { getDesktopBridge, type DesktopConnectionState } from './desktop-bridge';
+import { ensureLodyNestI18nOverlay } from './lodynest-i18n';
+
+ensureLodyNestI18nOverlay();
 
 type AuthMode = 'sign-in' | 'sign-up';
 
@@ -93,19 +96,29 @@ export function LoginPage({ replaceLocation = replaceAppWindowLocation }: LoginP
   // Optional Desktop inline connection switch (lives quietly inside the existing footer row)
   const desktopBridge = getDesktopBridge();
   const [desktopState, setDesktopState] = useState<DesktopConnectionState | null>(null);
+  const [desktopStateResolved, setDesktopStateResolved] = useState<boolean>(() => !desktopBridge);
   const [connectionDrawerOpen, setConnectionDrawerOpen] = useState(false);
   const [bootstrapUri, setBootstrapUri] = useState('');
+  const [serverName, setServerName] = useState('');
   const [connectingServer, setConnectingServer] = useState(false);
 
   useEffect(() => {
-    if (!desktopBridge) return;
+    if (!desktopBridge) {
+      setDesktopStateResolved(true);
+      return;
+    }
     let cancelled = false;
     void desktopBridge
       .getState()
       .then((state) => {
-        if (!cancelled) setDesktopState(state);
+        if (!cancelled) {
+          setDesktopState(state);
+          setDesktopStateResolved(true);
+        }
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!cancelled) setDesktopStateResolved(true);
+      });
     return () => {
       cancelled = true;
     };
@@ -114,6 +127,10 @@ export function LoginPage({ replaceLocation = replaceAppWindowLocation }: LoginP
   const searchParams = getAppWindowSearchParams();
   const isElectronHandoff = searchParams.get('client_id') === 'electron';
   const isSignUp = mode === 'sign-up';
+  const isDesktopResolving = Boolean(desktopBridge && !desktopStateResolved);
+  const isDesktopUnconnected = Boolean(
+    desktopBridge && desktopStateResolved && (!desktopState || desktopState.mode === 'local')
+  );
   const entranceInitial = prefersReducedMotion ? false : 'hidden';
 
   const completePostAuthNavigation = useCallback(async () => {
@@ -187,12 +204,16 @@ export function LoginPage({ replaceLocation = replaceAppWindowLocation }: LoginP
     }
   };
 
-  const handleConnectNewServer = async () => {
+  const handleConnectNewServer = async (event?: FormEvent<HTMLFormElement>) => {
+    event?.preventDefault();
     if (!desktopBridge || !bootstrapUri.trim()) return;
     setError('');
     setConnectingServer(true);
     try {
-      const profile = await desktopBridge.connectBootstrap({ uri: bootstrapUri.trim() });
+      const profile = await desktopBridge.connectBootstrap({
+        uri: bootstrapUri.trim(),
+        name: serverName.trim() || undefined,
+      });
       await desktopBridge.switchMode({ mode: 'cloud', profileId: profile.id });
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -200,12 +221,45 @@ export function LoginPage({ replaceLocation = replaceAppWindowLocation }: LoginP
     }
   };
 
-  const headerTitle = isSignUp
-    ? t('login.createAccountTitle', 'Create your account')
-    : t('login.emailViewTitle', 'Sign in with email');
-  const headerDescription = isSignUp
-    ? t('login.createAccountDescription', 'Use your email, password, and server invite code.')
-    : t('login.emailViewDescription', 'Use your email address and password to continue.');
+  const handleSelectSavedServer = async (profileId: string) => {
+    if (!desktopBridge) return;
+    setError('');
+    setConnectingServer(true);
+    try {
+      await desktopBridge.switchMode({ mode: 'cloud', profileId });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      setConnectingServer(false);
+    }
+  };
+
+  const handleUseLocalMode = async () => {
+    if (!desktopBridge) return;
+    setError('');
+    setConnectingServer(true);
+    try {
+      await desktopBridge.switchMode({ mode: 'local' });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      setConnectingServer(false);
+    }
+  };
+
+  const canUseLocalMode = Boolean(desktopBridge && desktopState?.localRuntimeAvailable);
+
+  const headerTitle = isDesktopUnconnected
+    ? t('login.connectServerTitle', 'Connect to LodyNest')
+    : isSignUp
+      ? t('login.createAccountTitle', 'Create your account')
+      : t('login.emailViewTitle', 'Sign in with email');
+  const headerDescription = isDesktopUnconnected
+    ? t(
+        'login.connectServerDescription',
+        'Paste your server bootstrap URI to connect and sign in to your self-hosted LodyNest hub.'
+      )
+    : isSignUp
+      ? t('login.createAccountDescription', 'Use your email, password, and server invite code.')
+      : t('login.emailViewDescription', 'Use your email address and password to continue.');
   const submitLabel = isSignUp
     ? t('login.createAccountSubmit', 'Create account')
     : t('login.signInSubmit', 'Sign in');
@@ -229,279 +283,445 @@ export function LoginPage({ replaceLocation = replaceAppWindowLocation }: LoginP
         {...stylex.props(styles.panel)}
       >
         <motion.div variants={ENTRANCE_ITEM} {...stylex.props(styles.body)}>
-          <div {...stylex.props(styles.scene)}>
-            <div {...stylex.props(styles.header)}>
-              <LoginExpandingRow
-                open
-                reducedMotion={!!prefersReducedMotion}
-                contentKey={`${headerTitle}:${headerDescription}`}
-              >
-                <h1 id="login-title" {...stylex.props(styles.title)}>
-                  {headerTitle}
-                </h1>
-                <p {...stylex.props(styles.description)}>{headerDescription}</p>
-              </LoginExpandingRow>
+          {isDesktopResolving ? (
+            <div {...stylex.props(styles.resolvingState)}>
+              <Spinner diameter="calc(var(--spacing) * 4)" />
+              <span>{t('common.loading', 'Loading…')}</span>
             </div>
-
-            {error ? (
-              <p id="login-form-error" role="alert" {...stylex.props(styles.errorCard)}>
-                {error}
-              </p>
-            ) : null}
-
-            <form
-              onSubmit={(event) => void handleSubmit(event)}
-              aria-labelledby="login-title"
-              aria-describedby={error ? 'login-form-error' : undefined}
-              aria-busy={submitting}
-            >
-              <div {...stylex.props(styles.fields)}>
-                <LoginExpandingRow open={isSignUp} reducedMotion={!!prefersReducedMotion}>
-                  <div {...stylex.props(styles.nameField)}>
-                    <UiField.Label
-                      htmlFor="email-auth-name"
-                      className={stylex.props(styles.authFieldLabel).className}
-                    >
-                      {t('login.nameLabel', 'Name')}
-                    </UiField.Label>
-                    <Input
-                      id="email-auth-name"
-                      autoComplete="name"
-                      value={name}
-                      required={isSignUp}
-                      disabled={submitting || !isSignUp}
-                      onChange={(e) => {
-                        setName(e.target.value);
-                        setError('');
-                      }}
-                      placeholder={t('login.namePlaceholder', 'Jane Doe')}
-                      controlHeight="calc(var(--spacing) * 10)"
-                    />
-                  </div>
-                </LoginExpandingRow>
-
-                <div {...stylex.props(styles.emailField)}>
-                  <UiField.Label
-                    htmlFor="email-auth-email"
-                    className={stylex.props(styles.authFieldLabel).className}
-                  >
-                    {t('login.emailLabel', 'Email address')}
-                  </UiField.Label>
-                  <Input
-                    ref={emailInputRef}
-                    id="email-auth-email"
-                    type="email"
-                    autoComplete="email"
-                    value={email}
-                    required
-                    disabled={submitting}
-                    onChange={(e) => {
-                      setEmail(e.target.value);
-                      setError('');
-                    }}
-                    placeholder={t('login.emailPlaceholder', 'you@example.com')}
-                    controlHeight="calc(var(--spacing) * 10)"
-                  />
-                </div>
-
-                <div {...stylex.props(styles.passwordField)}>
-                  <div {...stylex.props(styles.passwordHead)}>
-                    <UiField.Label
-                      htmlFor="email-auth-password"
-                      className={stylex.props(styles.authFieldLabel).className}
-                    >
-                      {t('login.passwordLabel', 'Password')}
-                    </UiField.Label>
-                  </div>
-                  <PasswordInput
-                    id="email-auth-password"
-                    autoComplete={isSignUp ? 'new-password' : 'current-password'}
-                    value={password}
-                    required
-                    disabled={submitting}
-                    onChange={(e) => {
-                      setPassword(e.target.value);
-                      setError('');
-                    }}
-                    placeholder={
-                      isSignUp
-                        ? t('login.passwordSignUpPlaceholder', 'At least 8 characters')
-                        : t('login.passwordPlaceholder', 'At least 8 characters')
-                    }
-                    controlHeight="calc(var(--spacing) * 10)"
-                    labels={{
-                      show: t('login.showPassword', 'Show password'),
-                      hide: t('login.hidePassword', 'Hide password'),
-                    }}
-                  />
-                </div>
-
-                <LoginExpandingRow open={isSignUp} reducedMotion={!!prefersReducedMotion}>
-                  <div {...stylex.props(styles.nameField)}>
-                    <UiField.Label
-                      htmlFor="email-auth-invite"
-                      className={stylex.props(styles.authFieldLabel).className}
-                    >
-                      {t('login.inviteCodeLabel', 'Invite code')}
-                    </UiField.Label>
-                    <Input
-                      id="email-auth-invite"
-                      autoComplete="off"
-                      value={inviteCode}
-                      required={isSignUp}
-                      disabled={submitting || !isSignUp}
-                      onChange={(e) => {
-                        setInviteCode(e.target.value);
-                        setError('');
-                      }}
-                      placeholder="ln_inv_…"
-                      controlHeight="calc(var(--spacing) * 10)"
-                    />
-                  </div>
-                </LoginExpandingRow>
-
-                <Button
-                  type="submit"
-                  aria-label={submitLabel}
-                  height="calc(var(--spacing) * 10)"
-                  width="100%"
-                  className={stylex.props(styles.emailSubmitSpacing).className}
-                  disabled={submitting}
-                >
-                  {submitting ? (
-                    <>
-                      <Spinner
-                        diameter="calc(var(--spacing) * 4)"
-                        className={stylex.props(styles.pendingSpinnerSpacing).className}
-                      />
-                      {submitLabel}
-                    </>
-                  ) : (
-                    <span aria-hidden="true" {...stylex.props(styles.submitContent)}>
-                      {submitLabel}
-                      <ArrowRight {...stylex.props(styles.submitArrow)} strokeWidth={1.75} />
-                    </span>
-                  )}
-                </Button>
-              </div>
-
-              <div {...stylex.props(styles.emailFooter)}>
-                {isSignUp ? (
-                  <>
-                    {t('login.haveAccountPrompt', 'Already have an account?')}{' '}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setError('');
-                        setMode('sign-in');
-                      }}
-                      disabled={submitting}
-                      {...stylex.props(styles.linkButton)}
-                    >
-                      {t('login.emailSignInTab', 'Sign in')}
-                    </button>
-                  </>
-                ) : (
-                  <>
-                    {t('login.noAccountPrompt', "Don't have an account?")}{' '}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setError('');
-                        setMode('sign-up');
-                      }}
-                      disabled={submitting}
-                      {...stylex.props(styles.linkButton)}
-                    >
-                      {t('login.emailSignUpTab', 'Create account')}
-                    </button>
-                  </>
-                )}
-              </div>
-            </form>
-
-            {/* Quiet footer seam matching upstream legal block: carries server host, CA trust link,
-                and (when inside Desktop) an unobtrusive inline mode/server switcher with zero extra chrome. */}
-            <div {...stylex.props(styles.legal)}>
-              <div {...stylex.props(styles.footerLine)}>
-                <span>{currentOriginLabel}</span>
-                <span aria-hidden="true">·</span>
-                <a href="/bootstrap" {...stylex.props(styles.legalLink)}>
-                  {t('login.caBootstrapLink', 'Certificate & CLI')}
-                </a>
-                {desktopBridge ? (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <button
-                      type="button"
-                      onClick={() => setConnectionDrawerOpen((open) => !open)}
-                      {...stylex.props(styles.legalButton)}
-                    >
-                      {connectionDrawerOpen
-                        ? t('common.close', 'Close')
-                        : t('login.switchServer', 'Switch server')}
-                    </button>
-                  </>
-                ) : null}
-              </div>
-
-              {desktopBridge ? (
+          ) : (
+            <div {...stylex.props(styles.scene)}>
+              <div {...stylex.props(styles.header)}>
                 <LoginExpandingRow
-                  open={connectionDrawerOpen}
+                  open
                   reducedMotion={!!prefersReducedMotion}
+                  contentKey={`${headerTitle}:${headerDescription}`}
                 >
-                  <div {...stylex.props(styles.inlineSwitcher)}>
-                    <div {...stylex.props(styles.inlineSwitcherActions)}>
-                      <button
-                        type="button"
-                        onClick={() => void desktopBridge.switchMode({ mode: 'local' })}
-                        {...stylex.props(styles.legalLink)}
-                      >
-                        {t('login.useLocalWithoutServer', 'Use local mode (no server)')}
-                      </button>
-                      {desktopState?.profiles
-                        .filter((p) => p.id !== desktopState.activeProfileId)
-                        .map((profile) => (
-                          <button
+                  <h1 id="login-title" {...stylex.props(styles.title)}>
+                    {headerTitle}
+                  </h1>
+                  <p {...stylex.props(styles.description)}>{headerDescription}</p>
+                </LoginExpandingRow>
+              </div>
+
+              {error ? (
+                <p id="login-form-error" role="alert" {...stylex.props(styles.errorCard)}>
+                  {error}
+                </p>
+              ) : null}
+
+              {isDesktopUnconnected ? (
+                <>
+                  {desktopState && desktopState.profiles.length > 0 ? (
+                    <div {...stylex.props(styles.savedServers)}>
+                      <p {...stylex.props(styles.savedServersLabel)}>
+                        {t('login.savedServers', 'Saved servers')}
+                      </p>
+                      {desktopState.profiles.map((profile) => {
+                        let hostLabel = profile.publicOrigin;
+                        try {
+                          hostLabel = new URL(profile.publicOrigin).host;
+                        } catch {
+                          // Keep raw origin string if URL parsing fails
+                        }
+                        return (
+                          <Button
                             key={profile.id}
                             type="button"
-                            onClick={() =>
-                              void desktopBridge.switchMode({
-                                mode: 'cloud',
-                                profileId: profile.id,
-                              })
-                            }
-                            {...stylex.props(styles.legalLink)}
+                            variant="secondary"
+                            width="100%"
+                            height="calc(var(--spacing) * 10)"
+                            disabled={connectingServer}
+                            onClick={() => void handleSelectSavedServer(profile.id)}
                           >
-                            {profile.name}
-                          </button>
-                        ))}
+                            <span {...stylex.props(styles.savedServerRow)}>
+                              <span {...stylex.props(styles.savedServerName)}>{profile.name}</span>
+                              <span {...stylex.props(styles.savedServerHost)}>{hostLabel}</span>
+                            </span>
+                          </Button>
+                        );
+                      })}
                     </div>
-                    <div {...stylex.props(styles.inlineConnectRow)}>
-                      <Input
-                        value={bootstrapUri}
-                        disabled={connectingServer}
-                        onChange={(e) => setBootstrapUri(e.target.value)}
-                        placeholder="lodynest://v1?url=…&ca=…"
-                        controlHeight="calc(var(--spacing) * 8)"
-                      />
+                  ) : null}
+
+                  <form
+                    onSubmit={(event) => void handleConnectNewServer(event)}
+                    aria-labelledby="login-title"
+                    aria-describedby={error ? 'login-form-error' : undefined}
+                    aria-busy={connectingServer}
+                  >
+                    <div {...stylex.props(styles.fields)}>
+                      <div {...stylex.props(styles.emailField)}>
+                        <UiField.Label
+                          htmlFor="desktop-bootstrap-uri"
+                          className={stylex.props(styles.authFieldLabel).className}
+                        >
+                          {t('login.bootstrapUriLabel', 'Server bootstrap URI')}
+                        </UiField.Label>
+                        <Input
+                          id="desktop-bootstrap-uri"
+                          autoComplete="off"
+                          autoFocus
+                          value={bootstrapUri}
+                          required
+                          disabled={connectingServer}
+                          onChange={(e) => {
+                            setBootstrapUri(e.target.value);
+                            setError('');
+                          }}
+                          placeholder="lodynest://v1?url=https://…&ca=…"
+                          controlHeight="calc(var(--spacing) * 10)"
+                        />
+                      </div>
+
+                      <div {...stylex.props(styles.passwordField)}>
+                        <UiField.Label
+                          htmlFor="desktop-server-name"
+                          className={stylex.props(styles.authFieldLabel).className}
+                        >
+                          {t('login.serverNameLabel', 'Server name (optional)')}
+                        </UiField.Label>
+                        <Input
+                          id="desktop-server-name"
+                          autoComplete="off"
+                          value={serverName}
+                          disabled={connectingServer}
+                          onChange={(e) => {
+                            setServerName(e.target.value);
+                            setError('');
+                          }}
+                          placeholder={t('login.serverNamePlaceholder', 'Homelab')}
+                          controlHeight="calc(var(--spacing) * 10)"
+                        />
+                      </div>
+
                       <Button
-                        type="button"
-                        variant="secondary"
-                        size="small"
+                        type="submit"
+                        aria-label={t('login.connectServerSubmit', 'Connect server')}
+                        height="calc(var(--spacing) * 10)"
+                        width="100%"
+                        className={stylex.props(styles.emailSubmitSpacing).className}
                         disabled={connectingServer || !bootstrapUri.trim()}
-                        onClick={() => void handleConnectNewServer()}
                       >
-                        {connectingServer
-                          ? t('common.connecting', 'Connecting…')
-                          : t('common.connect', 'Connect')}
+                        {connectingServer ? (
+                          <>
+                            <Spinner
+                              diameter="calc(var(--spacing) * 4)"
+                              className={stylex.props(styles.pendingSpinnerSpacing).className}
+                            />
+                            {t('common.connecting', 'Connecting…')}
+                          </>
+                        ) : (
+                          <span aria-hidden="true" {...stylex.props(styles.submitContent)}>
+                            {t('login.connectServerSubmit', 'Connect server')}
+                            <ArrowRight {...stylex.props(styles.submitArrow)} strokeWidth={1.75} />
+                          </span>
+                        )}
+                      </Button>
+
+                      {canUseLocalMode ? (
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          height="calc(var(--spacing) * 10)"
+                          width="100%"
+                          className={stylex.props(styles.localModeButtonSpacing).className}
+                          disabled={connectingServer}
+                          onClick={() => void handleUseLocalMode()}
+                        >
+                          {t('login.useLocalMode', 'Continue in Local Mode (No Server)')}
+                        </Button>
+                      ) : null}
+                    </div>
+                  </form>
+
+                  <div {...stylex.props(styles.legal)}>
+                    <p {...stylex.props(styles.legalNote)}>
+                      {t('login.connectServerHintPrefix', 'Run')}{' '}
+                      <code {...stylex.props(styles.inlineCode)}>lodynest server init</code>{' '}
+                      {canUseLocalMode
+                        ? t(
+                            'login.connectServerHintLocalSuffix',
+                            'on your server to print a bootstrap URI, or continue in Local Mode to work offline without a server.'
+                          )
+                        : t(
+                            'login.connectServerHintSuffix',
+                            'on your server to print a bootstrap URI.'
+                          )}
+                    </p>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <form
+                    onSubmit={(event) => void handleSubmit(event)}
+                    aria-labelledby="login-title"
+                    aria-describedby={error ? 'login-form-error' : undefined}
+                    aria-busy={submitting}
+                  >
+                    <div {...stylex.props(styles.fields)}>
+                      <LoginExpandingRow open={isSignUp} reducedMotion={!!prefersReducedMotion}>
+                        <div {...stylex.props(styles.nameField)}>
+                          <UiField.Label
+                            htmlFor="email-auth-name"
+                            className={stylex.props(styles.authFieldLabel).className}
+                          >
+                            {t('login.nameLabel', 'Name')}
+                          </UiField.Label>
+                          <Input
+                            id="email-auth-name"
+                            autoComplete="name"
+                            value={name}
+                            required={isSignUp}
+                            disabled={submitting || !isSignUp}
+                            onChange={(e) => {
+                              setName(e.target.value);
+                              setError('');
+                            }}
+                            placeholder={t('login.namePlaceholder', 'Jane Doe')}
+                            controlHeight="calc(var(--spacing) * 10)"
+                          />
+                        </div>
+                      </LoginExpandingRow>
+
+                      <div {...stylex.props(styles.emailField)}>
+                        <UiField.Label
+                          htmlFor="email-auth-email"
+                          className={stylex.props(styles.authFieldLabel).className}
+                        >
+                          {t('login.emailLabel', 'Email address')}
+                        </UiField.Label>
+                        <Input
+                          ref={emailInputRef}
+                          id="email-auth-email"
+                          type="email"
+                          autoComplete="email"
+                          value={email}
+                          required
+                          disabled={submitting}
+                          onChange={(e) => {
+                            setEmail(e.target.value);
+                            setError('');
+                          }}
+                          placeholder={t('login.emailPlaceholder', 'you@example.com')}
+                          controlHeight="calc(var(--spacing) * 10)"
+                        />
+                      </div>
+
+                      <div {...stylex.props(styles.passwordField)}>
+                        <div {...stylex.props(styles.passwordHead)}>
+                          <UiField.Label
+                            htmlFor="email-auth-password"
+                            className={stylex.props(styles.authFieldLabel).className}
+                          >
+                            {t('login.passwordLabel', 'Password')}
+                          </UiField.Label>
+                        </div>
+                        <PasswordInput
+                          id="email-auth-password"
+                          autoComplete={isSignUp ? 'new-password' : 'current-password'}
+                          value={password}
+                          required
+                          disabled={submitting}
+                          onChange={(e) => {
+                            setPassword(e.target.value);
+                            setError('');
+                          }}
+                          placeholder={
+                            isSignUp
+                              ? t('login.passwordSignUpPlaceholder', 'At least 8 characters')
+                              : t('login.passwordPlaceholder', 'At least 8 characters')
+                          }
+                          controlHeight="calc(var(--spacing) * 10)"
+                          labels={{
+                            show: t('login.showPassword', 'Show password'),
+                            hide: t('login.hidePassword', 'Hide password'),
+                          }}
+                        />
+                      </div>
+
+                      <LoginExpandingRow open={isSignUp} reducedMotion={!!prefersReducedMotion}>
+                        <div {...stylex.props(styles.nameField)}>
+                          <UiField.Label
+                            htmlFor="email-auth-invite"
+                            className={stylex.props(styles.authFieldLabel).className}
+                          >
+                            {t('login.inviteCodeLabel', 'Invite code')}
+                          </UiField.Label>
+                          <Input
+                            id="email-auth-invite"
+                            autoComplete="off"
+                            value={inviteCode}
+                            required={isSignUp}
+                            disabled={submitting || !isSignUp}
+                            onChange={(e) => {
+                              setInviteCode(e.target.value);
+                              setError('');
+                            }}
+                            placeholder="ln_inv_…"
+                            controlHeight="calc(var(--spacing) * 10)"
+                          />
+                        </div>
+                      </LoginExpandingRow>
+
+                      <Button
+                        type="submit"
+                        aria-label={submitLabel}
+                        height="calc(var(--spacing) * 10)"
+                        width="100%"
+                        className={stylex.props(styles.emailSubmitSpacing).className}
+                        disabled={submitting}
+                      >
+                        {submitting ? (
+                          <>
+                            <Spinner
+                              diameter="calc(var(--spacing) * 4)"
+                              className={stylex.props(styles.pendingSpinnerSpacing).className}
+                            />
+                            {submitLabel}
+                          </>
+                        ) : (
+                          <span aria-hidden="true" {...stylex.props(styles.submitContent)}>
+                            {submitLabel}
+                            <ArrowRight {...stylex.props(styles.submitArrow)} strokeWidth={1.75} />
+                          </span>
+                        )}
                       </Button>
                     </div>
+
+                    <div {...stylex.props(styles.emailFooter)}>
+                      {isSignUp ? (
+                        <>
+                          {t('login.haveAccountPrompt', 'Already have an account?')}{' '}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setError('');
+                              setMode('sign-in');
+                            }}
+                            disabled={submitting}
+                            {...stylex.props(styles.linkButton)}
+                          >
+                            {t('login.emailSignInTab', 'Sign in')}
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          {t('login.noAccountPrompt', "Don't have an account?")}{' '}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setError('');
+                              setMode('sign-up');
+                            }}
+                            disabled={submitting}
+                            {...stylex.props(styles.linkButton)}
+                          >
+                            {t('login.emailSignUpTab', 'Create account')}
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </form>
+
+                  {/* Quiet footer seam matching upstream legal block: carries server host, CA trust link,
+                      and (when inside Desktop) an unobtrusive inline mode/server switcher with zero extra chrome. */}
+                  <div {...stylex.props(styles.legal)}>
+                    <div {...stylex.props(styles.footerLine)}>
+                      <span>{currentOriginLabel}</span>
+                      <span aria-hidden="true">·</span>
+                      <a href="/bootstrap" {...stylex.props(styles.legalLink)}>
+                        {t('login.caBootstrapLink', 'Certificate & CLI')}
+                      </a>
+                      {desktopBridge ? (
+                        <>
+                          {canUseLocalMode ? (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <button
+                                type="button"
+                                onClick={() => void handleUseLocalMode()}
+                                {...stylex.props(styles.legalButton)}
+                              >
+                                {t('login.localModeShort', 'Local mode')}
+                              </button>
+                            </>
+                          ) : null}
+                          <span aria-hidden="true">·</span>
+                          <button
+                            type="button"
+                            onClick={() => setConnectionDrawerOpen((open) => !open)}
+                            {...stylex.props(styles.legalButton)}
+                          >
+                            {connectionDrawerOpen
+                              ? t('common.close', 'Close')
+                              : t('login.switchServer', 'Switch server')}
+                          </button>
+                        </>
+                      ) : null}
+                    </div>
+
+                    {desktopBridge ? (
+                      <LoginExpandingRow
+                        open={connectionDrawerOpen}
+                        reducedMotion={!!prefersReducedMotion}
+                      >
+                        <div {...stylex.props(styles.inlineSwitcher)}>
+                          <div {...stylex.props(styles.inlineSwitcherActions)}>
+                            <button
+                              type="button"
+                              onClick={() => void handleUseLocalMode()}
+                              {...stylex.props(styles.legalLink)}
+                            >
+                              {canUseLocalMode
+                                ? t('login.useLocalModeShort', 'Local Mode (No Server)')
+                                : t('login.disconnectServer', 'Disconnect server')}
+                            </button>
+                            {desktopState?.profiles
+                              .filter((p) => p.id !== desktopState.activeProfileId)
+                              .map((profile) => (
+                                <button
+                                  key={profile.id}
+                                  type="button"
+                                  onClick={() =>
+                                    void desktopBridge.switchMode({
+                                      mode: 'cloud',
+                                      profileId: profile.id,
+                                    })
+                                  }
+                                  {...stylex.props(styles.legalLink)}
+                                >
+                                  {profile.name}
+                                </button>
+                              ))}
+                          </div>
+                          <div {...stylex.props(styles.inlineConnectRow)}>
+                            <Input
+                              value={bootstrapUri}
+                              disabled={connectingServer}
+                              onChange={(e) => setBootstrapUri(e.target.value)}
+                              placeholder="lodynest://v1?url=…&ca=…"
+                              controlHeight="calc(var(--spacing) * 8)"
+                            />
+                            <Button
+                              type="button"
+                              variant="secondary"
+                              size="small"
+                              disabled={connectingServer || !bootstrapUri.trim()}
+                              onClick={() => void handleConnectNewServer()}
+                            >
+                              {connectingServer
+                                ? t('common.connecting', 'Connecting…')
+                                : t('common.connect', 'Connect')}
+                            </Button>
+                          </div>
+                        </div>
+                      </LoginExpandingRow>
+                    ) : null}
                   </div>
-                </LoginExpandingRow>
-              ) : null}
+                </>
+              )}
             </div>
-          </div>
+          )}
         </motion.div>
       </motion.main>
     </div>
@@ -523,6 +743,7 @@ const styles = stylex.create({
   },
   pendingSpinnerSpacing: { marginRight: 'calc(var(--spacing) * 2)' },
   emailSubmitSpacing: { marginTop: 'calc(var(--spacing) * 1)' },
+  localModeButtonSpacing: { marginTop: 'calc(var(--spacing) * 2.5)' },
   submitContent: {
     display: 'inline-flex',
     alignItems: 'center',
@@ -679,5 +900,53 @@ const styles = stylex.create({
     gridTemplateColumns: 'minmax(0, 1fr) auto',
     gap: space[2],
     alignItems: 'center',
+  },
+  resolvingState: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[2],
+    fontSize: '14px',
+    color: colors.secondaryLabel,
+  },
+  savedServers: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[2],
+  },
+  savedServersLabel: {
+    margin: 0,
+    fontSize: themeFontSize.xs,
+    lineHeight: themeLineHeight.xs,
+    fontWeight: themeFontWeight.medium,
+    color: colors.secondaryLabel,
+  },
+  savedServerRow: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    width: '100%',
+    gap: space[2],
+  },
+  savedServerName: {
+    fontWeight: themeFontWeight.medium,
+    color: colors.label,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  savedServerHost: {
+    fontSize: themeFontSize.xs,
+    color: colors.secondaryLabel,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  legalNote: {
+    margin: 0,
+  },
+  inlineCode: {
+    fontFamily: 'var(--font-mono, ui-monospace, monospace)',
+    fontSize: '11px',
+    color: colors.secondaryLabel,
   },
 });

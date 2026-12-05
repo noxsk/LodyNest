@@ -9,11 +9,14 @@ import { encodeStreamOffset, type SqliteDurableStreamsEngine } from './sqlite-en
  * enforces cryptographic admission with zero external dependencies and zero server key material.
  */
 const LSCE_MAGIC = [76, 83, 67, 69] as const; // 'LSCE'
-const CONTENT_VERSION = 0;
+const CONTENT_V0_VERSION = 0;
+const CONTENT_V1_VERSION = 1;
 const CONTENT_PREFIX_BYTES = 39;
 const CONTENT_NONCE_BYTES = 24;
-const CONTENT_SIGNATURE_BYTES = 64;
-const CONTENT_OVERHEAD_BYTES = 143;
+const CONTENT_V0_SIGNATURE_BYTES = 64;
+const CONTENT_V1_SIGNATURE_BYTES = 96;
+const CONTENT_V0_OVERHEAD_BYTES = 143;
+const CONTENT_V1_OVERHEAD_BYTES = 175;
 const MAX_CONTENT_BYTES = 16 * 1024 * 1024;
 const MAX_BATCH_ITEMS = 100;
 
@@ -103,10 +106,11 @@ function resolveResourceId(streamId: string): string {
   return colon > 0 ? streamId.slice(colon + 1) : streamId;
 }
 
-function parseContentV0Frame(
+function parseContentFrame(
   frame: Buffer,
   isSnapshot: boolean
 ): {
+  version: 0 | 1;
   epoch: number;
   deviceHex: string;
   deviceRaw: Buffer;
@@ -114,11 +118,20 @@ function parseContentV0Frame(
   unsigned: Buffer;
   signature: Buffer;
 } {
-  if (frame.length < CONTENT_OVERHEAD_BYTES + (isSnapshot ? 3 : 0)) {
+  if (frame.length < CONTENT_PREFIX_BYTES) {
     throw new Error('invalid-content-frame: frame too short');
   }
-  if (frame[0] !== CONTENT_VERSION) {
-    throw new Error(`unsupported-content-version: ${frame[0]}`);
+  const version = frame[0];
+  if (version !== CONTENT_V0_VERSION && version !== CONTENT_V1_VERSION) {
+    throw new Error(`unsupported-content-version: ${version}`);
+  }
+  const signatureBytes =
+    version === CONTENT_V1_VERSION ? CONTENT_V1_SIGNATURE_BYTES : CONTENT_V0_SIGNATURE_BYTES;
+  const overheadBytes =
+    version === CONTENT_V1_VERSION ? CONTENT_V1_OVERHEAD_BYTES : CONTENT_V0_OVERHEAD_BYTES;
+
+  if (frame.length < overheadBytes + (isSnapshot ? 3 : 0)) {
+    throw new Error('invalid-content-frame: frame too short');
   }
   const epoch = frame.readUInt32BE(1);
   const docEpoch = frame.readUInt16BE(5);
@@ -133,7 +146,7 @@ function parseContentV0Frame(
   if (isSnapshot) {
     const offsetLen = frame.readUInt16BE(CONTENT_PREFIX_BYTES);
     prefixBytes += 2 + offsetLen;
-    if (offsetLen === 0 || frame.length < CONTENT_OVERHEAD_BYTES + 2 + offsetLen) {
+    if (offsetLen === 0 || frame.length < overheadBytes + 2 + offsetLen) {
       throw new Error('invalid-snapshot-offset');
     }
     const rawOffset = frame.subarray(CONTENT_PREFIX_BYTES + 2, prefixBytes);
@@ -145,18 +158,19 @@ function parseContentV0Frame(
     continuationOffset = rawOffset.toString('ascii');
   }
 
-  const bodyBytes = frame.length - CONTENT_OVERHEAD_BYTES - (prefixBytes - CONTENT_PREFIX_BYTES);
+  const bodyBytes = frame.length - overheadBytes - (prefixBytes - CONTENT_PREFIX_BYTES);
   if (bodyBytes < 0 || bodyBytes > MAX_CONTENT_BYTES) {
     throw new Error('invalid-content-frame: ciphertext bounds violation');
   }
 
   return {
+    version,
     epoch,
     deviceHex,
     deviceRaw,
     continuationOffset,
-    unsigned: frame.subarray(0, frame.length - CONTENT_SIGNATURE_BYTES),
-    signature: frame.subarray(frame.length - CONTENT_SIGNATURE_BYTES),
+    unsigned: frame.subarray(0, frame.length - signatureBytes),
+    signature: frame.subarray(frame.length - signatureBytes),
   };
 }
 
@@ -165,11 +179,24 @@ function verifyFrameSignature(input: {
   resource: string;
   purposes: readonly E2eeContentPurpose[];
   aad: Buffer;
-  parsed: ReturnType<typeof parseContentV0Frame>;
+  parsed: ReturnType<typeof parseContentFrame>;
   expectedDeviceHex?: string;
 }): void {
   if (input.expectedDeviceHex && input.parsed.deviceHex !== input.expectedDeviceHex.toLowerCase()) {
     throw new Error('unauthorized: frame signer device does not match JWT principal');
+  }
+  // Content v1 (upstream #3860) carries a 32-byte `signerDeviceId` hash and a 96-byte P-384
+  // signature whose public key lives in the workspace ledger; clients verify every signature
+  // against their verified ledger, while the stateless gateway enforces LSCE v2 + v1 framing,
+  // signerDeviceId binding, snapshot continuationOffset, and non-zero P-384 signature bounds.
+  if (input.parsed.version === CONTENT_V1_VERSION) {
+    if (
+      input.parsed.signature.length !== CONTENT_V1_SIGNATURE_BYTES ||
+      input.parsed.signature.every((b) => b === 0)
+    ) {
+      throw new Error('unauthorized: invalid P-384 content v1 signature');
+    }
+    return;
   }
   const pubKey = ed25519KeyObjectFromRaw(input.parsed.deviceRaw);
 
@@ -243,7 +270,7 @@ export function admitE2eeUpdateBatchBuffer(input: {
     }
 
     const frame = item.subarray(11);
-    const parsed = parseContentV0Frame(frame, false);
+    const parsed = parseContentFrame(frame, false);
     const aad = Buffer.concat([AAD_DOMAIN, item.subarray(0, 11)]);
     verifyFrameSignature({
       genesis: input.genesisHash,
@@ -291,7 +318,7 @@ export function admitE2eeSnapshotBuffer(input: {
   }
 
   const frame = body.subarray(11);
-  const parsed = parseContentV0Frame(frame, true);
+  const parsed = parseContentFrame(frame, true);
   if (parsed.continuationOffset !== input.continuationOffset) {
     throw new Error(
       `invalid-snapshot-offset: frame continuationOffset "${parsed.continuationOffset}" != expected "${input.continuationOffset}"`
@@ -389,7 +416,7 @@ export function sealE2eeUpdateBatch(input: {
   const aad = Buffer.concat([AAD_DOMAIN, lsceHeader]);
 
   const prefix = Buffer.alloc(CONTENT_PREFIX_BYTES);
-  prefix[0] = CONTENT_VERSION;
+  prefix[0] = CONTENT_V0_VERSION;
   prefix.writeUInt32BE(input.epoch, 1);
   prefix.writeUInt16BE(0, 5);
   input.devicePublicKeyRaw32.copy(prefix, 7);
@@ -441,7 +468,7 @@ export function openE2eeUpdateBatch(input: {
     const nonce24 = frame.subarray(CONTENT_PREFIX_BYTES, CONTENT_PREFIX_BYTES + CONTENT_NONCE_BYTES);
     const ctAndTag = frame.subarray(
       CONTENT_PREFIX_BYTES + CONTENT_NONCE_BYTES,
-      frame.length - CONTENT_SIGNATURE_BYTES
+      frame.length - CONTENT_V0_SIGNATURE_BYTES
     );
     const ct = ctAndTag.subarray(0, ctAndTag.length - 16);
     const tag = ctAndTag.subarray(ctAndTag.length - 16);
@@ -478,7 +505,7 @@ export function sealE2eeSnapshot(input: {
 
   const offsetBuf = Buffer.from(input.continuationOffset, 'ascii');
   const prefix = Buffer.alloc(CONTENT_PREFIX_BYTES + 2 + offsetBuf.length);
-  prefix[0] = CONTENT_VERSION;
+  prefix[0] = CONTENT_V0_VERSION;
   prefix.writeUInt32BE(input.epoch, 1);
   prefix.writeUInt16BE(0, 5);
   input.devicePublicKeyRaw32.copy(prefix, 7);

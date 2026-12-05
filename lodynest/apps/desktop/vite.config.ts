@@ -18,6 +18,26 @@ export default defineConfig({
         find: /^@\/components\/settings\/about-setting$/,
         replacement: resolve(webSrcDir, 'selfhost-about-setting.tsx'),
       },
+      {
+        find: /^@\/components\/settings\/settings-tabs$/,
+        replacement: resolve(webSrcDir, 'selfhost-settings-tabs.tsx'),
+      },
+      {
+        find: /^@\/components\/settings\/settings-code$/,
+        replacement: resolve(webSrcDir, 'selfhost-settings-code.ts'),
+      },
+      {
+        find: /^@\/components\/settings\/desktop-settings-modal$/,
+        replacement: resolve(webSrcDir, 'selfhost-desktop-settings-modal.tsx'),
+      },
+      {
+        find: /^@\/components\/chat\/machine-pairing-dialog$/,
+        replacement: resolve(webSrcDir, 'selfhost-machine-pairing-dialog.tsx'),
+      },
+      {
+        find: /^@\/lib\/daemon-installation$/,
+        replacement: resolve(webSrcDir, 'selfhost-daemon-installation.ts'),
+      },
     ],
   },
 });

@@ -1,9 +1,27 @@
 import { httpRouter } from 'convex/server';
 import { httpAction } from './_generated/server';
 import { api, internal } from './_generated/api';
-import { authComponent, createAuth } from './auth';
+import { authComponent, createAuth, getConfiguredTrustedOrigins } from './auth';
 
 const http = httpRouter();
+
+function resolveRequestGatewayOrigin(request: Request): string {
+  const fallback = (process.env.SITE_URL || 'https://127.0.0.1:8443').trim();
+  const forwardedOrigin = request.headers.get('x-lodynest-origin')?.trim();
+  if (!forwardedOrigin) return fallback;
+  try {
+    const parsed = new URL(forwardedOrigin);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return fallback;
+    const normalized = parsed.origin;
+    const trusted = getConfiguredTrustedOrigins();
+    if (trusted.includes(normalized)) {
+      return normalized;
+    }
+  } catch {
+    // Fall back to SITE_URL on malformed header
+  }
+  return fallback;
+}
 
 function jsonResponse(payload: unknown, status = 200): Response {
   return new Response(JSON.stringify(payload), {
@@ -153,7 +171,7 @@ http.route({
     const workspaceId = body?.workspaceId?.trim();
     if (!workspaceId) return jsonResponse({ error: 'missing_workspace_id' }, 400);
 
-    const gatewayBaseUrl = process.env.SITE_URL || 'https://127.0.0.1:8443';
+    const gatewayBaseUrl = resolveRequestGatewayOrigin(request);
     const minted = await ctx.runAction(internal.lib.jwtAction.mintEdDsaJwt, {
       sub: caller.userId,
       workspaceId,
@@ -394,7 +412,6 @@ for (const verifyPath of [
       if (!caller) return jsonResponse({ allowed: false, error: 'unauthorized' }, 401);
       return jsonResponse({
         allowed: true,
-        requesterUserId: caller.userId,
         expiresAt: Date.now() + 60_000,
       });
     }),
@@ -432,8 +449,6 @@ for (const mintPath of [
       if (!caller) return jsonResponse({ error: 'unauthorized' }, 401);
       return jsonResponse({
         requestToken: `ln_req_${Date.now()}_${caller.userId.slice(0, 8)}`,
-        requesterUserId: caller.userId,
-        expiresAt: Date.now() + 120_000,
       });
     }),
   });
