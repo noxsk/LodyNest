@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import { Cause, Clock, Context, Effect, Fiber, Result } from 'effect';
 import { z } from 'zod';
 import { Bytes, contentPermissions, accountIdFromUserId } from '@lody/e2ee-core/protocol';
@@ -28,6 +29,8 @@ export type ExecutionAuthorization =
         | 'e2ee_signature_missing'
         | 'e2ee_signature_invalid'
         | 'e2ee_machine_not_shared'
+        /** The ledger declared a capability this version cannot verify; update Lody. */
+        | 'e2ee_upgrade_required'
         | 'unavailable'
         | 'closed';
     };
@@ -71,7 +74,7 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
     onWindowNotice?: (active: boolean, window?: E2eeAccessWindow) => void;
     runtime: Pick<
       Effect.Success<ReturnType<typeof makeCliE2eeRuntime>>,
-      'status' | 'ingest' | 'executionLedger' | 'executionGeneration'
+      'status' | 'ingest' | 'executionLedger' | 'executionGeneration' | 'upgradeRequired'
     >;
   }) {
     const scope = yield* Effect.scope;
@@ -228,6 +231,12 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
           if (relaxed) start = lastRead;
         }
         if (closed) return denied('closed');
+        // A durable upgrade stop refuses everything, including cached grants and the
+        // last verified view (a device revoked after the declaration still looks active).
+        if ((yield* options.runtime.upgradeRequired()) !== null) {
+          grants.clear();
+          return denied('e2ee_upgrade_required');
+        }
         if (!start || (!relaxed && !fresh(start, yield* stamp))) return denied('unavailable');
         const grantedFrom = start;
         const grantedInWindow = windowGeneration;
@@ -236,11 +245,11 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
         let policyCurrent: (() => boolean) | undefined;
         const view = yield* options.runtime.executionLedger();
         const state = view.inspectState();
-        const local = state.devices.get(self);
+        const local = deviceByTransportKey(state, self);
         if (!local || !state.members.has(Buffer.from(local.membershipId.toBytes()).toString('hex')))
           return denied('e2ee_machine_not_member');
         const permissions = yield* Effect.fromResult(contentPermissions(view, requester.success));
-        const reader = state.devices.get(requesterDevice);
+        const reader = deviceByTransportKey(state, requesterDevice);
         const mayRead =
           reader &&
           reader.kind !== 'recovery' &&
@@ -251,7 +260,7 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
           grants.delete(requesterDevice);
           return denied('not-authorized');
         }
-        const sender = state.devices.get(requesterDevice);
+        const sender = deviceByTransportKey(state, requesterDevice);
         const principal =
           sender &&
           Buffer.from(sender.membershipId.toBytes()).equals(
@@ -289,8 +298,8 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
             // The session policy check may ingest new ledger state. Revalidate both
             // devices and reader eligibility before allowing even a history reply.
             const after = (yield* options.runtime.executionLedger()).inspectState();
-            const machine = after.devices.get(self),
-              signer = after.devices.get(requesterDevice);
+            const machine = deviceByTransportKey(after, self),
+              signer = deviceByTransportKey(after, requesterDevice);
             if (
               !machine ||
               !signer ||
@@ -328,8 +337,8 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
           generation = options.runtime.executionGeneration();
           const after = yield* options.runtime.executionLedger();
           const latest = after.inspectState();
-          const machine = latest.devices.get(self);
-          const signer = latest.devices.get(requesterDevice);
+          const machine = deviceByTransportKey(latest, self);
+          const signer = deviceByTransportKey(latest, requesterDevice);
           if (
             !machine ||
             !latest.members.has(Buffer.from(machine.membershipId.toBytes()).toString('hex'))
@@ -475,7 +484,7 @@ export const authorizeCliE2eeSessionTarget = (
   Effect.gen(function* () {
     const state = (yield* options.runtime.executionLedger()).inspectState();
     const generation = options.runtime.executionGeneration();
-    const source = state.devices.get(options.sourceDevice);
+    const source = deviceByTransportKey(state, options.sourceDevice);
     if (!source || source.kind === 'recovery') return false;
     const issuer = state.members.get(Buffer.from(source.membershipId.toBytes()).toString('hex'));
     const account = issuer && accountIdFromUserId(issuer.userId);

@@ -119,6 +119,11 @@ test('staged Loro supports CommonJS resolution and ESM worker snapshot round tri
       destination
     )
     assert.deepEqual((await readdir(destination)).sort(), ['LICENSE', 'nodejs', 'package.json'])
+    const nodejsEntries = await readdir(path.join(destination, 'nodejs'))
+    assert.deepEqual(
+      nodejsEntries.filter((name) => /\.(?:d\.[cm]?ts|map|md|markdown)$/i.test(name)),
+      []
+    )
     const require = createRequire(path.join(directory, 'probe.cjs'))
     const { LoroDoc } = require('loro-crdt')
     assert.equal(require.resolve('loro-crdt'), require.resolve('loro-crdt/nodejs'))
@@ -359,6 +364,12 @@ test('runtime closure preserves conflicting dependency versions and rejects miss
         JSON.stringify({ name, version, dependencies, main: 'index.cjs' })
       )
       await writeFile(path.join(dir, 'index.cjs'), `module.exports = ${JSON.stringify(version)}`)
+      await writeFile(path.join(dir, 'index.d.ts'), 'export declare const x: string;\n')
+      await writeFile(path.join(dir, 'index.d.mts'), 'export declare const x: string;\n')
+      await writeFile(path.join(dir, 'index.d.cts'), 'export declare const x: string;\n')
+      await writeFile(path.join(dir, 'index.cjs.map'), '{}')
+      await writeFile(path.join(dir, 'index.d.ts.map'), '{}')
+      await writeFile(path.join(dir, 'prompt.md'), '# runtime prompt\n')
     }
     await put('node_modules/agent', 'agent', '1', { a: '1', b: '1' })
     await put('node_modules/a', 'a', '1', { value: '1', c: '0' })
@@ -373,6 +384,18 @@ test('runtime closure preserves conflicting dependency versions and rejects miss
     assert.equal(createRequire(path.join(agent, 'a/index.cjs'))('value'), '1')
     assert.equal(createRequire(path.join(agent, 'b/index.cjs'))('value'), '2')
     assert.equal(createRequire(path.join(agent, 'b/node_modules/c/index.cjs'))('value'), '1')
+    for (const stagedDir of [
+      path.join(output, 'agent'),
+      path.join(agent, 'a'),
+      path.join(agent, 'b')
+    ]) {
+      const files = await readdir(stagedDir)
+      assert.deepEqual(
+        files.filter((name) => /\.(?:d\.[cm]?ts|map)$/i.test(name)),
+        []
+      )
+      assert.equal(files.includes('prompt.md'), true)
+    }
     await rm(source, { recursive: true, force: true })
     assert.equal(createRequire(path.join(agent, 'b/index.cjs'))('value'), '2')
     assert.equal(createRequire(path.join(agent, 'b/node_modules/c/index.cjs'))('value'), '1')
@@ -399,6 +422,14 @@ test('staged Sorbet Node entry reports the selected release outside the workspac
     })
     assert.equal(result.status, 0, result.stderr)
     assert.equal(result.stdout.trim(), '0.1.0-alpha.34')
+    const stagedEntries = fs.readdirSync(path.join(root, 'node_modules'), {
+      recursive: true,
+      encoding: 'utf8'
+    })
+    assert.deepEqual(
+      stagedEntries.filter((entry) => /\.(?:d\.[cm]?ts|map)$/i.test(path.basename(entry))),
+      []
+    )
   } finally {
     await rm(root, { recursive: true, force: true })
   }
@@ -442,6 +473,7 @@ test('repacking the embedded compiler selects only the requested esbuild executa
   const wrapper = path.join(root, 'esbuild'),
     scope = path.join(root, 'out', '@esbuild')
   await mkdir(wrapper)
+  await mkdir(path.join(root, '@esbuild'))
   await writeFile(
     path.join(wrapper, 'package.json'),
     JSON.stringify({
@@ -453,11 +485,13 @@ test('repacking the embedded compiler selects only the requested esbuild executa
     ['win32', 'x64', 'esbuild.exe']
   ]) {
     const name = `@esbuild/${platform}-${arch}`,
-      pkg = path.join(root, name)
+      pkg = path.join(root, 'store', name)
     await mkdir(path.dirname(path.join(pkg, bin)), { recursive: true })
     await writeFile(path.join(pkg, bin), name)
     await writeFile(path.join(pkg, 'package.json'), JSON.stringify({ name, version: '1.2.3' }))
+    fs.symlinkSync(pkg, path.join(root, name), 'junction')
     stageEsbuildBinary(wrapper, scope, { platform, arch })
+    assert.ok(fs.lstatSync(path.join(scope, `${platform}-${arch}`)).isDirectory())
     assert.deepEqual(await readdir(scope), [`${platform}-${arch}`])
     assert.equal(await readFile(path.join(scope, `${platform}-${arch}`, bin), 'utf8'), name)
     await writeFile(path.join(pkg, 'package.json'), JSON.stringify({ name, version: '1.2.4' }))

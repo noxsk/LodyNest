@@ -17,9 +17,12 @@ import {
   hashRecordBytes,
   prepareEpochEnvelope,
   prepareLedgerCommand,
+  evidenceKeyBundle,
+  possessionDigestOf,
   signLedgerRecord,
   signLedgerSnapshot,
   verifyLedger,
+  deviceIdHex,
 } from '@lody/e2ee-core/protocol';
 import {
   CLIENT_IDENTITY_PURPOSES,
@@ -400,22 +403,22 @@ describe('makePersonalWorkspaceRuntime contentStreamsToken', () => {
                 const current = view();
                 if (
                   epoch !== 0 ||
-                  !current.inspectState().devices.has(hex(binding.device.toBytes()))
+                  !current.inspectState().devices.has(deviceIdHex(binding.deviceId))
                 )
                   return { items: [], next: null };
                 const frame = yield* prepareEpochEnvelope({
                   context: {
                     genesis: binding.genesis,
                     epoch: Result.getOrThrow(Bytes.epochNumber(0)),
-                    sender: f.owner.publicKey,
-                    recipient: binding.device,
+                    sender: f.owner.deviceId,
+                    recipient: binding.deviceId,
                   },
                   key: f.secret,
-                  signer: f.owner.signer,
+                  signer: f.owner.ledgerSigner,
                   ledger: () => Effect.succeed(current),
                 });
                 return {
-                  items: [{ sender: hex(f.owner.raw), frame }],
+                  items: [{ sender: hex(f.owner.deviceId.toBytes()), frame }],
                   next: null,
                 };
               }).pipe(Effect.orDie),
@@ -424,7 +427,7 @@ describe('makePersonalWorkspaceRuntime contentStreamsToken', () => {
                 authenticateInstallationReport({
                   view: view(),
                   genesis: binding.genesis,
-                  authenticatedRecipient: binding.device,
+                  authenticatedRecipient: binding.deviceId,
                   report,
                 })
               ).pipe(Effect.asVoid, Effect.orDie),
@@ -469,21 +472,14 @@ describe('makePersonalWorkspaceRuntime contentStreamsToken', () => {
           if (exchange.action === 'begin' && !invitationHex) {
             const parsed = decodePersonalRequest(exchange.requestHex);
             const proposal = Result.getOrThrow(
-              prepareLedgerCommand(view(), f.owner.publicKey, {
+              prepareLedgerCommand(view(), f.owner.deviceId, {
                 _tag: 'AdmitDevice',
                 kind: 'personal',
-                signingPublicKey: Result.getOrThrow(
-                  Bytes.signingPublicKey(unhex(parsed.signingPublicKey))
-                ),
-                encryptionPublicKey: Result.getOrThrow(
-                  Bytes.encryptionPublicKey(unhex(parsed.encryptionPublicKey))
-                ),
-                possessionSignature: Result.getOrThrow(
-                  Bytes.signature(unhex(parsed.possessionSignature))
-                ),
+                keyBundle: Result.getOrThrow(evidenceKeyBundle(unhex(parsed.possessionEvidence))),
+                possessionDigest: possessionDigestOf(unhex(parsed.possessionEvidence)),
               })
             );
-            records.push(yield* signLedgerRecord(proposal, f.owner.signer));
+            records.push(yield* signLedgerRecord(proposal, f.owner.ledgerSigner));
             const signed = yield* signLedgerSnapshot({
               signer: f.owner.signer,
               ledger: () => Effect.succeed(view()),

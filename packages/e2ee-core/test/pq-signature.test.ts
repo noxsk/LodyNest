@@ -1,13 +1,13 @@
 import { createECDH, createHash, createPrivateKey, createPublicKey, verify } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { getPublicKey } from '@noble/ed25519';
+import { getPublicKey, Point as EdPoint } from '@noble/ed25519';
 import { hkdf } from '@noble/hashes/hkdf.js';
 import { hmac } from '@noble/hashes/hmac.js';
 import { shake256 } from '@noble/hashes/sha3.js';
 import { sha512 } from '@noble/hashes/sha2.js';
 import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
 import { Effect, Result } from 'effect';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { importRecoveryIdentity } from '../src/internal/recovery/identity';
 import type { RecoveryPrivatePackage } from '../src/internal/recovery/vault';
 import {
@@ -16,6 +16,7 @@ import {
   compositeMessageRepresentative,
   signComposite,
   verifyComposite,
+  verifyCompositeSync,
 } from '../src/internal/crypto/composite-signature';
 import {
   CONTROL_PUBLIC_KEY_BYTES,
@@ -35,7 +36,8 @@ import {
   p384SignatureValid,
   deviceSigningInput,
   signDeviceP384,
-  verifyDeviceP384,
+  verifyDeviceSignature,
+  verifyDeviceSignatureEffect,
 } from '../src/internal/crypto/p384';
 import {
   PQ_SIGNATURE_WASM_BASE64,
@@ -73,6 +75,8 @@ const TRANSPORT_SEED = fromHex('a0'.repeat(32));
 const ENCRYPTION_SEED = fromHex('5e'.repeat(32));
 const LEDGER_CTX = text('lody-e2ee/sig/v2\0');
 
+const verifyDeviceP384 = (...input: Parameters<typeof verifyDeviceSignature>) =>
+  Effect.fromResult(verifyDeviceSignature(...input));
 const failureCode = async <A, E extends { readonly code: string }>(effect: Effect.Effect<A, E>) =>
   (await Effect.runPromise(Effect.flip(effect))).code;
 
@@ -320,7 +324,7 @@ describe('P-384 and transport key derivation', () => {
       controlPublicKey: a.controlPublicKey,
       signingPublicKey: a.signingPublicKey,
       encryptionPublicKey: deriveXWingPublicKey(ENCRYPTION_SEED),
-      transportPublicKey: new Uint8Array(32),
+      transportPublicKey: getPublicKey(TRANSPORT_SEED),
     };
     const invalid = (input: Record<string, unknown>) =>
       Result.isFailure(deviceKeyBundle({ ...base, ...input }));
@@ -332,6 +336,32 @@ describe('P-384 and transport key derivation', () => {
     expect(invalid({ controlPublicKey: a.controlPublicKey.subarray(0, 2048) })).toBe(true);
     expect(invalid({ encryptionPublicKey: new Uint8Array(1216).fill(0xff) })).toBe(true);
     expect(invalid({ transportPublicKey: new Uint8Array(31) })).toBe(true);
+  });
+
+  it('admits only transport keys every rotation can address: canonical prime-order Ed25519 points', async () => {
+    const a = await keys();
+    const base = {
+      controlPublicKey: a.controlPublicKey,
+      signingPublicKey: a.signingPublicKey,
+      encryptionPublicKey: deriveXWingPublicKey(ENCRYPTION_SEED),
+    };
+    const admitted = (transportPublicKey: Uint8Array) =>
+      Result.isSuccess(deviceKeyBundle({ ...base, transportPublicKey }));
+    expect(admitted(getPublicKey(TRANSPORT_SEED))).toBe(true);
+    const le = (value: bigint) => fromHex(value.toString(16).padStart(64, '0')).reverse();
+    const p = 2n ** 255n - 19n;
+    expect(admitted(le(1n))).toBe(false);
+    expect(admitted(new Uint8Array(32))).toBe(false);
+    expect(admitted(le(p + 1n))).toBe(false);
+    const negativeZero = le(1n);
+    negativeZero[31]! |= 0x80;
+    expect(admitted(negativeZero)).toBe(false);
+    expect(admitted(le(2n))).toBe(false);
+    const torsion = EdPoint.fromBytes(
+      fromHex('c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a')
+    );
+    const mixed = EdPoint.fromBytes(getPublicKey(TRANSPORT_SEED)).add(torsion);
+    expect(admitted(mixed.toBytes())).toBe(false);
   });
 });
 
@@ -366,6 +396,36 @@ describe('composite control signature (RFC 10073 id-MLDSA65-ECDSA-P384-SHA512)',
         'bad-signature'
       );
     }
+  });
+
+  it('caches a successful asynchronous verification only for the bytes it verified, even if the caller rewrites them during the WebCrypto wait', async () => {
+    const k = await keys();
+    const original = text('ledger record body: genuine');
+    const forged = text('ledger record body: FORGED!');
+    const signature = await Effect.runPromise(
+      signComposite({ signatureSeed: SEED, controlP384Key: k.controlP384Key }, LEDGER_CTX, original)
+    );
+    const message = original.slice();
+    const subtle = globalThis.crypto.subtle;
+    const importKey = subtle.importKey.bind(subtle);
+    const spy = vi.spyOn(subtle, 'importKey').mockImplementationOnce(((
+      ...args: Parameters<SubtleCrypto['importKey']>
+    ) => {
+      message.set(forged);
+      return importKey(...args);
+    }) as SubtleCrypto['importKey']);
+    try {
+      await Effect.runPromise(verifyComposite(k.controlPublicKey, LEDGER_CTX, message, signature));
+    } finally {
+      spy.mockRestore();
+    }
+    expect(message).toEqual(forged);
+    expect(
+      Result.isFailure(verifyCompositeSync(k.controlPublicKey, LEDGER_CTX, forged, signature))
+    ).toBe(true);
+    expect(
+      Result.isSuccess(verifyCompositeSync(k.controlPublicKey, LEDGER_CTX, original, signature))
+    ).toBe(true);
   });
 
   it('signs over M′ with the label as ML-DSA context and verifies only intact signatures', async () => {
@@ -479,6 +539,25 @@ describe('device P-384 signatures and strict input checks', () => {
         'invalid-key'
       );
     }
+  });
+
+  it('verifies on the hot path against the key and bytes captured when it was called', async () => {
+    const k = await keys();
+    const signature = await Effect.runPromise(signDeviceP384(k.deviceP384Key, DOMAIN, text('x')));
+    const publicKey = new Uint8Array(k.signingPublicKey);
+    const encoding = text('x');
+    const verifying = verifyDeviceSignatureEffect(publicKey, DOMAIN, encoding, signature);
+    const other = createECDH('secp384r1');
+    other.generateKeys();
+    publicKey.set(other.getPublicKey());
+    encoding.fill(0);
+    signature.fill(1);
+    await Effect.runPromise(
+      verifyDeviceSignatureEffect(k.signingPublicKey, DOMAIN, text('x'), signature).pipe(
+        Effect.flip
+      )
+    );
+    await Effect.runPromise(verifying);
   });
 
   it('accepts exactly 1 ≤ r < n and 1 ≤ s ≤ (n − 1)/2', async () => {

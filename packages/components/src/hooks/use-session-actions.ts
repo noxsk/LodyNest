@@ -8,6 +8,7 @@ import { clientPluginEvents } from '../plugins/client-events';
 import { createWorkspaceCommandExecutor } from '../commands/workspace-command-executor';
 import { useSessionOwnerAccess } from './use-session-owner-access';
 import { useSessionManagementGuard } from './use-session-management-guard';
+import { useEnsureCloudMachineAwake } from './use-ensure-cloud-machine-awake';
 import type { SessionAttachmentDraft } from '@/lib/session-attachment-draft';
 import { useCallback, useMemo, useRef } from 'react';
 import { cloudOperations } from '@/lib/cloud-api-operations';
@@ -37,6 +38,7 @@ import {
   SessionStatusFactory,
   getLocalProjectHistoryProviderKey,
   getServerNow,
+  hasUnseenFailedLatestTurn,
   LEGACY_SESSION_HISTORY_BACKEND,
   ROOST_SESSION_HISTORY_BACKEND,
   evaluateSessionCreateQuota,
@@ -304,6 +306,7 @@ export type SessionActions = {
   /** Reassign `SessionMeta.userId` to another workspace member. */
   transferSessionOwner: (sessionId: SessionId, nextUserId: string) => Promise<void>;
   markSessionRead: (sessionId: SessionId, lastMessageAt?: number | null) => Promise<void>;
+  acknowledgeSessionFailure: (sessionId: SessionId, failedUserMsgId: string) => Promise<void>;
   markSessionUnread: (sessionId: SessionId) => Promise<void>;
   /** Delete exactly the supplied Sessions without discovering related Sessions. */
   deleteSessions: (sessionIds: SessionId[]) => Promise<void>;
@@ -382,6 +385,7 @@ const extractSessionStatus = (value: unknown): Session['status'] | undefined => 
 type SessionActivityProposal = {
   lastMessageAt?: number;
   lastReadAt?: number;
+  lastSeenFailedUserMsgId?: string;
 };
 
 function getFiniteTimestamp(value: unknown): number | null {
@@ -404,6 +408,13 @@ function buildSessionActivityPatch(
     if (current === null || proposal.lastReadAt > current) {
       patch.lastReadAt = proposal.lastReadAt;
     }
+  }
+  if (
+    proposal.lastSeenFailedUserMsgId !== undefined &&
+    proposal.lastSeenFailedUserMsgId.length > 0 &&
+    meta?.lastSeenFailedUserMsgId !== proposal.lastSeenFailedUserMsgId
+  ) {
+    patch.lastSeenFailedUserMsgId = proposal.lastSeenFailedUserMsgId;
   }
   return patch;
 }
@@ -435,18 +446,27 @@ export async function touchSessionActivityMeta(
   proposal: SessionActivityProposal,
   assertCanManage?: (ids: readonly SessionId[]) => Promise<void>
 ): Promise<void> {
+  const rollsUpToParent = proposal.lastMessageAt !== undefined || proposal.lastReadAt !== undefined;
   if (assertCanManage) {
     const target = (await runtime.repo.getDocMeta(getSessionRoomId(sessionId)))?.meta as
       | SessionMeta
       | undefined;
     await assertCanManage(
-      target?.parentSessionId ? [sessionId, target.parentSessionId] : [sessionId]
+      rollsUpToParent && target?.parentSessionId ? [sessionId, target.parentSessionId] : [sessionId]
     );
   }
   const meta = await upsertSessionActivityPatch(runtime, sessionId, proposal, assertCanManage);
   const parentSessionId = meta?.parentSessionId;
-  if (parentSessionId && parentSessionId !== sessionId) {
-    await upsertSessionActivityPatch(runtime, parentSessionId, proposal, assertCanManage);
+  if (rollsUpToParent && parentSessionId && parentSessionId !== sessionId) {
+    await upsertSessionActivityPatch(
+      runtime,
+      parentSessionId,
+      {
+        ...(proposal.lastMessageAt !== undefined ? { lastMessageAt: proposal.lastMessageAt } : {}),
+        ...(proposal.lastReadAt !== undefined ? { lastReadAt: proposal.lastReadAt } : {}),
+      },
+      assertCanManage
+    );
   }
 }
 
@@ -468,6 +488,7 @@ export function useSessionActions(): SessionActions {
   const recordMyWorkspaceDailyActiveUser = useCloudMutation(
     cloudOperations.activity.recordMyWorkspaceDailyActiveUser
   );
+  const ensureCloudMachineAwake = useEnsureCloudMachineAwake();
 
   const recordWorkspaceActivity = useCallback(
     (workspaceId: string | undefined) => {
@@ -797,11 +818,18 @@ export function useSessionActions(): SessionActions {
       const snoozedUntil = getFiniteTimestamp(cachedMeta?.snoozedUntil);
       const expiredSnoozeAt = snoozedUntil !== null && snoozedUntil <= now ? snoozedUntil : 0;
       const readAt = Math.max(baseReadAt, expiredSnoozeAt);
+      const seenFailedUserMsgId =
+        cachedMeta && hasUnseenFailedLatestTurn(cachedMeta)
+          ? cachedMeta.lastFailedUserMsgId
+          : undefined;
       await assertReadablePreferences([sessionId]);
       await touchSessionActivityMeta(
         runtime,
         sessionId,
-        { lastReadAt: readAt },
+        {
+          lastReadAt: readAt,
+          ...(seenFailedUserMsgId ? { lastSeenFailedUserMsgId: seenFailedUserMsgId } : {}),
+        },
         assertReadablePreferences
       );
       const rootId = cachedMeta?.parentSessionId;
@@ -824,6 +852,23 @@ export function useSessionActions(): SessionActions {
       }
     },
     [runtime, store, assertReadablePreferences]
+  );
+
+  const acknowledgeSessionFailure = useCallback(
+    async (sessionId: SessionId, failedUserMsgId: string) => {
+      if (!runtime) {
+        throw new Error('Runtime not ready');
+      }
+      if (!failedUserMsgId) return;
+      await assertReadablePreferences([sessionId]);
+      await upsertSessionActivityPatch(
+        runtime,
+        sessionId,
+        { lastSeenFailedUserMsgId: failedUserMsgId },
+        assertReadablePreferences
+      );
+    },
+    [runtime, assertReadablePreferences]
   );
 
   const markSessionUnread = useCallback(
@@ -1334,6 +1379,9 @@ export function useSessionActions(): SessionActions {
           { archiveSession, restoreSession, requestSessionCancel },
           signal
         );
+        if (command === 'sessionRespondInteraction' || command === 'sessionSend') {
+          void ensureCloudMachineAwake(machineId, { reason: 'send' });
+        }
         clientPluginEvents.publish('ui.command.invoked', {
           workspace: { workspaceId } as WorkspaceRef,
           commandId: command,
@@ -1352,6 +1400,7 @@ export function useSessionActions(): SessionActions {
     touchSessionActivity,
     updateSessionStatus,
     updateSessionMetadata,
+    acknowledgeSessionFailure,
     setSessionTabClosed,
     transferSessionOwner,
     deleteSessions,

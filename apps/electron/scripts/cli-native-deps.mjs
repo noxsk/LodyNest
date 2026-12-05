@@ -228,7 +228,10 @@ export function stageEsbuildBinary(
     )
       throw new Error(`Invalid esbuild binary package: ${name}@${version}`)
     fs.rmSync(scope, { recursive: true, force: true })
-    fs.cpSync(source, path.join(scope, `${platform}-${arch}`), { recursive: true })
+    fs.cpSync(source, path.join(scope, `${platform}-${arch}`), {
+      recursive: true,
+      dereference: true
+    })
   } finally {
     downloaded?.cleanup()
   }
@@ -287,6 +290,9 @@ function resolvePackageDir(packageName, fromDir, entry = packageName) {
   }
 }
 
+const PRUNED_CLOSURE_FILE_PATTERN = /\.(?:d\.[cm]?ts|map)$/i
+const PRUNED_PACKAGE_FILE_PATTERN = /\.(?:md|markdown|map|d\.[cm]?ts)$/i
+
 function copyPackageDir(fromDir, toDir, { isTopLevel }) {
   fs.mkdirSync(toDir, { recursive: true })
   for (const entry of fs.readdirSync(fromDir, { withFileTypes: true })) {
@@ -300,7 +306,7 @@ function copyPackageDir(fromDir, toDir, { isTopLevel }) {
       continue
     }
     if (!entry.isFile()) continue
-    if (/\.(md|markdown|map)$/i.test(entry.name)) continue
+    if (PRUNED_PACKAGE_FILE_PATTERN.test(entry.name)) continue
     fs.copyFileSync(fromPath, toPath)
   }
 }
@@ -341,7 +347,9 @@ export function stageRuntimeClosure(
   fs.cpSync(source, destination, {
     recursive: true,
     dereference: true,
-    filter: (file) => file !== path.join(source, 'node_modules')
+    filter: (file) =>
+      file !== path.join(source, 'node_modules') &&
+      !PRUNED_CLOSURE_FILE_PATTERN.test(path.basename(file))
   })
   if (first) root = path.join(destination, 'node_modules')
   const pkg = JSON.parse(fs.readFileSync(manifest, 'utf8'))

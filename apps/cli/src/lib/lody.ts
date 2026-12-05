@@ -202,6 +202,11 @@ export class Lody {
       const callbacks = {
         onUnavailable: () => options.logger.debug('e2ee_background_unavailable'),
         onAuthorityConfirmed: options.onEncryptedAuthorityConfirmed,
+        onUpgradeRequired: () => {
+          void removalOwner
+            .then((owner) => owner?.runtime.cancelActiveTurns())
+            .catch((cause) => options.logger.warn('e2ee_upgrade_cancel_failed', { cause }));
+        },
         onRemoved: async (
           reason: 'member-removed' | 'device-revoked',
           recorded: boolean
@@ -991,14 +996,14 @@ export class Lody {
   /** Local pairing completion wakes ledger verification and key installation, never trusts a remote admission hint. */
   async confirmEncryptedWorkspacePairing(intent: {
     pairingSessionId: string;
-    frontendSigningPublicKey: string;
-    signingPublicKey: string;
+    approverDeviceId: string;
+    deviceId: string;
   }): Promise<boolean> {
     if (!this.encryptedWorkspace) throw new Error('e2ee_workspace_unavailable');
-    if ((await this.encryptedWorkspace.status()).devicePublicKey !== intent.signingPublicKey)
-      return false;
+    const status = await this.encryptedWorkspace.status();
+    if (status.deviceId !== intent.deviceId) return false;
     await this.encryptedWorkspace.confirmPairing(intent);
-    await this.refreshEncryptedWorkspace(intent.signingPublicKey);
+    await this.refreshEncryptedWorkspace(status.devicePublicKey);
     return true;
   }
 

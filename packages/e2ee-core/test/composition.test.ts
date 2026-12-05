@@ -36,11 +36,12 @@ import {
   sqliteLocalStores,
 } from '@lody/e2ee-core/adapters/node-sqlite';
 import { envelopeFixture, recipientPair } from './keys/fixture';
+import type { TestDevice } from './ledger-devices';
 import { synthetic } from './keys/protection-fixture';
 
 const okMailbox = (
   host: Effect.Success<ReturnType<typeof makeSqliteKeyMailbox>>,
-  device: DeviceSigner['publicKey']
+  device: TestDevice['deviceId']
 ) => Result.getOrThrow(host.bind(device));
 const dirs: string[] = [];
 afterEach(() => {
@@ -56,7 +57,8 @@ describe('E2eeWorkflows composition', () => {
       phonePair = await recipientPair(),
       native = synthetic();
     dirs.push(dir);
-    const device = (name: string, signer: DeviceSigner, encryptionKeyPair: CryptoKeyPair) => {
+    const device = (name: string, dev: TestDevice, encryptionKeyPair: CryptoKeyPair) => {
+      const { signer, ledgerSigner } = dev;
       const directory = path.join(dir, name);
       mkdirSync(directory);
       return (host: Effect.Success<ReturnType<typeof makeSqliteKeyMailbox>>) =>
@@ -64,7 +66,7 @@ describe('E2eeWorkflows composition', () => {
           Layer.provideMerge(
             Layer.mergeAll(
               sqliteLocalStores({ directory, mode: 'create-or-open' }),
-              referenceKeyMailbox(host, signer.publicKey),
+              referenceKeyMailbox(host, dev.deviceId),
               Layer.succeed(LedgerViewSource, LedgerViewSource.of({ current: f.ledger })),
               Layer.succeed(
                 LedgerLog,
@@ -92,13 +94,13 @@ describe('E2eeWorkflows composition', () => {
           Layer.provideMerge(
             Layer.mergeAll(
               Layer.succeed(WorkspaceScope, { genesis: f.context.genesis }),
-              Layer.succeed(DeviceIdentity, { signer, encryptionKeyPair })
+              Layer.succeed(DeviceIdentity, { signer, ledgerSigner, encryptionKeyPair })
             )
           )
         );
     };
-    const owner = device('owner', f.owner.signer, {} as CryptoKeyPair),
-      phone = device('phone', f.phone.signer, phonePair);
+    const owner = device('owner', f.owner, {} as CryptoKeyPair),
+      phone = device('phone', f.phone, phonePair);
 
     await Effect.runPromise(
       Effect.scoped(
@@ -133,12 +135,12 @@ describe('E2eeWorkflows composition', () => {
             const key = yield* (yield* InstalledEpochKeys).read(0);
             expect(key).toBeDefined();
           }).pipe(Effect.provide(phone(host)));
-          const status = yield* Effect.fromResult(host.bind(f.owner.publicKey)).pipe(
+          const status = yield* Effect.fromResult(host.bind(f.owner.deviceId)).pipe(
             Effect.flatMap((bound) =>
               bound.status({
                 genesis: Buffer.from(f.context.genesis.toBytes()).toString('hex'),
                 epoch: 0,
-                recipient: Buffer.from(f.phone.raw).toString('hex'),
+                recipient: Buffer.from(f.phone.deviceId.toBytes()).toString('hex'),
               })
             )
           );
@@ -165,11 +167,8 @@ describe('E2eeWorkflows composition', () => {
             genesis: f.context.genesis,
             ledger: f.ledger,
           });
-          const platform = (
-            name: string,
-            signer: DeviceSigner,
-            encryptionKeyPair: CryptoKeyPair
-          ) => {
+          const platform = (name: string, dev: TestDevice, encryptionKeyPair: CryptoKeyPair) => {
+            const { signer, ledgerSigner } = dev;
             const directory = path.join(dir, name);
             mkdirSync(directory);
             const state = () =>
@@ -194,8 +193,8 @@ describe('E2eeWorkflows composition', () => {
                                   )
                                 : mailbox.fetch(epoch, cursor, limit),
                           }))
-                        ).pipe(Layer.provide(referenceKeyMailbox(host, signer.publicKey)))
-                      : referenceKeyMailbox(host, signer.publicKey),
+                        ).pipe(Layer.provide(referenceKeyMailbox(host, dev.deviceId)))
+                      : referenceKeyMailbox(host, dev.deviceId),
                     Layer.succeed(LedgerSync, LedgerSync.of({ current: state, refresh: state })),
                     Layer.succeed(
                       LedgerLog,
@@ -224,7 +223,7 @@ describe('E2eeWorkflows composition', () => {
                     Layer.provideMerge(
                       Layer.mergeAll(
                         Layer.succeed(WorkspaceScope, { genesis: f.context.genesis }),
-                        Layer.succeed(DeviceIdentity, { signer, encryptionKeyPair })
+                        Layer.succeed(DeviceIdentity, { signer, ledgerSigner, encryptionKeyPair })
                       )
                     )
                   ),
@@ -251,7 +250,7 @@ describe('E2eeWorkflows composition', () => {
             );
             // Observable delivery must happen even when this owner's receive page fails.
             expect(
-              (yield* okMailbox(host, f.phone.publicKey).fetch(0, null, 100)).items
+              (yield* okMailbox(host, f.phone.deviceId).fetch(0, null, 100)).items
             ).toHaveLength(1);
             if (receiveFails) {
               expect(attempt).toMatchObject({
@@ -272,13 +271,13 @@ describe('E2eeWorkflows composition', () => {
                 !(attempt.failure instanceof WorkspaceKeyRoundFailure)
               )
                 throw new Error('expected partial round');
-              const original = (yield* okMailbox(host, f.phone.publicKey).fetch(0, null, 100))
+              const original = (yield* okMailbox(host, f.phone.deviceId).fetch(0, null, 100))
                 .items[0]!.frame;
               faultActive = false;
               const retried = yield* owner.keyRound(100, attempt.failure.cursors);
               expect(retried.reconciliation.scheduled).toBe(0);
               expect(
-                (yield* okMailbox(host, f.phone.publicKey).fetch(0, null, 100)).items[0]!.frame
+                (yield* okMailbox(host, f.phone.deviceId).fetch(0, null, 100)).items[0]!.frame
               ).toEqual(original);
             } else {
               const round = Result.getOrThrow(attempt);
@@ -286,7 +285,7 @@ describe('E2eeWorkflows composition', () => {
               expect(round.deliveryResults.items.map((item) => item.outcome)).toEqual(['Observed']);
             }
             yield* owner.close();
-          }).pipe(Effect.provide(platform('owner', f.owner.signer, {} as CryptoKeyPair)));
+          }).pipe(Effect.provide(platform('owner', f.owner, {} as CryptoKeyPair)));
           // Phone: one key round fetches, installs and reports the key.
           yield* Effect.gen(function* () {
             const phone = yield* E2eeWorkspace.open();
@@ -297,7 +296,7 @@ describe('E2eeWorkflows composition', () => {
             expect(yield* Effect.flip(phone.rotationStatus())).toMatchObject({
               reason: 'closed',
             });
-          }).pipe(Effect.provide(platform('phone', f.phone.signer, phonePair)));
+          }).pipe(Effect.provide(platform('phone', f.phone, phonePair)));
         })
       )
     );
@@ -332,6 +331,7 @@ describe('E2eeWorkflows composition', () => {
           Effect.gen(function* () {
             const custody = yield* makeNodeE2eeCustody({ directory: dir, wrapper });
             const created = yield* custody.createDevice(f.context.genesis, 'personal');
+            yield* custody.prepareDeviceCredential(f.context.genesis, created.deviceId);
             const afterCreate = openEncryptionHandleCountForTests();
             expect(afterCreate).toBe(beforeAll + 1);
 
@@ -354,6 +354,12 @@ describe('E2eeWorkflows composition', () => {
             expect(
               yield* custody.forgetDevice(f.context.genesis, created.publicKey, 'personal')
             ).toBe(true);
+            // The credential, named by the forgotten device's deviceId, goes with it.
+            expect(
+              Result.isFailure(
+                yield* Effect.result(custody.deviceCredential(f.context.genesis, created.deviceId))
+              )
+            ).toBe(true);
             expect(openEncryptionHandleCountForTests()).toBe(afterCreate);
           })
         )
@@ -362,6 +368,42 @@ describe('E2eeWorkflows composition', () => {
       subtle.verify = originalVerify;
     }
     expect(openEncryptionHandleCountForTests()).toBe(beforeAll);
+  });
+  it('node custody close revokes signing through a ledger signer borrowed before close', async () => {
+    const { makeNodeE2eeCustody } = await import('@lody/e2ee-core/adapters/node-custody');
+    const f = envelopeFixture();
+    const dir = mkdtempSync(path.join(tmpdir(), 'e2ee-node-custody-close-'));
+    dirs.push(dir);
+    const wrapper = {
+      protection: 'os-keystore' as const,
+      wrap: async (plain: string) => new Uint8Array(Buffer.from(plain, 'utf8')),
+      unwrap: async (blob: Uint8Array) => ({
+        result: Buffer.from(blob).toString('utf8'),
+        shouldReEncrypt: false,
+      }),
+    };
+    const domain = new TextEncoder().encode('lody-e2ee/test/v1\0');
+    const message = new TextEncoder().encode('device object');
+    const { borrowed, pending } = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const custody = yield* makeNodeE2eeCustody({ directory: dir, wrapper });
+          const created = yield* custody.createDevice(f.context.genesis, 'personal');
+          expect((yield* created.ledgerSigner.signDevice(domain, message)).length).toBe(96);
+          // Built while open, run only after close (as a retry would).
+          const pending = [
+            created.ledgerSigner.signDevice(domain, message),
+            created.ledgerSigner.signControl(domain, message),
+          ];
+          return { borrowed: created.ledgerSigner, pending };
+        })
+      )
+    );
+    const closed = (effect: Effect.Effect<unknown, { readonly code: string }>) =>
+      Effect.runPromise(Effect.map(Effect.flip(effect), (error) => error.code));
+    for (const effect of pending) expect(await closed(effect)).toBe('closed');
+    expect(await closed(borrowed.signDevice(domain, message))).toBe('closed');
+    expect(await closed(borrowed.signControl(domain, message))).toBe('closed');
   });
   it('node custody stores the 112-byte v2 device body bound to its recomputed deviceId', async () => {
     const { makeNodeE2eeCustody } = await import('@lody/e2ee-core/adapters/node-custody');
@@ -466,5 +508,19 @@ describe('E2eeWorkflows composition', () => {
     expect((await run((custody) => custody.openDevice(genesis, 'personal'))).deviceId).toEqual(
       set.deviceId
     );
+    const reuse = await run((custody) =>
+      Effect.gen(function* () {
+        const first = yield* custody.openDevice(genesis, 'personal');
+        const again = yield* custody.openDevice(genesis, 'personal');
+        reseal(aad, swapped);
+        const changed = yield* Effect.flip(custody.openDevice(genesis, 'personal'));
+        writeFileSync(file, original);
+        const restored = yield* custody.openDevice(genesis, 'personal');
+        return { same: first === again, changed, restored: restored.deviceId };
+      })
+    );
+    expect(reuse.same).toBe(true);
+    expect(reuse.changed).toMatchObject({ code: 'corrupt' });
+    expect(reuse.restored).toEqual(set.deviceId);
   });
 });

@@ -14,12 +14,12 @@ import { worktreeGitLegacy } from '@/session/worktree/git-execution-legacy';
 import type {
   LocalE2eeResetRequest,
   LocalE2eeResetResponse,
-  LocalE2eePairingRequest,
-  LocalE2eePrepareReply,
+  LocalE2eePairingRequestV2,
+  LocalE2eePrepareReplyV2,
   LocalE2eeActivateResponse,
 } from '@lody/shared/e2ee-local-pairing';
 import { workspaceSupports } from '@lody/shared/workspace-streams-content';
-import { initCliAnalytics } from '@/lib/analytics/posthog';
+import { initCliAnalytics, setCliAnalyticsUserId } from '@/lib/analytics/posthog';
 import { ensureImplicitLocalWorkspace } from '@/lib/cli-platform';
 import { CliRuntimeStateReporter } from '@/lib/cli-runtime-state';
 import { WorkspaceWatchCoordinator } from '@/lib/code-collab/workspace-watch-coordinator';
@@ -372,6 +372,7 @@ export class LodyFleet {
     if (this.cloudPort.usage) {
       // Start the analytics poster before any events fire (idempotent; no-op
       // without a key). Local platform: telemetry is off by contract (D-O12).
+      setCliAnalyticsUserId(this.userId);
       initCliAnalytics();
     }
     this.memoryPressure.start();
@@ -464,6 +465,15 @@ export class LodyFleet {
               },
               localOnly: this.localPlatform,
               requesterSessionId: message.requesterSessionId as SessionId | undefined,
+              authorizeMember: async ({ ownerId, machineId, localProjectId }) => {
+                const verdict = await this.cloudPort.access.verifyMachineAccess({
+                  workspaceId: runtime.workspace.id as WorkspaceId,
+                  machineId: (machineId ?? this.machineId) as MachineId,
+                  requesterUserId: ownerId,
+                  ...(localProjectId ? { localProjectId } : {}),
+                });
+                return verdict.allowed;
+              },
             },
             message.command
           );
@@ -1480,7 +1490,18 @@ export class LodyFleet {
                 machineName: this.machineName,
               },
               localOnly: this.localPlatform,
+              isEncryptedWorkspace: workspace.contentMode === 'e2ee',
+              tonboHold: this.tonboHold,
               authorize: (request) => startedLody.authorizeScheduleExecution(request),
+              authorizeMember: async ({ ownerId, localProjectId }) => {
+                const verdict = await this.cloudPort.access.verifyMachineAccess({
+                  workspaceId: workspace.id as WorkspaceId,
+                  machineId: this.machineId,
+                  requesterUserId: ownerId,
+                  ...(localProjectId ? { localProjectId } : {}),
+                });
+                return verdict.allowed;
+              },
               logger: workspaceLogger,
               hasSessionWork: (sessionId) => startedLody.hasAutomationSessionWork(sessionId),
               dispatchQuotaSchedule: async (run, prepared) => {
@@ -2655,8 +2676,8 @@ export class LodyFleet {
   }
 
   private async dispatchLocalE2eePairing(
-    message: LocalE2eePairingRequest
-  ): Promise<LocalE2eePrepareReply | LocalE2eeActivateResponse> {
+    message: LocalE2eePairingRequestV2
+  ): Promise<LocalE2eePrepareReplyV2 | LocalE2eeActivateResponse> {
     if (
       this.stopped ||
       this.localPlatform ||
@@ -2707,16 +2728,12 @@ export class LodyFleet {
       workspaceId: workspace.id,
       genesisHash: message.genesisHash,
       pairingSessionId: message.pairingSessionId,
-      frontendSigningPublicKey: message.frontendSigningPublicKey,
-      signingPublicKey: message.signingPublicKey,
+      approverDeviceId: message.approverDeviceId,
+      deviceId: message.machineDeviceId,
+      checkpointPosition: message.checkpointPosition,
+      checkpointHash: message.checkpointHash,
     };
-    // The ledger handoff is a transport hint, not intent: retries with or without it
-    // join the same flight.
     const intent = JSON.stringify(captured);
-    const ledgerHandoff =
-      message.ledgerRecordsHex && message.ledgerPosition
-        ? { recordsHex: message.ledgerRecordsHex, position: message.ledgerPosition }
-        : undefined;
     let flight = this.e2eeActivationInFlight.get(workspace.id);
     if (flight && flight.intent !== intent) throw new Error('e2ee_binding_conflict');
     if (!flight) {
@@ -2733,12 +2750,11 @@ export class LodyFleet {
           accountId: captured.accountId,
           workspaceId: captured.workspaceId,
           genesisHash: captured.genesisHash,
-          expectedSigningPublicKey: captured.signingPublicKey,
+          expectedDeviceId: captured.deviceId,
           pairingSessionId: captured.pairingSessionId,
-          frontendSigningPublicKey: captured.frontendSigningPublicKey,
+          approverDeviceId: captured.approverDeviceId,
           cloud: e2eeCloud,
           onUnavailable: () => this.logger.debug('e2ee_background_unavailable'),
-          ledgerHandoff,
         });
         this.waitingForPairing.delete(workspace.id);
         // Activation verified admission and installed the current key; the runtime start

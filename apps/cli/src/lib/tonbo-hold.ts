@@ -42,6 +42,7 @@ export const noopTonboHoldHandle: TonboHoldHandle = {
 
 export interface TonboHoldManagerOptions {
   socketPath?: string;
+  holdPath?: string;
   ttlSeconds?: number;
   idleWindowMs?: number;
   renewIntervalMs?: number;
@@ -112,6 +113,18 @@ function unrefTimer(handle: { unref?: () => unknown }): void {
   handle.unref?.();
 }
 
+type HoldState =
+  | { kind: 'idle' }
+  | { kind: 'holding_active' }
+  | { kind: 'holding_idle_window'; expiresAtMs: number }
+  | { kind: 'stopped' };
+
+type RemoteHoldState = 'absent' | 'present' | 'unknown';
+
+function wantsHold(state: HoldState): boolean {
+  return state.kind === 'holding_active' || state.kind === 'holding_idle_window';
+}
+
 /**
  * Keeps a Tonbo guest wake-hold (`/holds/lody-active`) alive while agent turns
  * or recent user/RPC activity are ongoing, and releases it once the machine
@@ -120,6 +133,7 @@ function unrefTimer(handle: { unref?: () => unknown }): void {
 export class TonboHoldManager implements TonboHoldHandle {
   readonly isEnabled: boolean;
   readonly socketPath: string;
+  readonly holdPath: string;
   readonly ttlSeconds: number;
   readonly idleWindowMs: number;
   readonly renewIntervalMs: number;
@@ -128,11 +142,8 @@ export class TonboHoldManager implements TonboHoldHandle {
   private readonly timers: TonboHoldTimers;
 
   private readonly activeWorkIds = new Set<string>();
-  private lastActivityAtMs: number | null = null;
-  private desiredHold = false;
-  private held = false;
-  private putAttempted = false;
-  private stopped = false;
+  private state: HoldState = { kind: 'idle' };
+  private remoteHold: RemoteHoldState = 'absent';
   private stopPromise: Promise<void> | null = null;
   private renewTimer: ReturnType<typeof globalThis.setInterval> | null = null;
   private idleTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
@@ -143,6 +154,12 @@ export class TonboHoldManager implements TonboHoldHandle {
   constructor(options: TonboHoldManagerOptions = {}) {
     const env = options.env ?? process.env;
     this.socketPath = options.socketPath ?? resolveTonboHoldSocketPath(env);
+    const configuredHoldPath = options.holdPath?.trim();
+    this.holdPath = configuredHoldPath
+      ? configuredHoldPath.startsWith('/')
+        ? configuredHoldPath
+        : `/holds/${configuredHoldPath}`
+      : TONBO_HOLD_PATH;
     this.ttlSeconds =
       options.ttlSeconds !== undefined
         ? clampTtlSeconds(options.ttlSeconds)
@@ -167,44 +184,37 @@ export class TonboHoldManager implements TonboHoldHandle {
   }
 
   markActivity(_reason?: string): void {
-    if (!this.isEnabled || this.stopped) return;
-    this.lastActivityAtMs = this.timers.now();
-    if (this.activeWorkIds.size === 0 && this.idleWindowMs === 0) {
+    if (!this.isEnabled || this.state.kind === 'stopped') return;
+    if (this.activeWorkIds.size > 0) {
+      this.transitionTo({ kind: 'holding_active' });
       return;
     }
-    this.desiredHold = true;
-    this.ensureRenewTimer();
-    if (!this.held) {
-      this.scheduleReconcile(false);
-    }
-    if (this.activeWorkIds.size === 0) {
-      this.rescheduleIdleTimer();
-    }
+    if (this.idleWindowMs === 0) return;
+    this.transitionTo({
+      kind: 'holding_idle_window',
+      expiresAtMs: this.timers.now() + this.idleWindowMs,
+    });
   }
 
   beginWork(id: string): void {
-    if (!this.isEnabled || this.stopped) return;
+    if (!this.isEnabled || this.state.kind === 'stopped') return;
     this.activeWorkIds.add(id);
-    this.lastActivityAtMs = this.timers.now();
-    this.clearIdleTimer();
-    this.desiredHold = true;
-    this.ensureRenewTimer();
-    if (!this.held) {
-      this.scheduleReconcile(false);
-    }
+    this.transitionTo({ kind: 'holding_active' });
   }
 
   endWork(id: string): void {
-    if (!this.isEnabled || this.stopped) return;
+    if (!this.isEnabled || this.state.kind === 'stopped') return;
     if (!this.activeWorkIds.delete(id)) return;
-    this.lastActivityAtMs = this.timers.now();
     if (this.activeWorkIds.size > 0) return;
 
     if (this.idleWindowMs === 0) {
-      this.handleIdleExpired();
+      this.transitionTo({ kind: 'idle' });
       return;
     }
-    this.rescheduleIdleTimer();
+    this.transitionTo({
+      kind: 'holding_idle_window',
+      expiresAtMs: this.timers.now() + this.idleWindowMs,
+    });
   }
 
   async withWork<T>(id: string, fn: () => Promise<T>): Promise<T> {
@@ -216,40 +226,74 @@ export class TonboHoldManager implements TonboHoldHandle {
     }
   }
 
-  /** Wait for any queued hold HTTP calls to settle; primarily for tests. */
+  /** Wait for any queued hold HTTP calls (including follow-up reconciles) to settle; primarily for tests. */
   async flush(): Promise<void> {
-    await this.opChain;
+    while (true) {
+      const current = this.opChain;
+      await current;
+      if (this.opChain === current) {
+        return;
+      }
+    }
   }
 
   async stop(): Promise<void> {
     if (!this.isEnabled) return;
     if (this.stopPromise) return await this.stopPromise;
 
-    this.stopped = true;
     this.activeWorkIds.clear();
-    this.desiredHold = false;
+    this.state = { kind: 'stopped' };
     this.clearRenewTimer();
     this.clearIdleTimer();
 
     this.stopPromise = this.enqueueOp(async () => {
-      if (this.held || this.putAttempted) {
+      if (this.remoteHold !== 'absent') {
         await this.sendDelete();
       }
-      this.held = false;
-      this.putAttempted = false;
+      this.remoteHold = 'absent';
     });
     return await this.stopPromise;
   }
 
-  private shouldHold(nowMs: number = this.timers.now()): boolean {
-    if (this.stopped) return false;
-    if (this.activeWorkIds.size > 0) return true;
-    if (this.lastActivityAtMs === null) return false;
-    return nowMs - this.lastActivityAtMs < this.idleWindowMs;
+  private transitionTo(next: HoldState, options?: { forceRenew?: boolean }): void {
+    if (this.state.kind === 'stopped') return;
+    this.state = next;
+
+    switch (next.kind) {
+      case 'idle':
+        this.clearRenewTimer();
+        this.clearIdleTimer();
+        break;
+      case 'holding_active':
+        this.clearIdleTimer();
+        this.ensureRenewTimer();
+        break;
+      case 'holding_idle_window':
+        this.ensureRenewTimer();
+        this.rescheduleIdleTimer(next.expiresAtMs);
+        break;
+      case 'stopped':
+        this.clearRenewTimer();
+        this.clearIdleTimer();
+        return;
+    }
+
+    const forceRenew = options?.forceRenew ?? false;
+    if (forceRenew || (wantsHold(next) && this.remoteHold !== 'present') || !wantsHold(next)) {
+      this.scheduleReconcile(forceRenew);
+    }
+  }
+
+  private isStopped(): boolean {
+    return this.state.kind === 'stopped';
+  }
+
+  private isIdleWindowExpired(nowMs: number = this.timers.now()): boolean {
+    return this.state.kind === 'holding_idle_window' && nowMs >= this.state.expiresAtMs;
   }
 
   private ensureRenewTimer(): void {
-    if (this.renewTimer || this.stopped) return;
+    if (this.renewTimer || this.state.kind === 'stopped') return;
     this.renewTimer = this.timers.setInterval(() => {
       this.onRenewTick();
     }, this.renewIntervalMs);
@@ -268,41 +312,33 @@ export class TonboHoldManager implements TonboHoldHandle {
     this.idleTimer = null;
   }
 
-  private rescheduleIdleTimer(): void {
+  private rescheduleIdleTimer(expiresAtMs: number): void {
     this.clearIdleTimer();
-    if (this.stopped || this.activeWorkIds.size > 0 || this.lastActivityAtMs === null) {
-      return;
-    }
-    const remainingMs = Math.max(0, this.lastActivityAtMs + this.idleWindowMs - this.timers.now());
+    if (this.state.kind !== 'holding_idle_window') return;
+    const remainingMs = Math.max(0, expiresAtMs - this.timers.now());
     this.idleTimer = this.timers.setTimeout(() => {
       this.idleTimer = null;
-      this.handleIdleExpired();
+      this.onIdleTimerFired();
     }, remainingMs);
     unrefTimer(this.idleTimer);
   }
 
   private onRenewTick(): void {
-    if (this.stopped) return;
-    if (!this.shouldHold()) {
-      this.handleIdleExpired();
+    if (this.state.kind === 'stopped' || this.state.kind === 'idle') return;
+    if (this.isIdleWindowExpired()) {
+      this.transitionTo({ kind: 'idle' });
       return;
     }
-    this.desiredHold = true;
-    this.scheduleReconcile(true);
+    this.transitionTo(this.state, { forceRenew: true });
   }
 
-  private handleIdleExpired(): void {
-    if (this.stopped || this.activeWorkIds.size > 0) return;
-    if (
-      this.lastActivityAtMs !== null &&
-      this.timers.now() - this.lastActivityAtMs < this.idleWindowMs
-    ) {
-      this.rescheduleIdleTimer();
+  private onIdleTimerFired(): void {
+    if (this.state.kind !== 'holding_idle_window') return;
+    if (!this.isIdleWindowExpired()) {
+      this.rescheduleIdleTimer(this.state.expiresAtMs);
       return;
     }
-    this.clearRenewTimer();
-    this.desiredHold = false;
-    this.scheduleReconcile(false);
+    this.transitionTo({ kind: 'idle' });
   }
 
   private scheduleReconcile(forceRenew: boolean): void {
@@ -314,23 +350,35 @@ export class TonboHoldManager implements TonboHoldHandle {
       if (!forceRenew) {
         this.reconcileQueued = false;
       }
-      if (this.stopped) return;
-      if (this.desiredHold) {
-        if (!this.shouldHold()) {
-          this.desiredHold = false;
-          this.clearRenewTimer();
-          if (this.held) {
-            await this.sendDelete();
-          }
-          return;
-        }
-        if (!this.held || forceRenew) {
+      if (this.isStopped()) return;
+      if (this.isIdleWindowExpired()) {
+        this.state = { kind: 'idle' };
+        this.clearRenewTimer();
+        this.clearIdleTimer();
+      }
+      let didTryPut = false;
+      let didTryDelete = false;
+      if (wantsHold(this.state)) {
+        if (this.remoteHold !== 'present' || forceRenew) {
+          didTryPut = true;
           await this.sendPut();
         }
-        return;
-      }
-      if (this.held) {
+      } else if (this.remoteHold !== 'absent') {
+        didTryDelete = true;
         await this.sendDelete();
+      }
+
+      if (this.isStopped()) return;
+      if (this.isIdleWindowExpired()) {
+        this.state = { kind: 'idle' };
+        this.clearRenewTimer();
+        this.clearIdleTimer();
+      }
+      const needsFollowUpPut = wantsHold(this.state) && this.remoteHold !== 'present' && !didTryPut;
+      const needsFollowUpDelete =
+        !wantsHold(this.state) && this.remoteHold !== 'absent' && !didTryDelete;
+      if (needsFollowUpPut || needsFollowUpDelete) {
+        this.scheduleReconcile(false);
       }
     });
   }
@@ -342,19 +390,23 @@ export class TonboHoldManager implements TonboHoldHandle {
   }
 
   private async sendPut(): Promise<void> {
-    this.putAttempted = true;
+    if (this.remoteHold === 'absent') {
+      this.remoteHold = 'unknown';
+    }
     const ok = await this.requestSocket('PUT', JSON.stringify({ seconds: this.ttlSeconds }));
     if (ok) {
-      this.held = true;
+      this.remoteHold = 'present';
       this.hasLoggedSocketError = false;
     }
   }
 
   private async sendDelete(): Promise<void> {
+    if (this.remoteHold === 'present') {
+      this.remoteHold = 'unknown';
+    }
     const ok = await this.requestSocket('DELETE');
     if (ok) {
-      this.held = false;
-      this.putAttempted = false;
+      this.remoteHold = 'absent';
       this.hasLoggedSocketError = false;
     }
   }
@@ -376,7 +428,7 @@ export class TonboHoldManager implements TonboHoldHandle {
           {
             socketPath: this.socketPath,
             host: 'tonbo',
-            path: TONBO_HOLD_PATH,
+            path: this.holdPath,
             method,
             agent: false,
             headers: body
@@ -393,7 +445,7 @@ export class TonboHoldManager implements TonboHoldHandle {
             res.resume();
             const status = res.statusCode ?? 0;
             if (status >= 200 && status < 300) {
-              this.logger?.debug(`[tonbo-hold] ${method} ${TONBO_HOLD_PATH} -> ${status}`);
+              this.logger?.debug(`[tonbo-hold] ${method} ${this.holdPath} -> ${status}`);
               finish(true);
             } else {
               finish(false, `HTTP ${status}`);
@@ -420,7 +472,7 @@ export class TonboHoldManager implements TonboHoldHandle {
   }
 
   private logSocketError(method: 'PUT' | 'DELETE', detail: string): void {
-    const message = `[tonbo-hold] ${method} ${TONBO_HOLD_PATH} failed (${this.socketPath}): ${detail}`;
+    const message = `[tonbo-hold] ${method} ${this.holdPath} failed (${this.socketPath}): ${detail}`;
     if (!this.hasLoggedSocketError) {
       this.hasLoggedSocketError = true;
       this.logger?.warn(message);

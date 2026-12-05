@@ -224,6 +224,10 @@
       "types": "./src/layout.ts",
       "import": "./src/layout.ts"
     },
+    "./session-visibility": {
+      "types": "./src/session-visibility.ts",
+      "import": "./src/session-visibility.ts"
+    },
     "./node/*": {
       "types": "./src/node/*.ts",
       "import": "./src/node/*.ts",
@@ -237,9 +241,11 @@
       "types": "./src/local-loro-writer/legacy.ts",
       "import": "./src/local-loro-writer/legacy.ts"
     },
-    "./e2ee-pair-link": "./src/e2ee-pair-link.ts",
     "./e2ee-remote-pairing": "./src/e2ee-remote-pairing.ts",
+    "./e2ee-device-signature": "./src/e2ee-device-signature.ts",
     "./e2ee-rpc": "./src/e2ee-rpc.ts",
+    "./ios-simulator": "./src/ios-simulator.ts",
+    "./android-emulator": "./src/android-emulator.ts",
     "./e2ee-execution-intent": "./src/e2ee-execution-intent.ts",
     "./session-mirror": {
       "types": "./src/session-mirror.ts",
