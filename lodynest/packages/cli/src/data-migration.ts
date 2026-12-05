@@ -171,6 +171,13 @@ function resolveCrdtRuntime(): CrdtRuntime {
   if (cachedCrdtRuntime) return cachedCrdtRuntime;
 
   const anchorCandidates: string[] = [];
+  const envCrdtDir = process.env.LODYNEST_CRDT_NODE_MODULES?.trim();
+  if (envCrdtDir && fs.existsSync(envCrdtDir)) {
+    anchorCandidates.push(
+      path.join(envCrdtDir, 'package.json'),
+      path.join(envCrdtDir, '_anchor.cjs')
+    );
+  }
   if (typeof process.resourcesPath === 'string' && process.resourcesPath.length > 0) {
     anchorCandidates.push(
       path.join(process.resourcesPath, 'app.asar.unpacked', 'resources', 'cli', 'index.js')
@@ -199,7 +206,7 @@ function resolveCrdtRuntime(): CrdtRuntime {
   let Flock: CrdtRuntime['Flock'] | null = null;
 
   for (const anchor of anchorCandidates) {
-    if (!fs.existsSync(anchor)) continue;
+    if (!fs.existsSync(anchor) && !fs.existsSync(path.dirname(anchor))) continue;
     try {
       const req = createRequire(anchor);
       if (!LoroDoc) {

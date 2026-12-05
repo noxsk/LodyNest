@@ -11,10 +11,24 @@ import {
   planDataMigration,
 } from '../src/data-migration.ts';
 
-const cliReq = createRequire(
-  path.resolve(import.meta.dirname, '../../../../apps/cli/package.json')
-);
-const { LoroDoc } = cliReq('loro-crdt') as {
+function loadCrdtTestModule<T>(pkgName: string): T {
+  const envDir = process.env.LODYNEST_CRDT_NODE_MODULES?.trim();
+  const anchors = [
+    ...(envDir ? [path.join(envDir, 'package.json'), path.join(envDir, '_anchor.cjs')] : []),
+    path.resolve(import.meta.dirname, '../../../../apps/cli/package.json'),
+  ];
+  let lastError: unknown;
+  for (const anchor of anchors) {
+    try {
+      return createRequire(anchor)(pkgName) as T;
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw lastError;
+}
+
+const { LoroDoc } = loadCrdtTestModule<{
   LoroDoc: new () => {
     setPeerId(id: bigint | string | number): void;
     getText(name: string): { insert(idx: number, s: string): void; toString(): string };
@@ -24,8 +38,8 @@ const { LoroDoc } = cliReq('loro-crdt') as {
     toJSON(): Record<string, unknown>;
     free(): void;
   };
-};
-const { Flock } = cliReq('@loro-dev/flock-wasm') as {
+}>('loro-crdt');
+const { Flock } = loadCrdtTestModule<{
   Flock: {
     new (): {
       put(key: readonly unknown[], value: unknown): void;
@@ -40,7 +54,7 @@ const { Flock } = cliReq('@loro-dev/flock-wasm') as {
       scan(): Array<{ key: unknown[]; value: unknown }>;
     };
   };
-};
+}>('@loro-dev/flock-wasm');
 
 function createTestLodyDataDir(input: {
   dir: string;

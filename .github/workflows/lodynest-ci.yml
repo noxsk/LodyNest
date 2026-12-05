@@ -40,8 +40,13 @@ jobs:
         working-directory: lodynest
         run: npm run check:upstream-contracts
 
+      - name: Install CRDT test runtime (loro-crdt & flock-wasm)
+        run: npm install --no-save --prefix "$RUNNER_TEMP/crdt-test-deps" loro-crdt@1.20.0 @loro-dev/flock-wasm@0.5.0
+
       - name: Run LodyNest test suite
         working-directory: lodynest
+        env:
+          LODYNEST_CRDT_NODE_MODULES: ${{ runner.temp }}/crdt-test-deps
         run: npm test
 
       - name: Verify zero upstream file modifications (on PRs)
