@@ -2,10 +2,13 @@
 
 **LodyNest** (`lodynest/`) is the self-hosted cloud hub and upstream-compatible client companion subtree inside the `LodyNest` fork of [Lody](..) (`v0.113.1` / `58825d683`).
 
+> **CLI install & Mesh networking:** See **[docs/cli-install.md](./docs/cli-install.md)** ([简体中文](./docs/cli-install.zh-CN.md)) and [`scripts/install.sh`](./scripts/install.sh).
+
 It provides full multi-device collaboration, zero-knowledge E2EE sync & recovery, Web / CLI / Electron desktop access, headless SSH & serverless local support, and Tailscale hybrid mesh networking **without modifying a single line of upstream Lody source code outside `lodynest/`** (keeping upstream sync 100% conflict-free).
 
 ## Key Capabilities
 
+- **Mesh Networking (`packages/mesh-core`, `mesh-transport`, `mesh-daemon`)**: Built-in peer-to-peer and encrypted WebSocket relay networking on `TCP 8787` backed by `node:sqlite`, keeping local `lw_*` workspaces in place without a separate database. Supports personal device pairing (`lodynest://pair/v1` links and 8-character LAN SPAKE2 codes), headless server hosts (`--role headless-host`), and Team Centers with invites, owner-signed workspace/session sharing (`MeshGrant`), and optional `--relay-only` routing. See [docs/cli-install.md](./docs/cli-install.md#4-mesh-networking-port-8787).
 - **Zero-Domain / Arbitrary Public Port Entry (`https://<public-ip>:8443`)**: Single-origin HTTPS reverse proxy unifying Convex RPC/WS, Better Auth & HTTP Actions, Loro Durable Streams, Blob/Attachment storage, Tailscale preview proxy, and Web SPA on ONE port.
 - **Zero-MITM Private PKI (`@lodynest/pki`)**: Pure Node `node:crypto` ECDSA P-256 10-year Private Root CA + multi-SAN Leaf certificates (IPv4, IPv6, Tailscale IP, MagicDNS, optional domain) with out-of-band SPKI SHA-256 fingerprint pinning via `lodynest://v1?url=...&ca=...` Bootstrap URIs and `/bootstrap` trust downloads (`.crt` + Apple `.mobileconfig`).
 - **100% Upstream CloudApi Compatibility (`packages/convex-backend`)**: Implements all **31/31 namespaces (186/186 functions)** of upstream `@lody/cloud-api` including full M2 E2EE (ledger, key mailbox, epoch staging, join/account/auto/member/machine pairing, machine sharing CAS, recovery vault, security events), P0 core, P1 collab (usage, prompt shortcuts, session sharing), cloudMachines stub, and invite-only email/password Better Auth.
@@ -20,6 +23,19 @@ It provides full multi-device collaboration, zero-knowledge E2EE sync & recovery
   - **Electron Desktop (`apps/desktop`)**: Launches straight into Local (serverless), Remote Cloud, or Built-in Server mode with zero blocking wall, isolated `userData` per mode/server, strict SPKI-pinned `setCertificateVerifyProc`, native OS `Server` menu, and in-place Built-in Server & profile management.
 
 ## Quick Start
+
+### 0. Install the CLI or Start a Mesh Network (`8787`)
+
+```bash
+# Install on Debian / Ubuntu
+curl -fsSL https://raw.githubusercontent.com/noxsk/LodyNest/main/lodynest/scripts/install.sh | sudo bash
+
+# Create and start a personal Mesh node on port 8787
+lodynest mesh create --mode personal --name "My Mesh"
+lodynest mesh start --listen-host 0.0.0.0
+```
+
+See **[docs/cli-install.md](./docs/cli-install.md)** ([简体中文](./docs/cli-install.zh-CN.md)) for installer flags, manual setup on macOS/Windows, `systemd` service files, and `lodynest mesh` / `lodynest team` commands.
 
 ### 1. Turn Any Machine Into a Server + Agent Host (Zero Config)
 
@@ -92,18 +108,22 @@ npm test
 
 ```text
 LodyNest/
+├── docs/                  # Standalone guides (CLI installation & Mesh networking, EN + zh-CN)
 ├── packages/
 │   ├── pki/               # Pure Node ASN.1 DER X.509 v3 CA/Leaf, SPKI pinning, Bootstrap URI, .mobileconfig
 │   ├── runtime-env-shim/  # Vite AST shim + /runtime-env.js generator for zero-hardcode single-origin clients
 │   ├── streams-gateway/   # WAL node:sqlite Durable Streams, Ed25519 JWT, LSCE v2 + Content v0 E2EE admission
 │   ├── blob-edge/         # Local disk avatars, session images, 16 MiB multipart files & E2EE encrypted chunks
 │   ├── tailscale-bridge/  # SSRF-guarded /preview-proxy, --verify-clients derper spec & dynamic SAN cert sync
+│   ├── mesh-core/         # Canonical CBOR, Ed25519/X-Wing crypto, SPAKE2, signed control log, MeshGrant & K_session
+│   ├── mesh-transport/    # Minimal RFC 6455 WS, duplex MeshFrameLink, direct peer links, E2EE WSS relay, mDNS & router
+│   ├── mesh-daemon/       # Single-port 8787 Center/Peer runtime, SQLite storage, Local CLI IPC bridge & loopback adapter
 │   ├── server/            # Single-origin HTTPS/WS gateway, Convex auth bridge & managed runtime supervisor
-│   ├── cli/               # Unified `lodynest` CLI (`server`, `cloud`, autostart templates & upstream pass-through)
+│   ├── cli/               # Unified `lodynest` CLI (`host`, `server`, `cloud`, `mesh`, `team`, `migrate`, pass-through)
 │   └── convex-backend/    # Complete 31/31 namespace (186/186 fn) Convex schema, functions & Better Auth HTTP router
 ├── apps/
 │   ├── web/               # Thin zero-edit Web SPA shell reusing ../packages/components
 │   └── desktop/           # Thin Electron multi-server launcher with isolated userData & pinned CA verifier
 ├── deploy/                # Ready-to-use systemd, launchd, and optional thin Docker templates
-└── scripts/               # Upstream contract drift guards & out-of-tree CLI builder
+└── scripts/               # Debian/Ubuntu CLI installer (`install.sh`), contract drift guards & out-of-tree builders
 ```

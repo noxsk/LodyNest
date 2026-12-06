@@ -1,5 +1,5 @@
 import { useMemo } from 'react';
-import { ArrowLeftRight, Server } from 'lucide-react';
+import { ArrowLeftRight, Network, Server } from 'lucide-react';
 import {
   getActiveSettingsTabId as upstreamGetActiveSettingsTabId,
   getSettingsNavTabId,
@@ -15,6 +15,7 @@ import {
 import { ensureLodyNestI18nOverlay } from './lodynest-i18n';
 import {
   insertLodyNestSettingsTabs,
+  LODYNEST_MESH_TAB_ID,
   LODYNEST_MIGRATION_TAB_ID,
   LODYNEST_SERVER_TAB_ID,
 } from './selfhost-settings-tabs-policy';
@@ -31,13 +32,22 @@ export {
   type SettingsTabId,
 };
 
+export const LODYNEST_MESH_TAB_CONFIG: SettingsTabConfig = {
+  id: LODYNEST_MESH_TAB_ID as SettingsTabId,
+  section: 'personal',
+  labelKey: 'settings.tabs.meshNetwork',
+  descriptionKey: 'settings.categories.meshNetwork.description',
+  icon: Network,
+  desktopOnly: true,
+  path: '/$workspaceName/settings/about',
+};
+
 export const LODYNEST_SERVER_TAB_CONFIG: SettingsTabConfig = {
   id: LODYNEST_SERVER_TAB_ID as SettingsTabId,
   section: 'personal',
   labelKey: 'settings.tabs.serverManagement',
   descriptionKey: 'settings.categories.serverManagement.description',
   icon: Server,
-  // Mobile routes use TanStack Router's upstream routeTree and fall back to Settings -> About.
   desktopOnly: true,
   path: '/$workspaceName/settings/about',
 };
@@ -53,6 +63,7 @@ export const LODYNEST_MIGRATION_TAB_CONFIG: SettingsTabConfig = {
 };
 
 const LODYNEST_EXTRA_TABS: readonly SettingsTabConfig[] = [
+  LODYNEST_MESH_TAB_CONFIG,
   LODYNEST_SERVER_TAB_CONFIG,
   LODYNEST_MIGRATION_TAB_CONFIG,
 ];
@@ -72,6 +83,9 @@ export function useVisibleSettingsTabs(): SettingsTabConfig[] {
 }
 
 export function getActiveSettingsTabId(pathname: string): SettingsTabId | null {
+  if (pathname.endsWith('/settings/mesh') || pathname.endsWith('/settings/mesh/')) {
+    return LODYNEST_MESH_TAB_ID as SettingsTabId;
+  }
   if (pathname.endsWith('/settings/server') || pathname.endsWith('/settings/server/')) {
     return LODYNEST_SERVER_TAB_ID as SettingsTabId;
   }

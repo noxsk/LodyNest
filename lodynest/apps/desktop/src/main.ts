@@ -34,6 +34,12 @@ import {
   renderLocalHostBootingHtml,
   type DesktopStartHostInput,
 } from './embedded-server.ts';
+import {
+  DesktopMeshManager,
+  readDesktopMeshPreferences,
+  type DesktopMeshStateSnapshot,
+} from './mesh-manager.ts';
+import { resolveLocalModePaths } from '../../../packages/cli/src/profiles.ts';
 import { startLocalRendererServer } from './local-renderer-server.ts';
 import {
   getDesktopConnectionStateSnapshot,
@@ -220,10 +226,11 @@ let runtimeArtifactsRelayPromise: Promise<string | null> | null = null;
 let pendingRelayUpstreamBaseUrl: string | undefined;
 let pendingRelayProxyUrl: string | undefined;
 let localEngineMenuRefresher: (() => void) | null = null;
-let localEngineOpenAboutSettings: (() => void) | null = null;
+let localEngineOpenAboutSettings: ((tab?: 'mesh' | 'server') => void) | null = null;
 let pendingRelaunchArgs: string[] | null = null;
 let hostStoppedForQuit = false;
 let relaunchInProgress = false;
+let desktopMeshInstance: DesktopMeshManager | null = null;
 
 const isActiveLocalHostProfile =
   launchContext.mode === 'cloud' &&
@@ -255,6 +262,107 @@ const embeddedHost = new DesktopEmbeddedHostManager({
     else console.info(message);
   },
 });
+
+function toRendererMeshSnapshot(snapshot: DesktopMeshStateSnapshot): DesktopMeshStateSnapshot {
+  return {
+    ...snapshot,
+    loopbackToken: null,
+  };
+}
+
+function getDesktopMesh(): DesktopMeshManager {
+  if (!desktopMeshInstance) {
+    desktopMeshInstance = new DesktopMeshManager({
+      localLodyDataDir: launchContext.runtimeEnv.LODY_DATA_DIR || resolveLocalModePaths().dataDir,
+      resolveWebDistDir: resolveLocalWebDistDir,
+      onStateChange: (snapshot) => {
+        const safeSnapshot = toRendererMeshSnapshot(snapshot);
+        for (const win of BrowserWindow.getAllWindows()) {
+          if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+            win.webContents.send('lodynest:mesh:state-changed', safeSnapshot);
+          }
+        }
+        if (app.isReady()) {
+          refreshNativeMenus();
+        }
+      },
+      onLog: (level, message) => {
+        if (level === 'error') console.error(message);
+        else if (level === 'warn') console.warn(message);
+        else console.info(message);
+      },
+    });
+  }
+  return desktopMeshInstance;
+}
+
+function isSameOriginUrl(candidateUrl: string, allowedOrigin: string | undefined): boolean {
+  if (!allowedOrigin) return false;
+  try {
+    return new URL(candidateUrl).origin === new URL(allowedOrigin).origin;
+  } catch {
+    return false;
+  }
+}
+
+const ALLOWED_EXTERNAL_PROTOCOLS = new Set(['https:', 'http:', 'mailto:']);
+
+function openSafeExternalUrl(rawUrl: string): void {
+  try {
+    const parsed = new URL(rawUrl);
+    if (!ALLOWED_EXTERNAL_PROTOCOLS.has(parsed.protocol)) {
+      console.warn(`[lodynest] Blocked external URL with disallowed protocol: ${parsed.protocol}`);
+      return;
+    }
+    void shell.openExternal(parsed.toString());
+  } catch {
+    // Ignore malformed URLs
+  }
+}
+
+function assertTrustedIpcSender(evt: Electron.IpcMainInvokeEvent): void {
+  const frameUrl = evt.senderFrame?.url ?? evt.sender.getURL();
+  if (!frameUrl) {
+    throw new Error('Rejected IPC call from empty sender origin');
+  }
+  try {
+    const parsed = new URL(frameUrl);
+    if (parsed.protocol === 'file:' || parsed.protocol === 'app:') {
+      return;
+    }
+    if (
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      (parsed.hostname === '127.0.0.1' ||
+        parsed.hostname === 'localhost' ||
+        parsed.hostname === '[::1]')
+    ) {
+      return;
+    }
+    if (
+      launchContext.mode === 'cloud' &&
+      isSameOriginUrl(frameUrl, launchContext.targetOrigin)
+    ) {
+      return;
+    }
+  } catch {
+    // Fall through to rejection
+  }
+  throw new Error(`Rejected IPC call from untrusted sender origin: ${frameUrl}`);
+}
+
+function requirePlainObject(value: unknown, name: string): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error(`Invalid IPC payload for ${name}: expected object`);
+  }
+  return value as Record<string, unknown>;
+}
+
+function requireNonEmptyString(value: unknown, name: string): string {
+  if (typeof value !== 'string' || !value.trim()) {
+    throw new Error(`Invalid IPC parameter ${name}: expected non-empty string`);
+  }
+  return value.trim();
+}
 
 function ensureRuntimeArtifactsRelay(): Promise<string | null> {
   if (process.env.LODY_RUNTIME_RELAY_DISABLE === '1') {
@@ -377,9 +485,13 @@ function relaunchIntoTarget(
       }
       localRendererServer = null;
     }
-    // Always release embedded server ports & child processes BEFORE spawning the new instance
+    // Always release embedded server & mesh ports/handles BEFORE spawning the new instance
     try {
-      await embeddedHost.stop({ persistDisabled: false });
+      await Promise.allSettled([
+        embeddedHost.stop({ persistDisabled: false }),
+        desktopMeshInstance ? desktopMeshInstance.close() : Promise.resolve(),
+      ]);
+      desktopMeshInstance = null;
     } catch {
       // Ignore teardown errors during relaunch
     }
@@ -473,8 +585,8 @@ async function openConnectServerWindow(): Promise<void> {
   });
 
   win.webContents.setWindowOpenHandler(({ url }) => {
-    if (!origin || !url.startsWith(origin)) {
-      void shell.openExternal(url);
+    if (!isSameOriginUrl(url, origin ?? undefined)) {
+      openSafeExternalUrl(url);
       return { action: 'deny' };
     }
     return { action: 'allow' };
@@ -504,10 +616,10 @@ async function openConnectServerWindow(): Promise<void> {
   }
 }
 
-function navigateToNativeServerSettings(): void {
+function navigateToNativeServerSettings(tab: 'mesh' | 'server' = 'server'): void {
   if (useLocalEngine) {
     if (localEngineOpenAboutSettings) {
-      localEngineOpenAboutSettings();
+      localEngineOpenAboutSettings(tab);
     } else {
       void openConnectServerWindow();
     }
@@ -525,11 +637,12 @@ function navigateToNativeServerSettings(): void {
     `);
     return;
   }
-  // Open LodyNest's standalone Settings -> Server Management tab directly (zero foreign popup windows)
+  const tabId = tab === 'mesh' ? 'lodynest-mesh' : 'lodynest-server';
+  const eventName = tab === 'mesh' ? 'lodynest:open-mesh-settings' : 'lodynest:open-server-settings';
   void mainWindow.webContents.executeJavaScript(`
     (() => {
-      window.__LODYNEST_PENDING_SETTINGS_TAB__ = 'lodynest-server';
-      const ev = new CustomEvent('lodynest:open-server-settings', { cancelable: true });
+      window.__LODYNEST_PENDING_SETTINGS_TAB__ = ${JSON.stringify(tabId)};
+      const ev = new CustomEvent(${JSON.stringify(eventName)}, { cancelable: true });
       window.dispatchEvent(ev);
       if (ev.defaultPrevented) return;
       const match = window.location.pathname.match(/^\\/([^/]+)/);
@@ -547,6 +660,8 @@ function navigateToNativeServerSettings(): void {
 function buildServerMenuItems(locale?: DesktopLocale): Electron.MenuItemConstructorOptions[] {
   const snapshot = getLiveConnectionStateSnapshot();
   const hostSnap = embeddedHost.getSnapshot();
+  const meshSnap = desktopMeshInstance ? desktopMeshInstance.getSnapshot() : null;
+  const meshPrefs = meshSnap ? meshSnap.preferences : readDesktopMeshPreferences();
   const copy = getDesktopMenuCopy(locale ?? getSystemDesktopLocale());
 
   const hostMenuItems: Electron.MenuItemConstructorOptions[] =
@@ -586,6 +701,36 @@ function buildServerMenuItems(locale?: DesktopLocale): Electron.MenuItemConstruc
             },
           ];
 
+  const meshItems: Electron.MenuItemConstructorOptions[] = meshSnap?.running
+    ? [
+        {
+          label: `${copy.meshRunningPrefix} (:${meshSnap.listenPort ?? meshPrefs.port})`,
+          enabled: false,
+        },
+        {
+          label: copy.meshStopLabel,
+          click: () => {
+            void getDesktopMesh()
+              .stop({ persistDisabled: true })
+              .catch((err) => {
+                console.error('[lodynest] Failed to stop Mesh network from menu:', err);
+              });
+          },
+        },
+      ]
+    : [
+        {
+          label: copy.meshStartLabel,
+          click: () => {
+            void getDesktopMesh()
+              .start()
+              .catch((err) => {
+                console.error('[lodynest] Failed to start Mesh network from menu:', err);
+              });
+          },
+        },
+      ];
+
   return [
     {
       label: copy.localModeLabel,
@@ -619,6 +764,12 @@ function buildServerMenuItems(locale?: DesktopLocale): Electron.MenuItemConstruc
       };
     }),
     { type: 'separator' },
+    ...meshItems,
+    {
+      label: copy.manageMeshInSettingsLabel,
+      click: () => navigateToNativeServerSettings('mesh'),
+    },
+    { type: 'separator' },
     ...hostMenuItems,
     { type: 'separator' },
     {
@@ -630,7 +781,7 @@ function buildServerMenuItems(locale?: DesktopLocale): Electron.MenuItemConstruc
     },
     {
       label: copy.manageServersInSettingsLabel,
-      click: () => navigateToNativeServerSettings(),
+      click: () => navigateToNativeServerSettings('server'),
     },
   ];
 }
@@ -878,6 +1029,105 @@ function registerIpcHandlers(): void {
     }, 120);
     return target;
   });
+  ipcMain.handle('lodynest:mesh:get-state', (evt) => {
+    assertTrustedIpcSender(evt);
+    return toRendererMeshSnapshot(getDesktopMesh().getSnapshot());
+  });
+  ipcMain.handle('lodynest:mesh:create', async (evt, input) => {
+    assertTrustedIpcSender(evt);
+    const obj = requirePlainObject(input, 'mesh:create');
+    if (obj['mode'] !== 'personal' && obj['mode'] !== 'team') {
+      throw new Error('Invalid mesh mode');
+    }
+    return toRendererMeshSnapshot(
+      await getDesktopMesh().createNetwork(
+        obj as Parameters<DesktopMeshManager['createNetwork']>[0]
+      )
+    );
+  });
+  ipcMain.handle('lodynest:mesh:start', async (evt) => {
+    assertTrustedIpcSender(evt);
+    return toRendererMeshSnapshot(await getDesktopMesh().start());
+  });
+  ipcMain.handle('lodynest:mesh:stop', async (evt) => {
+    assertTrustedIpcSender(evt);
+    return toRendererMeshSnapshot(await getDesktopMesh().stop({ persistDisabled: true }));
+  });
+  ipcMain.handle('lodynest:mesh:upgrade-team', async (evt, input) => {
+    assertTrustedIpcSender(evt);
+    const obj = requirePlainObject(input, 'mesh:upgrade-team');
+    requireNonEmptyString(obj['ownerEmail'], 'ownerEmail');
+    requireNonEmptyString(obj['ownerPassword'], 'ownerPassword');
+    return toRendererMeshSnapshot(
+      await getDesktopMesh().upgradeToTeam(
+        obj as Parameters<DesktopMeshManager['upgradeToTeam']>[0]
+      )
+    );
+  });
+  ipcMain.handle('lodynest:mesh:start-pairing', async (evt, input) => {
+    assertTrustedIpcSender(evt);
+    if (input !== undefined && input !== null) {
+      requirePlainObject(input, 'mesh:start-pairing');
+    }
+    return getDesktopMesh().startPairing(
+      (input ?? undefined) as Parameters<DesktopMeshManager['startPairing']>[0]
+    );
+  });
+  ipcMain.handle('lodynest:mesh:approve-pairing', async (evt) => {
+    assertTrustedIpcSender(evt);
+    return getDesktopMesh().approveActivePairing();
+  });
+  ipcMain.handle('lodynest:mesh:join', async (evt, input) => {
+    assertTrustedIpcSender(evt);
+    const obj = requirePlainObject(input, 'mesh:join');
+    requireNonEmptyString(obj['code'], 'code');
+    return getDesktopMesh().joinWithCode(
+      obj as Parameters<DesktopMeshManager['joinWithCode']>[0]
+    );
+  });
+  ipcMain.handle('lodynest:mesh:create-team-invite', async (evt, input) => {
+    assertTrustedIpcSender(evt);
+    const obj = input ? requirePlainObject(input, 'mesh:create-team-invite') : {};
+    return getDesktopMesh().createTeamInvite(
+      obj as Parameters<DesktopMeshManager['createTeamInvite']>[0]
+    );
+  });
+  ipcMain.handle('lodynest:mesh:upsert-grant', async (evt, input) => {
+    assertTrustedIpcSender(evt);
+    const obj = requirePlainObject(input, 'mesh:upsert-grant');
+    requireNonEmptyString(obj['granteeAccountId'], 'granteeAccountId');
+    requirePlainObject(obj['scope'], 'scope');
+    requirePlainObject(obj['capabilities'], 'capabilities');
+    return getDesktopMesh().upsertGrant(
+      obj as Parameters<DesktopMeshManager['upsertGrant']>[0]
+    );
+  });
+  ipcMain.handle('lodynest:mesh:revoke-grant', async (evt, input: { grantId: string }) => {
+    assertTrustedIpcSender(evt);
+    const obj = requirePlainObject(input, 'mesh:revoke-grant');
+    const grantId = requireNonEmptyString(obj['grantId'], 'grantId');
+    return getDesktopMesh().revokeGrant(grantId);
+  });
+  ipcMain.handle(
+    'lodynest:mesh:block-peer',
+    async (evt, input: { deviceId: string; reason?: string }) => {
+      assertTrustedIpcSender(evt);
+      const obj = requirePlainObject(input, 'mesh:block-peer');
+      const deviceId = requireNonEmptyString(obj['deviceId'], 'deviceId');
+      const reason = typeof obj['reason'] === 'string' ? obj['reason'] : undefined;
+      return toRendererMeshSnapshot(await getDesktopMesh().blockPeer(deviceId, reason));
+    }
+  );
+  ipcMain.handle('lodynest:mesh:unblock-peer', async (evt, input: { deviceId: string }) => {
+    assertTrustedIpcSender(evt);
+    const obj = requirePlainObject(input, 'mesh:unblock-peer');
+    const deviceId = requireNonEmptyString(obj['deviceId'], 'deviceId');
+    return toRendererMeshSnapshot(await getDesktopMesh().unblockPeer(deviceId));
+  });
+  ipcMain.handle('lodynest:mesh:refresh-workspaces', async (evt) => {
+    assertTrustedIpcSender(evt);
+    return getDesktopMesh().refreshWorkspaces();
+  });
 }
 
 async function createCloudOrConnectWindow(): Promise<BrowserWindow> {
@@ -921,8 +1171,8 @@ async function createCloudOrConnectWindow(): Promise<BrowserWindow> {
   });
 
   win.webContents.setWindowOpenHandler(({ url }) => {
-    if (!allowedOrigin || !url.startsWith(allowedOrigin)) {
-      void shell.openExternal(url);
+    if (!isSameOriginUrl(url, allowedOrigin)) {
+      openSafeExternalUrl(url);
       return { action: 'deny' };
     }
     return { action: 'allow' };
@@ -946,7 +1196,7 @@ async function createCloudOrConnectWindow(): Promise<BrowserWindow> {
       }
     );
     win.webContents.on('did-start-navigation', (_event, url, _isInPlace, isMainFrame) => {
-      if (isMainFrame && url.startsWith(launchContext.targetOrigin)) {
+      if (isMainFrame && isSameOriginUrl(url, launchContext.targetOrigin)) {
         showingFailureScreen = false;
       }
     });
@@ -1000,19 +1250,24 @@ async function createCloudOrConnectWindow(): Promise<BrowserWindow> {
   return win;
 }
 
-// Option B lifecycle: Embedded server + Convex + local Cloud Agent CLI live & die strictly
+// Option B lifecycle: Embedded server + Convex + local Cloud Agent CLI + Mesh live & die strictly
 // with the Desktop process. Intercept `before-quit` once to tear down cleanly without orphans.
 app.on('before-quit', (event) => {
   const snap = embeddedHost.getSnapshot();
-  if (hostStoppedForQuit || snap.status === 'stopped') {
+  const hasMesh = desktopMeshInstance !== null;
+  if (hostStoppedForQuit || (snap.status === 'stopped' && !hasMesh)) {
     return;
   }
   event.preventDefault();
   hostStoppedForQuit = true;
-  void embeddedHost
-    .stop({ persistDisabled: false })
+  const meshToClose = desktopMeshInstance;
+  desktopMeshInstance = null;
+  void Promise.allSettled([
+    embeddedHost.stop({ persistDisabled: false }),
+    meshToClose ? meshToClose.close() : Promise.resolve(),
+  ])
     .catch((err) => {
-      console.warn('[lodynest] Error during embedded server shutdown:', err);
+      console.warn('[lodynest] Error during embedded server/mesh shutdown:', err);
     })
     .finally(() => {
       app.quit();
@@ -1067,6 +1322,13 @@ if (useLocalEngine && localEngineEntry) {
       void embeddedHost.start().catch((err) => {
         console.warn('[lodynest] Failed to auto-start embedded server in Local Mode:', err);
       });
+    }
+    if (readDesktopMeshPreferences().enabled) {
+      void getDesktopMesh()
+        .start()
+        .catch((err) => {
+          console.warn('[lodynest] Failed to auto-start Mesh network in Local Mode:', err);
+        });
     }
   });
   nodeRequire(localEngineEntry);

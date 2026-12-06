@@ -4,7 +4,7 @@ import type { DesktopLocale } from './desktop-i18n.ts';
 export interface LodyNestDesktopRuntimeHooks {
   buildServerMenuItems: (locale?: DesktopLocale) => MenuItemConstructorOptions[];
   registerMenuRefresher: (refresh: () => void) => void;
-  registerOpenAboutSettings: (opener: () => void) => void;
+  registerOpenAboutSettings: (opener: (tab?: 'mesh' | 'server') => void) => void;
   ensureRuntimeArtifactsRelay?: () => Promise<string | null>;
   getRuntimeArtifactsRelayOrigin?: () => string | null;
   setRuntimeArtifactsRelayUpstream?: (baseUrl: string) => void;

@@ -170,7 +170,13 @@ function lodynestLocalRendererFusionPlugin(): Plugin {
   );
   const selfhostDesktopSettingsModal = resolve(webDir, 'src/selfhost-desktop-settings-modal.tsx');
   const selfhostServerSetting = resolve(webDir, 'src/selfhost-server-setting.tsx');
+  const selfhostMeshSetting = resolve(webDir, 'src/selfhost-mesh-setting.tsx');
   const selfhostMigrationSetting = resolve(webDir, 'src/selfhost-migration-setting.tsx');
+  const upstreamLocalPlatformProvider = resolve(
+    componentsDir,
+    'src/providers/local-platform-provider.ts'
+  );
+  const localPlatformMeshShim = resolve(desktopDir, 'src/local-platform-mesh-shim.ts');
   const upstreamAddLocalProjectDialog = resolve(
     componentsDir,
     'src/components/local-projects/add-local-project-dialog.tsx'
@@ -201,7 +207,9 @@ function lodynestLocalRendererFusionPlugin(): Plugin {
     selfhostSettingsCode,
     selfhostDesktopSettingsModal,
     selfhostServerSetting,
+    selfhostMeshSetting,
     selfhostMigrationSetting,
+    localPlatformMeshShim,
     selfhostNativeFolderPicker,
     selfhostMachinePairingDialog,
     selfhostDaemonInstallation,
@@ -241,6 +249,7 @@ function lodynestLocalRendererFusionPlugin(): Plugin {
       if (cleanId === upstreamDaemonInstallation) return selfhostDaemonInstallation;
       if (cleanId === upstreamOnboardingOverlay) return localOnboardingOverlay;
       if (cleanId === upstreamLoroSidebar) return localSidebarBrand;
+      if (cleanId === upstreamLocalPlatformProvider) return localPlatformMeshShim;
       if (cleanId === upstreamMacPaddedIcon && fs.existsSync(lodynestMacPaddedIcon)) {
         return `${lodynestMacPaddedIcon}${query}`;
       }
@@ -253,7 +262,8 @@ function lodynestLocalRendererFusionPlugin(): Plugin {
           code: transformUpstreamDesktopSettingsModal(
             code,
             selfhostServerSetting,
-            selfhostMigrationSetting
+            selfhostMigrationSetting,
+            selfhostMeshSetting
           ),
           map: null,
         };
@@ -433,6 +443,10 @@ export default defineConfig(() => {
           {
             find: /^@\/components\/loro-sidebar$/,
             replacement: resolve(desktopDir, 'src/local-sidebar-brand.tsx'),
+          },
+          {
+            find: /^@\/providers\/local-platform-provider$/,
+            replacement: resolve(desktopDir, 'src/local-platform-mesh-shim.ts'),
           },
           {
             find: '@lody-upstream',
