@@ -45,6 +45,14 @@ test('single-origin router cleanly classifies all Lody paths and disambiguates /
   assert.equal(classifyRoute({ method: 'POST', pathname: '/api/auth/sign-in/email' }), 'convex-http');
   assert.equal(classifyRoute({ method: 'POST', pathname: '/api/loro-streams/token' }), 'convex-http');
   assert.equal(classifyRoute({ method: 'POST', pathname: '/api/cli/api-key/create' }), 'convex-http');
+  assert.equal(classifyRoute({ method: 'POST', pathname: '/api/bug-reports/native-diagnostics' }), 'convex-http');
+  assert.equal(
+    classifyRoute({
+      method: 'GET',
+      pathname: '/e2ee/workspaces/ws1/snapshots/' + 'a'.repeat(64) + '/manifest',
+    }),
+    'convex-http'
+  );
   assert.equal(classifyRoute({ method: 'POST', pathname: '/api/workspaces/ws1/session-files/upload' }), 'blob-edge');
   assert.equal(classifyRoute({ method: 'POST', pathname: '/api/e2ee/machine-pairing/claim' }), 'blob-edge');
   assert.equal(classifyRoute({ method: 'GET', pathname: '/my-workspace/sessions/abc' }), 'web-spa');

@@ -44,9 +44,15 @@ export default async function beforePack(context) {
   console.log(
     `[lodynest-desktop-before-pack] Staging embedded Local Mode CLI native bindings for ${platform}-${archName}...`
   );
+  if (typeof nativeDeps.installSorbetTargetBinaries === 'function') {
+    nativeDeps.installSorbetTargetBinaries(target);
+  }
   nativeDeps.installEmbeddedSqliteBinding(target);
   nativeDeps.installEmbeddedNodePtyBinding(target);
   nativeDeps.installEmbeddedKeyringBinding(target);
   nativeDeps.installEmbeddedEsbuildBinary(target);
+  if (typeof nativeDeps.installEmbeddedNativeRepoEngineBinding === 'function') {
+    nativeDeps.installEmbeddedNativeRepoEngineBinding(target);
+  }
   nativeDeps.installEmbeddedRoostBinding(target);
 }

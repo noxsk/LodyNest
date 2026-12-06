@@ -34,15 +34,30 @@ function webDeviceLabel(): string {
 /**
  * Full browser personal E2EE host built directly on upstream `@lody/client-e2ee`
  * and `@lody/e2ee-core/adapters/browser-custody` (non-extractable WebCrypto AES-GCM-256 KEK
- * in IndexedDB, X-Wing HPKE, Ed25519 strict signing, account/automatic/remote machine pairing).
+ * in IndexedDB, X-Wing HPKE, P-384 signing, checkpoint joins, account/automatic/remote machine pairing).
  */
 export function webPersonalHost(
   client: PersonalCloudConnection['client'],
   run: PersonalEntryOptions['run']
 ) {
   let accountSession: ReadonlyStore<PlatformSessionState> | undefined;
+  const deploymentUrl = normalizeHttpsOrigin(import.meta.env.VITE_CONVEX_DEPLOY_URL);
+  const ingressUrl = normalizeHttpsOrigin(import.meta.env.VITE_SERVER_URL);
+  const remoteMachineEndpoints =
+    deploymentUrl && ingressUrl ? { deploymentUrl, ingressUrl } : undefined;
+  const snapshotOrigin =
+    ingressUrl ?? (typeof window !== 'undefined' ? window.location.origin : undefined);
+  const snapshotRoutes = snapshotOrigin
+    ? {
+        origin: snapshotOrigin,
+        sessionToken: () => Effect.succeed(null),
+        fetch: (input: RequestInfo | URL, init?: RequestInit) =>
+          fetch(input, { ...init, credentials: 'include' }),
+      }
+    : undefined;
   const connection: PersonalCloudConnection = {
     client,
+    ...(snapshotRoutes ? { snapshotRoutes } : {}),
     currentAccount: () =>
       Effect.sync(() => {
         const state = accountSession?.get();
@@ -51,7 +66,10 @@ export function webPersonalHost(
   };
 
   const stores = new Map<string, ReturnType<typeof makePersonalAccountPairingStore>>();
-  const pairingPorts = makePersonalCloudAccountPairingPorts(connection);
+  const pairingPorts = makePersonalCloudAccountPairingPorts({
+    ...connection,
+    ...(snapshotRoutes ? { snapshotRoutes } : {}),
+  });
   const creations = new Map<string, ReturnType<typeof portableCreation>>();
   const pendingNames = new Map<string, string>();
   const workspaceNames = new Map<string, string>();
@@ -76,18 +94,18 @@ export function webPersonalHost(
     return creation;
   };
 
-  const deploymentUrl = normalizeHttpsOrigin(import.meta.env.VITE_CONVEX_DEPLOY_URL);
-  const ingressUrl = normalizeHttpsOrigin(import.meta.env.VITE_SERVER_URL);
-  const remoteMachineEndpoints =
-    deploymentUrl && ingressUrl ? { deploymentUrl, ingressUrl } : undefined;
-
   const entry = personalEntry({
     run,
     ...(remoteMachineEndpoints ? { remoteMachineEndpoints } : {}),
     pins: personalEntryPins('lody-e2ee:web:v1:entry-pins'),
     ports: (input) =>
       personalCloudHostPorts(
-        { ...input, platformNamespace: 'web', client },
+        {
+          ...input,
+          platformNamespace: 'web',
+          client,
+          ...(snapshotRoutes ? { snapshotRoutes } : {}),
+        },
         {
           protection: 'browser-crypto',
           custody: (binding, candidateRequest) =>
@@ -127,6 +145,7 @@ export function webPersonalHost(
         },
         history: pairingPorts.requester.history,
         historyBatch: pairingPorts.requester.historyBatch,
+        joinSource: pairingPorts.requester.joinSource,
       },
     },
     ledgerRecords: (accountId, offer) => (view) =>

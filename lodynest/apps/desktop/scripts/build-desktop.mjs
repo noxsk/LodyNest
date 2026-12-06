@@ -375,10 +375,19 @@ async function buildAndStageLocalEngine({
     `[build:desktop] Staging embedded Local CLI runtime dependencies (${process.platform}-${process.arch})...`
   );
   nativeDeps.stageCliRuntimePackages();
+  if (typeof nativeDeps.installSorbetTargetBinaries === 'function') {
+    nativeDeps.installSorbetTargetBinaries({ platform: process.platform, arch: process.arch });
+  }
   nativeDeps.installEmbeddedSqliteBinding({ platform: process.platform, arch: process.arch });
   nativeDeps.installEmbeddedNodePtyBinding({ platform: process.platform, arch: process.arch });
   nativeDeps.installEmbeddedKeyringBinding({ platform: process.platform, arch: process.arch });
   nativeDeps.installEmbeddedEsbuildBinary({ platform: process.platform, arch: process.arch });
+  if (typeof nativeDeps.installEmbeddedNativeRepoEngineBinding === 'function') {
+    nativeDeps.installEmbeddedNativeRepoEngineBinding({
+      platform: process.platform,
+      arch: process.arch,
+    });
+  }
   nativeDeps.installEmbeddedRoostBinding({ platform: process.platform, arch: process.arch });
 
   // Also stage `@loro-dev/flock-wasm` alongside `loro-crdt` so the packaged desktop app

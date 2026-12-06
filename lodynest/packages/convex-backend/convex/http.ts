@@ -398,6 +398,56 @@ http.route({
   }),
 });
 
+http.route({
+  path: '/api/bug-reports/native-diagnostics',
+  method: 'POST',
+  handler: httpAction(async (ctx, request) => {
+    const caller = await resolveHttpCaller(ctx, request);
+    if (!caller) return jsonResponse({ error: 'unauthorized' }, 401);
+    return jsonResponse({ ok: true }, 200);
+  }),
+});
+
+// 12b. E2EE checkpoint snapshot routes (`/e2ee/workspaces/:workspaceId/snapshots/:stateDigest/{manifest,chunks/:i}`)
+function snapshotCorsHeaders(request: Request): HeadersInit {
+  const origin = request.headers.get('origin');
+  return {
+    ...(origin
+      ? {
+          'access-control-allow-origin': origin,
+          'access-control-allow-credentials': 'true',
+          vary: 'Origin',
+        }
+      : {}),
+    'access-control-allow-methods': 'GET, OPTIONS',
+    'access-control-allow-headers':
+      'authorization, x-lody-e2ee-credential, x-lody-cli-token, content-type',
+    'access-control-expose-headers': 'Content-Encoding, Content-Length',
+  };
+}
+
+http.route({
+  pathPrefix: '/e2ee/workspaces/',
+  method: 'OPTIONS',
+  handler: httpAction(async (_ctx, request) => {
+    return new Response(null, { status: 204, headers: snapshotCorsHeaders(request) });
+  }),
+});
+
+http.route({
+  pathPrefix: '/e2ee/workspaces/',
+  method: 'GET',
+  handler: httpAction(async (_ctx, request) => {
+    return new Response(JSON.stringify({ code: 'snapshot_not_found' }), {
+      status: 404,
+      headers: {
+        'content-type': 'application/json; charset=utf-8',
+        ...snapshotCorsHeaders(request),
+      },
+    });
+  }),
+});
+
 // 13. Operation proof & machine lifecycle endpoints
 for (const verifyPath of [
   '/api/session-history/verify',
