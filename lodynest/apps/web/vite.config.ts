@@ -72,7 +72,6 @@ function lodynestNativeFusionPlugin(): Plugin {
   const selfhostSettingsTabs = resolve(webDir, 'src/selfhost-settings-tabs.tsx');
   const selfhostSettingsCode = resolve(webDir, 'src/selfhost-settings-code.ts');
   const selfhostDesktopSettingsModal = resolve(webDir, 'src/selfhost-desktop-settings-modal.tsx');
-  const selfhostServerSetting = resolve(webDir, 'src/selfhost-server-setting.tsx');
   const selfhostMeshSetting = resolve(webDir, 'src/selfhost-mesh-setting.tsx');
   const selfhostMigrationSetting = resolve(webDir, 'src/selfhost-migration-setting.tsx');
   const upstreamAddLocalProjectDialog = resolve(
@@ -94,7 +93,6 @@ function lodynestNativeFusionPlugin(): Plugin {
     selfhostSettingsTabs,
     selfhostSettingsCode,
     selfhostDesktopSettingsModal,
-    selfhostServerSetting,
     selfhostMeshSetting,
     selfhostMigrationSetting,
     selfhostNativeFolderPicker,
@@ -134,9 +132,8 @@ function lodynestNativeFusionPlugin(): Plugin {
         return {
           code: transformUpstreamDesktopSettingsModal(
             code,
-            selfhostServerSetting,
-            selfhostMigrationSetting,
-            selfhostMeshSetting
+            selfhostMeshSetting,
+            selfhostMigrationSetting
           ),
           map: null,
         };

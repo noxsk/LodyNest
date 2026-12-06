@@ -169,7 +169,6 @@ function lodynestLocalRendererFusionPlugin(): Plugin {
     'src/components/settings/desktop-settings-modal.tsx'
   );
   const selfhostDesktopSettingsModal = resolve(webDir, 'src/selfhost-desktop-settings-modal.tsx');
-  const selfhostServerSetting = resolve(webDir, 'src/selfhost-server-setting.tsx');
   const selfhostMeshSetting = resolve(webDir, 'src/selfhost-mesh-setting.tsx');
   const selfhostMigrationSetting = resolve(webDir, 'src/selfhost-migration-setting.tsx');
   const upstreamLocalPlatformProvider = resolve(
@@ -206,7 +205,6 @@ function lodynestLocalRendererFusionPlugin(): Plugin {
     selfhostSettingsTabs,
     selfhostSettingsCode,
     selfhostDesktopSettingsModal,
-    selfhostServerSetting,
     selfhostMeshSetting,
     selfhostMigrationSetting,
     localPlatformMeshShim,
@@ -261,9 +259,8 @@ function lodynestLocalRendererFusionPlugin(): Plugin {
         return {
           code: transformUpstreamDesktopSettingsModal(
             code,
-            selfhostServerSetting,
-            selfhostMigrationSetting,
-            selfhostMeshSetting
+            selfhostMeshSetting,
+            selfhostMigrationSetting
           ),
           map: null,
         };

@@ -39,27 +39,6 @@ contextBridge.exposeInMainWorld('__LODYNEST_DESKTOP__', {
     defaultConflictResolution?: string;
   }) => ipcRenderer.invoke('lodynest:migration:execute', input),
   clearLastMigrationResult: () => ipcRenderer.invoke('lodynest:migration:clear-last-result'),
-  getHostState: () => ipcRenderer.invoke('lodynest:host:get-state'),
-  startHost: (input?: {
-    port?: number;
-    name?: string;
-    publicHost?: string;
-    withLocalAgent?: boolean;
-  }) => ipcRenderer.invoke('lodynest:host:start', input),
-  stopHost: () => ipcRenderer.invoke('lodynest:host:stop'),
-  createHostInvite: (input?: { maxUses?: number; ttlHours?: number }) =>
-    ipcRenderer.invoke('lodynest:host:create-invite', input),
-  refreshHostNetwork: () => ipcRenderer.invoke('lodynest:host:refresh-network'),
-  connectSelfToHost: () => ipcRenderer.invoke('lodynest:host:connect-self'),
-  onHostStateChange: (listener: (snapshot: unknown) => void) => {
-    const wrapped = (_event: Electron.IpcRendererEvent, snapshot: unknown) => {
-      listener(snapshot);
-    };
-    ipcRenderer.on('lodynest:host:state-changed', wrapped);
-    return () => {
-      ipcRenderer.removeListener('lodynest:host:state-changed', wrapped);
-    };
-  },
   getMeshState: () => ipcRenderer.invoke('lodynest:mesh:get-state'),
   createMeshNetwork: (input: unknown) => ipcRenderer.invoke('lodynest:mesh:create', input),
   startMesh: () => ipcRenderer.invoke('lodynest:mesh:start'),

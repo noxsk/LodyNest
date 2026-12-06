@@ -46,7 +46,6 @@ import lodyNestIconUrl from '../../../assets/icons/icon.png';
 import { buildLodyNestAboutLinks } from './selfhost-about-links';
 import { ensureLodyNestI18nOverlay } from './lodynest-i18n';
 import { LodyNestMeshSettingsBody } from './selfhost-mesh-setting';
-import { LodyNestServerSettingsBody } from './selfhost-server-setting';
 
 ensureLodyNestI18nOverlay();
 
@@ -864,11 +863,10 @@ export function AboutSettingsComponent() {
       />
       <BetaFeaturesSection />
 
-      {/* Mobile fallback: keep Mesh Network & Server Management accessible where desktop sidebar tabs are hidden */}
+      {/* Mobile fallback: keep Mesh Network accessible where desktop sidebar tabs are hidden */}
       {isMobile ? (
         <div {...stylex.props(styles.mobileServerWrap)}>
           <LodyNestMeshSettingsBody />
-          <LodyNestServerSettingsBody />
         </div>
       ) : null}
 
