@@ -63,6 +63,32 @@ const lodyNestBridge = {
       ipcRenderer.removeListener('lodynest:host:state-changed', wrapped);
     };
   },
+  getMeshState: () => ipcRenderer.invoke('lodynest:mesh:get-state'),
+  createMeshNetwork: (input: unknown) => ipcRenderer.invoke('lodynest:mesh:create', input),
+  startMesh: () => ipcRenderer.invoke('lodynest:mesh:start'),
+  stopMesh: () => ipcRenderer.invoke('lodynest:mesh:stop'),
+  upgradeMeshToTeam: (input: unknown) => ipcRenderer.invoke('lodynest:mesh:upgrade-team', input),
+  startMeshPairing: (input?: unknown) => ipcRenderer.invoke('lodynest:mesh:start-pairing', input),
+  approveMeshPairing: () => ipcRenderer.invoke('lodynest:mesh:approve-pairing'),
+  joinMeshWithCode: (input: unknown) => ipcRenderer.invoke('lodynest:mesh:join', input),
+  createMeshTeamInvite: (input: unknown) =>
+    ipcRenderer.invoke('lodynest:mesh:create-team-invite', input),
+  upsertMeshGrant: (input: unknown) => ipcRenderer.invoke('lodynest:mesh:upsert-grant', input),
+  revokeMeshGrant: (grantId: string) => ipcRenderer.invoke('lodynest:mesh:revoke-grant', { grantId }),
+  blockMeshPeer: (deviceId: string, reason?: string) =>
+    ipcRenderer.invoke('lodynest:mesh:block-peer', { deviceId, reason }),
+  unblockMeshPeer: (deviceId: string) =>
+    ipcRenderer.invoke('lodynest:mesh:unblock-peer', { deviceId }),
+  refreshMeshWorkspaces: () => ipcRenderer.invoke('lodynest:mesh:refresh-workspaces'),
+  onMeshStateChange: (listener: (snapshot: unknown) => void) => {
+    const wrapped = (_event: Electron.IpcRendererEvent, snapshot: unknown) => {
+      listener(snapshot);
+    };
+    ipcRenderer.on('lodynest:mesh:state-changed', wrapped);
+    return () => {
+      ipcRenderer.removeListener('lodynest:mesh:state-changed', wrapped);
+    };
+  },
 };
 
 if (process.contextIsolated) {

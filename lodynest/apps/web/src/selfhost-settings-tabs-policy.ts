@@ -5,7 +5,11 @@
  */
 export const LODYNEST_SERVER_TAB_ID = 'lodynest-server' as const;
 
+export const LODYNEST_MESH_TAB_ID = 'lodynest-mesh' as const;
+
 export const LODYNEST_MIGRATION_TAB_ID = 'lodynest-migration' as const;
+
+export const LODYNEST_OPEN_MESH_SETTINGS_EVENT = 'lodynest:open-mesh-settings' as const;
 
 export const LODYNEST_OPEN_SERVER_SETTINGS_EVENT = 'lodynest:open-server-settings' as const;
 
@@ -53,13 +57,15 @@ export function insertLodyNestServerTab<T extends { id: string }>(
  */
 export function transformUpstreamDesktopSettingsModal(
   code: string,
-  serverSettingImportPath: string,
-  migrationSettingImportPath?: string
+  serverSettingImportPath?: string | null,
+  migrationSettingImportPath?: string | null,
+  meshSettingImportPath?: string | null
 ): string {
   const normalizedCode = code.replaceAll('\r\n', '\n');
   if (
-    normalizedCode.includes('LodyNestServerSettingsComponent') &&
-    (!migrationSettingImportPath || normalizedCode.includes('LodyNestMigrationSettingsComponent'))
+    (!serverSettingImportPath || normalizedCode.includes('LodyNestServerSettingsComponent')) &&
+    (!migrationSettingImportPath || normalizedCode.includes('LodyNestMigrationSettingsComponent')) &&
+    (!meshSettingImportPath || normalizedCode.includes('LodyNestMeshSettingsComponent'))
   ) {
     return normalizedCode;
   }
@@ -83,13 +89,23 @@ export function transformUpstreamDesktopSettingsModal(
   const imports: string[] = [];
   const branches: string[] = [];
 
-  if (!normalizedCode.includes('LodyNestServerSettingsComponent')) {
+  if (serverSettingImportPath && !normalizedCode.includes('LodyNestServerSettingsComponent')) {
     const normalizedServer = serverSettingImportPath.replaceAll('\\', '/');
     imports.push(
       `import { LodyNestServerSettingsComponent } from ${JSON.stringify(normalizedServer)};\n`
     );
     branches.push(
       `if ((tabId as string) === ${JSON.stringify(LODYNEST_SERVER_TAB_ID)}) return <LodyNestServerSettingsComponent />;\n  `
+    );
+  }
+
+  if (meshSettingImportPath && !normalizedCode.includes('LodyNestMeshSettingsComponent')) {
+    const normalizedMesh = meshSettingImportPath.replaceAll('\\', '/');
+    imports.push(
+      `import { LodyNestMeshSettingsComponent } from ${JSON.stringify(normalizedMesh)};\n`
+    );
+    branches.push(
+      `if ((tabId as string) === ${JSON.stringify(LODYNEST_MESH_TAB_ID)}) return <LodyNestMeshSettingsComponent />;\n  `
     );
   }
 

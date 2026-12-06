@@ -35,7 +35,7 @@ import {
 } from './selfhost-daemon-installation';
 import {
   LODYNEST_MIGRATION_TAB_ID,
-  LODYNEST_SERVER_TAB_ID,
+  LODYNEST_MESH_TAB_ID,
 } from './selfhost-settings-tabs-policy';
 
 ensureLodyNestI18nOverlay();
@@ -53,7 +53,7 @@ const styles = stylex.create({
   card: {
     display: 'flex',
     flexDirection: 'column',
-    gap: space[2.5],
+    gap: space[3],
     padding: space[4],
     borderRadius: '12px',
     borderWidth: '1px',
@@ -277,12 +277,12 @@ function LocalInterconnectGuideDialog({
         <div data-lodynest-interconnect-guide="true" {...stylex.props(styles.stack)}>
           <Dialog.Header>
             <Dialog.Title>
-              {t('pairing.local.title', 'Connect devices with LodyNest')}
+              {t('pairing.local.title', 'Connect other devices')}
             </Dialog.Title>
             <Dialog.Description>
               {t(
                 'pairing.local.description',
-                'You are currently in Local Mode (no server), which runs only on this machine. Connect to a self-hosted LodyNest server to collaborate seamlessly across multiple computers, servers, and mobile devices.'
+                'You are in Local Mode. Turn on Mesh Network to connect other computers and servers directly, or switch to a self-hosted LodyNest server.'
               )}
             </Dialog.Description>
           </Dialog.Header>
@@ -332,12 +332,12 @@ function LocalInterconnectGuideDialog({
               </div>
               <div {...stylex.props(styles.cardText)}>
                 <p {...stylex.props(styles.cardTitle)}>
-                  {t('pairing.local.connectCardTitle', 'Have a LodyNest server?')}
+                  {t('pairing.local.connectCardTitle', 'Pair directly with Mesh Network')}
                 </p>
                 <p {...stylex.props(styles.cardDesc)}>
                   {t(
                     'pairing.local.connectCardDesc',
-                    'Paste your server bootstrap URI (lodynest://v1?…) in Server Management to enable end-to-end encrypted multi-device sync. Local chats and settings can also be merged anytime via Data Migration.'
+                    'Open Settings → Mesh Network to generate a pairing code for your other computers or remote Linux hosts — no separate server needed.'
                   )}
                 </p>
               </div>
@@ -347,9 +347,9 @@ function LocalInterconnectGuideDialog({
                 size="small"
                 variant="secondary"
                 data-interconnect-open-server-btn="true"
-                onClick={() => openLodyNestSettingsTab(LODYNEST_SERVER_TAB_ID)}
+                onClick={() => openLodyNestSettingsTab(LODYNEST_MESH_TAB_ID)}
               >
-                {t('pairing.local.openServerSettings', 'Open Server Management')}
+                {t('pairing.local.openServerSettings', 'Open Mesh Network')}
                 <ArrowRight {...stylex.props(styles.icon14)} aria-hidden="true" />
               </Button>
               <Button
@@ -370,12 +370,12 @@ function LocalInterconnectGuideDialog({
               </div>
               <div {...stylex.props(styles.cardText)}>
                 <p {...stylex.props(styles.cardTitle)}>
-                  {t('pairing.local.selfHostTitle', 'Deploy your own LodyNest hub')}
+                  {t('pairing.local.selfHostTitle', 'Run a dedicated LodyNest server')}
                 </p>
                 <p {...stylex.props(styles.cardDesc)}>
                   {t(
                     'pairing.local.selfHostDesc',
-                    'Run these commands on any VPS, homelab, or Tailscale host to start your private LodyNest interconnection service:'
+                    'To deploy a standalone server on a VPS, NAS, or Tailscale host:'
                   )}
                 </p>
               </div>
@@ -408,7 +408,7 @@ function LocalInterconnectGuideDialog({
             <p {...stylex.props(styles.cardDesc)}>
               {t(
                 'pairing.local.selfHostFootnote',
-                'After startup, copy the printed lodynest://v1?… bootstrap URI into Settings → Server Management. Other devices can join via `lodynest cloud connect <uri>`.'
+                'Once running, connect via `lodynest cloud connect <uri>` or switch from the Server menu.'
               )}
             </p>
           </div>
@@ -416,7 +416,7 @@ function LocalInterconnectGuideDialog({
           <Dialog.Footer>
             <div {...stylex.props(styles.footerRow)}>
               <span data-lodynest-attribution="true" {...stylex.props(styles.attribution)}>
-                {t('pairing.local.attribution', 'Multi-device interconnection powered by LodyNest')}
+                {t('pairing.local.attribution', 'Multi-device networking by LodyNest')}
               </span>
               <div {...stylex.props(styles.actionsRow)}>
                 <Button variant="ghost" onClick={() => onOpenChange(false)}>
@@ -424,9 +424,9 @@ function LocalInterconnectGuideDialog({
                 </Button>
                 <Button
                   data-interconnect-primary-btn="true"
-                  onClick={() => openLodyNestSettingsTab(LODYNEST_SERVER_TAB_ID)}
+                  onClick={() => openLodyNestSettingsTab(LODYNEST_MESH_TAB_ID)}
                 >
-                  {t('pairing.local.openServerSettings', 'Open Server Management')}
+                  {t('pairing.local.openServerSettings', 'Open Mesh Network')}
                 </Button>
               </div>
             </div>

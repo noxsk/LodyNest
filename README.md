@@ -35,6 +35,8 @@
 <p align="center">
   <a href="https://github.com/noxsk/LodyNest/releases"><b>Downloads</b></a>
   |
+  <a href="./lodynest/docs/cli-install.md"><b>CLI &amp; Mesh Guide</b></a>
+  |
   <a href="./lodynest/README.md"><b>Self-Hosting Guide</b></a>
   |
   <a href="https://github.com/LodyAI/Lody"><b>Upstream (LodyAI/Lody)</b></a>
@@ -68,6 +70,13 @@ It also implements the server side of Lody's end-to-end encryption: signed ledge
 
 Alongside upstream's local desktop build, LodyNest ships a self-hosted Web app and a desktop wrapper that can switch between local-only mode and one or more self-hosted servers. Each server keeps its own isolated data directory, and you can switch servers directly from the `Lody → Server` menu or `Settings → About`.
 
+### Mesh networking (Personal & Team modes)
+
+LodyNest includes built-in Mesh networking on port `8787` to connect desktops, CLI machines, and Linux servers directly while keeping existing local workspaces in place.
+
+- **Personal mode**: Pair your own devices with a one-time link (`lodynest://pair/v1`) or an 8-character LAN code, including remote Linux hosts (`--role headless-host`).
+- **Team mode**: Run an always-on Team Center for member invites, workspace or single-session sharing (read-only or agent execution, with optional relay-only mode to keep host IPs private), and encrypted WebSocket relay. Existing personal networks can switch to Team mode without re-pairing devices. See the **[CLI & Mesh Guide](./lodynest/docs/cli-install.md#4-mesh-networking-port-8787)**.
+
 ### Headless SSH machines and Tailscale preview
 
 On remote Linux boxes or GPU servers without a display, `lodynest` skips browser sign-in and supports terminal login (`lodynest cloud login`) or token pairing (`lodynest cloud pair`), plus one-command `systemd` / `launchd` service installation.
@@ -88,6 +97,18 @@ Prebuilt packages are available on **[GitHub Releases](https://github.com/noxsk/
 - **Docker image (`linux/amd64`, `linux/arm64`)**: `docker pull ghcr.io/noxsk/lodynest:latest`
 
 > On macOS, desktop builds are not notarized with an Apple developer certificate. If Gatekeeper blocks first launch, run `xattr -dr com.apple.quarantine /Applications/LodyNest.app`.
+
+### Install the CLI on Debian / Ubuntu
+
+```bash
+# Install to ~/.local/bin/lodynest (no sudo or Node.js required)
+curl -fsSL https://raw.githubusercontent.com/noxsk/LodyNest/main/lodynest/scripts/install.sh | bash
+
+# Or install system-wide to /usr/local/bin/lodynest
+curl -fsSL https://raw.githubusercontent.com/noxsk/LodyNest/main/lodynest/scripts/install.sh | sudo bash
+```
+
+For installer options, manual setup on Linux/macOS/Windows, `systemd` units, and `lodynest mesh` / `lodynest team` usage, see **[CLI & Mesh Guide](./lodynest/docs/cli-install.md)** ([简体中文](./lodynest/docs/cli-install.zh-CN.md)).
 
 ### 1. Start a self-hosted server
 
@@ -117,7 +138,7 @@ lodynest cloud daemon template --platform systemd --install
 
 If you don't need cloud sync, switch to local-only mode with `lodynest cloud mode local` (or pass `--local` per command).
 
-For Tailscale preview routing, private DERP config, Docker Compose, and building from source, see **[`lodynest/README.md`](./lodynest/README.md)**.
+For CLI setup and Mesh networking (`8787`), see **[CLI & Mesh Guide](./lodynest/docs/cli-install.md)**. For Tailscale preview routing, private DERP config, Docker Compose, and building from source, see **[`lodynest/README.md`](./lodynest/README.md)**.
 
 ## Repository
 

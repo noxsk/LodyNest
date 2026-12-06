@@ -35,6 +35,8 @@
 <p align="center">
   <a href="https://github.com/noxsk/LodyNest/releases"><b>下载安装</b></a>
   |
+  <a href="./lodynest/docs/cli-install.zh-CN.md"><b>CLI 安装与 Mesh 指南</b></a>
+  |
   <a href="./lodynest/README.md"><b>自建部署说明</b></a>
   |
   <a href="https://github.com/LodyAI/Lody"><b>原项目 (LodyAI/Lody)</b></a>
@@ -68,6 +70,13 @@
 
 除保留上游原有的本地桌面端外，LodyNest 提供了可直接连接自建服务的 Web 端，以及支持多服务器切换的桌面端。桌面端启动后可直接使用本地无服务器模式，也可以随时在系统菜单（`Lody → Server`）或设置页（`Settings → About`）中添加、切换不同的自建服务器，各服务器的数据目录彼此独立。
 
+### Mesh 组网（个人设备与团队协作）
+
+桌面端和 CLI 内置基于 `8787` 端口的 Mesh 组网，可在保留现有本地工作区的前提下直接连接多台设备，不依赖外置数据库。
+
+- **个人模式**：通过一次性配对链接（`lodynest://pair/v1`）或同局域网 8 位配对码连接自己的其他电脑和远程 Linux 服务器（支持 `--role headless-host` 仅作为任务执行节点接入）。
+- **团队模式**：指定一台长期在线的设备作为团队中心，支持邀请成员、按工作区或单条会话共享访问权限（只读或允许运行 Agent，可选仅走中继以隐藏本机 IP），也可直接从个人模式切换为团队模式。详见 **[CLI 安装与 Mesh 组网指南](./lodynest/docs/cli-install.zh-CN.md#4-mesh-组网使用说明端口-8787)**。
+
 ### 无头 SSH 开发机接入与 Tailscale 远程预览
 
 在没有桌面环境的远程 Linux 开发机或 GPU 服务器上，`lodynest` 会自动跳过浏览器弹窗，支持直接在终端完成账号登录（`lodynest cloud login`）或配对码接入（`lodynest cloud pair`），并可一键安装 `systemd` / `launchd` 后台服务。
@@ -88,6 +97,18 @@
 - **Docker 镜像（`linux/amd64`、`linux/arm64`）**：`docker pull ghcr.io/noxsk/lodynest:latest`
 
 > macOS 桌面包未使用 Apple 开发者证书公证，首次打开若提示已损坏或无法验证，可执行 `xattr -dr com.apple.quarantine /Applications/LodyNest.app` 解除隔离标记。
+
+### Debian / Ubuntu 安装 CLI
+
+```bash
+# 安装到当前用户目录（~/.local/bin/lodynest，无需 sudo 与 Node.js）
+curl -fsSL https://raw.githubusercontent.com/noxsk/LodyNest/main/lodynest/scripts/install.sh | bash
+
+# 或安装到系统目录（/usr/local/bin/lodynest）
+curl -fsSL https://raw.githubusercontent.com/noxsk/LodyNest/main/lodynest/scripts/install.sh | sudo bash
+```
+
+脚本参数、其他系统手动安装、`systemd` 后台服务以及 `lodynest mesh` / `lodynest team` 命令说明，见 **[CLI 安装与 Mesh 组网指南](./lodynest/docs/cli-install.zh-CN.md)**（[English](./lodynest/docs/cli-install.md)）。
 
 ### 1. 启动自建服务端
 
@@ -117,7 +138,7 @@ lodynest cloud daemon template --platform systemd --install
 
 如果暂时不需要连接服务端，执行 `lodynest cloud mode local`（或在单条命令前加 `--local`）即可按纯本地模式使用。
 
-关于 Tailscale 预览转发、私有 DERP 配置、Docker Compose 以及从源码编译的详细说明，请参考 **[`lodynest/README.md`](./lodynest/README.md)**。
+CLI 安装与 Mesh 组网（`8787` 端口）请参考 **[CLI 安装与 Mesh 组网指南](./lodynest/docs/cli-install.zh-CN.md)**；Tailscale 预览转发、私有 DERP 配置、Docker Compose 以及从源码编译说明请参考 **[`lodynest/README.md`](./lodynest/README.md)**。
 
 ## 目录结构
 

@@ -68,19 +68,21 @@ function installMenuAugmentor(): void {
     );
     Menu.setApplicationMenu(originalBuildFromTemplate(augmented));
   });
-  hooks?.registerOpenAboutSettings(() => {
+  hooks?.registerOpenAboutSettings((tab = 'server') => {
     let win = BrowserWindow.getFocusedWindow() ?? lastMenuOptions?.getMainWindow() ?? null;
     if (!win || win.isDestroyed()) {
       win = lastMenuOptions?.openOrFocusMainWindow() ?? null;
     }
     if (!win || win.isDestroyed() || win.webContents.isDestroyed()) return;
-    const triggerServerSettings = () => {
+    const tabId = tab === 'mesh' ? 'lodynest-mesh' : 'lodynest-server';
+    const eventName = tab === 'mesh' ? 'lodynest:open-mesh-settings' : 'lodynest:open-server-settings';
+    const triggerSettings = () => {
       if (!win || win.isDestroyed() || win.webContents.isDestroyed()) return;
       void win.webContents
         .executeJavaScript(
           `(() => {
-            window.__LODYNEST_PENDING_SETTINGS_TAB__ = 'lodynest-server';
-            const ev = new CustomEvent('lodynest:open-server-settings', { cancelable: true });
+            window.__LODYNEST_PENDING_SETTINGS_TAB__ = ${JSON.stringify(tabId)};
+            const ev = new CustomEvent(${JSON.stringify(eventName)}, { cancelable: true });
             window.dispatchEvent(ev);
             return ev.defaultPrevented;
           })()`
@@ -97,10 +99,10 @@ function installMenuAugmentor(): void {
         });
     };
     if (win.webContents.isLoading()) {
-      win.webContents.once('did-finish-load', triggerServerSettings);
+      win.webContents.once('did-finish-load', triggerSettings);
       return;
     }
-    triggerServerSettings();
+    triggerSettings();
   });
 }
 

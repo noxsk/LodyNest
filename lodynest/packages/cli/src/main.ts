@@ -59,6 +59,7 @@ import {
   resolveInstallationDataDir,
   type ConflictResolution,
 } from './data-migration.ts';
+import { handleMeshCommand, handleTeamCommand } from './mesh-commands.ts';
 
 declare const __LODYNEST_VERSION__: string | undefined;
 declare const __LODYNEST_GIT_SHA__: string | undefined;
@@ -299,6 +300,13 @@ Client & headless commands (GUI, SSH/headless, or serverless local machines):
   lodynest cloud remove <profile>
   lodynest cloud env [--local] [--headless]
   lodynest cloud daemon template [--local] [--platform <systemd|launchd>] [--headless] [--install]
+
+Mesh & Team commands (port 8787):
+  lodynest mesh create [--mode personal|team] [--port 8787] [--name <label>] [--email <e>] [--password <p>]
+  lodynest mesh status | start | pair [--lan-code] | join <code-or-uri> [--role personal|headless-host]
+  lodynest mesh upgrade-team --email <e> --password <p>
+  lodynest mesh devices | revoke-device <id> | block-peer <id> | share <ws> --to <acc> | grants | migrate-execution <ws> <sid> --to <dev>
+  lodynest team invite | members | remove <accountId> | backup [--out <file>] | audit
 
 Data migration commands (bidirectional Lody <-> LodyNest merge with conflict detection):
   lodynest migrate inspect [--json]
@@ -1148,6 +1156,14 @@ export async function runCli(argv: readonly string[]): Promise<void> {
   }
   if (command === 'cloud') {
     await handleCloudCommand(rest);
+    return;
+  }
+  if (command === 'mesh') {
+    await handleMeshCommand(rest);
+    return;
+  }
+  if (command === 'team') {
+    await handleTeamCommand(rest);
     return;
   }
   if (command === 'migrate' && !rest.includes('--from-oss')) {

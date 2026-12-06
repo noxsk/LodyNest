@@ -1,8 +1,6 @@
 /**
- * Packages a self-contained, directly runnable LodyNest Server + Unified CLI + Web SPA
- * distribution (`lodynest-server-cli-<version>.tar.gz` & `.zip` + `SHA256SUMS.txt`).
- *
- * Designed to run both locally and in GitHub Actions with zero modifications to upstream `Lody/`.
+ * Builds the portable LodyNest Server + CLI + Web distribution
+ * (`lodynest-server-cli-<version>.tar.gz` / `.zip` and `SHA256SUMS.txt`).
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -107,6 +105,9 @@ try {
     'streams-gateway',
     'blob-edge',
     'tailscale-bridge',
+    'mesh-core',
+    'mesh-transport',
+    'mesh-daemon',
     'server',
     'cli',
     'convex-backend',

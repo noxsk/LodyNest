@@ -12,6 +12,11 @@ export interface DesktopMenuCopy {
   hostServerStartingLabel: string;
   hostBootTitle: string;
   hostBootSubtitle: string;
+  meshMenuLabel: string;
+  meshStartLabel: string;
+  meshStopLabel: string;
+  meshRunningPrefix: string;
+  manageMeshInSettingsLabel: string;
 }
 
 export interface CloudFailureCopy {
@@ -79,6 +84,11 @@ export const DESKTOP_MENU_COPY: Record<DesktopLocale, DesktopMenuCopy> = {
     hostServerStartingLabel: 'This Device Server: Starting…',
     hostBootTitle: 'Starting LodyNest Server…',
     hostBootSubtitle: 'Preparing embedded Convex backend, TLS certificates, and local Agent Host.',
+    meshMenuLabel: 'Mesh Network',
+    meshStartLabel: 'Turn On Personal Mesh',
+    meshStopLabel: 'Turn Off Mesh Network',
+    meshRunningPrefix: 'Mesh Network: On',
+    manageMeshInSettingsLabel: 'Mesh Network Settings…',
   },
   zh_CN: {
     serverMenuLabel: '服务器',
@@ -92,6 +102,11 @@ export const DESKTOP_MENU_COPY: Record<DesktopLocale, DesktopMenuCopy> = {
     hostServerStartingLabel: '本机服务器：正在启动…',
     hostBootTitle: '正在启动本机 LodyNest 服务器…',
     hostBootSubtitle: '正在初始化内嵌 Convex 后端、TLS 证书与本机 Agent 宿主机。',
+    meshMenuLabel: 'Mesh 组网',
+    meshStartLabel: '开启个人组网',
+    meshStopLabel: '停止 Mesh 组网',
+    meshRunningPrefix: 'Mesh 组网：运行中',
+    manageMeshInSettingsLabel: 'Mesh 组网设置…',
   },
   zh_Hant: {
     serverMenuLabel: '伺服器',
@@ -105,6 +120,11 @@ export const DESKTOP_MENU_COPY: Record<DesktopLocale, DesktopMenuCopy> = {
     hostServerStartingLabel: '本機伺服器：正在啟動…',
     hostBootTitle: '正在啟動本機 LodyNest 伺服器…',
     hostBootSubtitle: '正在初始化內嵌 Convex 後端、TLS 憑證與本機 Agent 宿主機。',
+    meshMenuLabel: 'Mesh 組網',
+    meshStartLabel: '開啟個人組網',
+    meshStopLabel: '停止 Mesh 組網',
+    meshRunningPrefix: 'Mesh 組網：執行中',
+    manageMeshInSettingsLabel: 'Mesh 組網設定…',
   },
   ja: {
     serverMenuLabel: 'サーバー',
@@ -118,6 +138,11 @@ export const DESKTOP_MENU_COPY: Record<DesktopLocale, DesktopMenuCopy> = {
     hostServerStartingLabel: 'このデバイスのサーバー: 起動中…',
     hostBootTitle: 'LodyNest サーバーを起動中…',
     hostBootSubtitle: '内蔵 Convex バックエンド、TLS 証明書、ローカル Agent ホストを準備しています。',
+    meshMenuLabel: 'Mesh ネットワーク',
+    meshStartLabel: '個人 Mesh をオンにする',
+    meshStopLabel: 'Mesh をオフにする',
+    meshRunningPrefix: 'Mesh ネットワーク: オン',
+    manageMeshInSettingsLabel: 'Mesh ネットワーク設定…',
   },
   ko: {
     serverMenuLabel: '서버',
@@ -131,6 +156,11 @@ export const DESKTOP_MENU_COPY: Record<DesktopLocale, DesktopMenuCopy> = {
     hostServerStartingLabel: '이 기기 서버: 시작 중…',
     hostBootTitle: 'LodyNest 서버 시작 중…',
     hostBootSubtitle: '내장 Convex 백엔드, TLS 인증서 및 로컬 Agent 호스트를 준비하고 있습니다.',
+    meshMenuLabel: 'Mesh 네트워크',
+    meshStartLabel: '개인 Mesh 켜기',
+    meshStopLabel: 'Mesh 네트워크 끄기',
+    meshRunningPrefix: 'Mesh 네트워크: 켜짐',
+    manageMeshInSettingsLabel: 'Mesh 네트워크 설정…',
   },
   es: {
     serverMenuLabel: 'Servidor',
@@ -144,6 +174,11 @@ export const DESKTOP_MENU_COPY: Record<DesktopLocale, DesktopMenuCopy> = {
     hostServerStartingLabel: 'Servidor en este dispositivo: Iniciando…',
     hostBootTitle: 'Iniciando servidor LodyNest…',
     hostBootSubtitle: 'Preparando backend Convex integrado, certificados TLS y host Agent local.',
+    meshMenuLabel: 'Red Mesh',
+    meshStartLabel: 'Activar Mesh personal',
+    meshStopLabel: 'Desactivar Red Mesh',
+    meshRunningPrefix: 'Red Mesh: Activa',
+    manageMeshInSettingsLabel: 'Ajustes de Red Mesh…',
   },
   fr: {
     serverMenuLabel: 'Serveur',
@@ -157,6 +192,11 @@ export const DESKTOP_MENU_COPY: Record<DesktopLocale, DesktopMenuCopy> = {
     hostServerStartingLabel: 'Serveur local : Démarrage…',
     hostBootTitle: 'Démarrage du serveur LodyNest…',
     hostBootSubtitle: 'Préparation du backend Convex intégré, des certificats TLS et de l’hôte Agent local.',
+    meshMenuLabel: 'Réseau Mesh',
+    meshStartLabel: 'Activer le Mesh personnel',
+    meshStopLabel: 'Désactiver le réseau Mesh',
+    meshRunningPrefix: 'Réseau Mesh : Actif',
+    manageMeshInSettingsLabel: 'Réglages du réseau Mesh…',
   },
   ru: {
     serverMenuLabel: 'Сервер',
@@ -170,6 +210,11 @@ export const DESKTOP_MENU_COPY: Record<DesktopLocale, DesktopMenuCopy> = {
     hostServerStartingLabel: 'Сервер на устройстве: Запуск…',
     hostBootTitle: 'Запуск сервера LodyNest…',
     hostBootSubtitle: 'Подготовка встроенного Convex, TLS-сертификатов и локального Agent-хоста.',
+    meshMenuLabel: 'Сеть Mesh',
+    meshStartLabel: 'Включить личную сеть Mesh',
+    meshStopLabel: 'Остановить сеть Mesh',
+    meshRunningPrefix: 'Сеть Mesh: Активна',
+    manageMeshInSettingsLabel: 'Настройки сети Mesh…',
   },
 };
 

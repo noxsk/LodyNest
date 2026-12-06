@@ -1,10 +1,16 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
+import { stripTypeScriptTypes } from 'node:module';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import {
+  bcp47ToSupportedLanguage,
+  normalizeSupportedLanguage,
+  SUPPORTED_LANGUAGES,
+} from '../../../../packages/shared/src/language.ts';
 import {
   computeCertSpkiFingerprint,
   generatePrivateRootCa,
@@ -27,10 +33,21 @@ import { resolveLodyNestWorkspaceBrandName } from '../src/local-sidebar-brand-po
 import {
   insertLodyNestServerTab,
   insertLodyNestSettingsTabs,
+  LODYNEST_MESH_TAB_ID,
   LODYNEST_MIGRATION_TAB_ID,
   LODYNEST_SERVER_TAB_ID,
   transformUpstreamDesktopSettingsModal,
 } from '../../web/src/selfhost-settings-tabs-policy.ts';
+import {
+  mergeLocalAndMeshWorkspaces,
+  resolveNextActiveWorkspaceId,
+} from '../src/local-platform-mesh-policy.ts';
+import {
+  DesktopMeshManager,
+  readDesktopMeshPreferences,
+  writeDesktopMeshPreferences,
+} from '../src/mesh-manager.ts';
+import { MESH_DEFAULT_PORT } from '../../../packages/mesh-core/src/index.ts';
 import {
   buildDaemonInstallCommands,
   LODYNEST_SERVER_QUICKSTART_COMMAND,
@@ -1136,4 +1153,241 @@ test('local-today-companion transforms real upstream today-companion.tsx and mir
   for (const fn of appended[2]!.listeners['load'] ?? []) fn();
   await mirrored.waitUntilReady();
   mirrored.dispose();
+});
+
+test('mergeLocalAndMeshWorkspaces stays local without remote peers and upgrades in-place to dual mode with zero lw_* migration', () => {
+  const localWs = { id: 'lw_local_primary', name: 'My MacBook', slug: 'local', role: 'owner' };
+
+  // When Mesh has no remote workspaces (or only local echo), syncMode remains 'local'
+  const localOnly = mergeLocalAndMeshWorkspaces({
+    localWorkspace: localWs,
+    meshWorkspaces: [
+      { id: 'lw_local_primary', name: 'My MacBook', slug: 'local', role: 'owner', originKind: 'local' },
+    ],
+  });
+  assert.equal(localOnly.syncMode, 'local');
+  assert.deepEqual(localOnly.workspaces, [localWs]);
+
+  // Adding own remote device + shared teammate workspace upgrades to 'dual' without dropping lw_*
+  const dual = mergeLocalAndMeshWorkspaces({
+    localWorkspace: localWs,
+    meshWorkspaces: [
+      { id: 'lw_local_primary', name: 'Duplicate Local', slug: 'local', role: 'owner', originKind: 'own-remote' },
+      { id: 'mesh_ws_office_mac', name: 'Office Mac Studio', slug: 'office-mac', role: 'owner', originKind: 'own-remote' },
+      { id: 'mesh_shared_alice', name: 'Alice Backend (Shared)', slug: 'alice-shared', role: 'member', originKind: 'shared-with-me' },
+    ],
+  });
+  assert.equal(dual.syncMode, 'dual');
+  assert.deepEqual(
+    dual.workspaces.map((w) => w.id),
+    ['lw_local_primary', 'mesh_ws_office_mac', 'mesh_shared_alice']
+  );
+
+  assert.equal(
+    resolveNextActiveWorkspaceId({ currentActiveId: 'mesh_shared_alice', workspaces: dual.workspaces }),
+    'mesh_shared_alice'
+  );
+  assert.equal(
+    resolveNextActiveWorkspaceId({ currentActiveId: 'mesh_removed_ws', workspaces: dual.workspaces }),
+    'lw_local_primary'
+  );
+  assert.equal(resolveNextActiveWorkspaceId({ currentActiveId: null, workspaces: [] }), null);
+});
+
+test('transformUpstreamDesktopSettingsModal injects Mesh, Server Management, and Migration panels together', () => {
+  const modalPath = path.resolve(
+    import.meta.dirname,
+    '../../../../packages/components/src/components/settings/desktop-settings-modal.tsx'
+  );
+  const upstreamSource = fs.readFileSync(modalPath, 'utf8');
+  const transformed = transformUpstreamDesktopSettingsModal(
+    upstreamSource,
+    '/virtual/selfhost-server-setting.tsx',
+    '/virtual/selfhost-migration-setting.tsx',
+    '/virtual/selfhost-mesh-setting.tsx'
+  );
+
+  assert.ok(transformed.includes('LodyNestServerSettingsComponent'));
+  assert.ok(transformed.includes('LodyNestMeshSettingsComponent'));
+  assert.ok(transformed.includes('LodyNestMigrationSettingsComponent'));
+  assert.ok(transformed.includes(`=== "${LODYNEST_SERVER_TAB_ID}"`));
+  assert.ok(transformed.includes(`=== "${LODYNEST_MESH_TAB_ID}"`));
+  assert.ok(transformed.includes(`=== "${LODYNEST_MIGRATION_TAB_ID}"`));
+
+  // Idempotent on second pass
+  const second = transformUpstreamDesktopSettingsModal(
+    transformed,
+    '/virtual/selfhost-server-setting.tsx',
+    '/virtual/selfhost-migration-setting.tsx',
+    '/virtual/selfhost-mesh-setting.tsx'
+  );
+  assert.equal(second, transformed);
+
+  // Classic Server Management panel remains intact for Cloud Mode & Built-in Server users
+  const serverSettingPath = path.resolve(
+    import.meta.dirname,
+    '../../web/src/selfhost-server-setting.tsx'
+  );
+  assert.equal(fs.existsSync(serverSettingPath), true);
+
+  // insertLodyNestSettingsTabs inserts mesh, server, and migration right after preferences
+  const ordered = insertLodyNestSettingsTabs(
+    [{ id: 'account' }, { id: 'preferences' }, { id: 'about' }],
+    [{ id: LODYNEST_MESH_TAB_ID }, { id: LODYNEST_SERVER_TAB_ID }, { id: LODYNEST_MIGRATION_TAB_ID }]
+  );
+  assert.deepEqual(
+    ordered.map((t) => t.id),
+    [
+      'account',
+      'preferences',
+      LODYNEST_MESH_TAB_ID,
+      LODYNEST_SERVER_TAB_ID,
+      LODYNEST_MIGRATION_TAB_ID,
+      'about',
+    ]
+  );
+});
+
+test('lodynest-i18n executes top-level merges cleanly and covers all canonical SupportedLanguage locales for Mesh Network settings', () => {
+  const i18nPath = path.resolve(import.meta.dirname, '../../web/src/lodynest-i18n.ts');
+  const meshUiPath = path.resolve(import.meta.dirname, '../../web/src/selfhost-mesh-setting.tsx');
+  const i18nSource = fs.readFileSync(i18nPath, 'utf8');
+  const meshUiSource = fs.readFileSync(meshUiPath, 'utf8');
+
+  // Execute the real module body (stripping TypeScript annotations and import/export keywords)
+  // so top-level Object.assign merges against LODYNEST_I18N_OVERLAYS fail fast on any key drift.
+  const stripped = stripTypeScriptTypes(i18nSource, { mode: 'strip' })
+    .replace(/^\s*import\s+[\s\S]*?from\s+['"][^'"]+['"];?\s*$/gm, '')
+    .replace(/\bexport\s+(?=(?:const|function|let|var)\b)/g, '');
+
+  const registeredBundles = new Map<string, Record<string, string>>();
+  const i18nextMock = {
+    isInitialized: true,
+    language: 'zh_Hant',
+    resolvedLanguage: 'zh_Hant',
+    addResourceBundle(lang: string, _ns: string, bundle: Record<string, string>) {
+      registeredBundles.set(lang, { ...(registeredBundles.get(lang) ?? {}), ...bundle });
+    },
+    on() {},
+  };
+
+  const evaluateModule = new Function(
+    'i18next',
+    'bcp47ToSupportedLanguage',
+    'normalizeSupportedLanguage',
+    `${stripped}\nreturn { LODYNEST_I18N_OVERLAYS, MESH_I18N_OVERLAYS, ensureLodyNestI18nOverlay };`
+  );
+
+  const loaded = evaluateModule(
+    i18nextMock,
+    bcp47ToSupportedLanguage,
+    normalizeSupportedLanguage
+  ) as {
+    LODYNEST_I18N_OVERLAYS: Record<string, Record<string, string>>;
+    MESH_I18N_OVERLAYS: Record<string, Record<string, string>>;
+    ensureLodyNestI18nOverlay: () => void;
+  };
+
+  const canonicalLocales = [...SUPPORTED_LANGUAGES].sort();
+  assert.deepEqual(Object.keys(loaded.LODYNEST_I18N_OVERLAYS).sort(), canonicalLocales);
+  assert.deepEqual(Object.keys(loaded.MESH_I18N_OVERLAYS).sort(), canonicalLocales);
+
+  const usedKeys = new Set<string>([
+    'settings.tabs.meshNetwork',
+    'settings.categories.meshNetwork.description',
+  ]);
+  for (const match of meshUiSource.matchAll(/t\('(settings\.mesh\.[a-zA-Z0-9_.]+)'\)/g)) {
+    usedKeys.add(match[1]!);
+  }
+  assert.ok(usedKeys.size >= 35, `expected >=35 mesh i18n keys, found ${usedKeys.size}`);
+
+  loaded.ensureLodyNestI18nOverlay();
+  for (const locale of SUPPORTED_LANGUAGES) {
+    const mergedBundle = registeredBundles.get(locale);
+    assert.ok(mergedBundle, `expected registered i18n bundle for ${locale}`);
+    for (const key of usedKeys) {
+      assert.ok(
+        typeof mergedBundle[key] === 'string' && mergedBundle[key]!.trim().length > 0,
+        `expected non-empty translation for ${locale}.${key}`
+      );
+    }
+  }
+});
+
+test('DesktopMeshManager lifecycle: default port 8787, personal pairing with LAN short code, in-place team upgrade, and local peer blocklist', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lodynest-desktop-mesh-'));
+  const meshDataDir = path.join(tmpDir, 'mesh');
+  const localLodyDir = path.join(tmpDir, 'lody-local');
+  fs.mkdirSync(localLodyDir, { recursive: true });
+
+  // Default preferences use TCP 8787
+  const defaultPrefs = readDesktopMeshPreferences(meshDataDir);
+  assert.equal(defaultPrefs.port, MESH_DEFAULT_PORT);
+  assert.equal(defaultPrefs.port, 8787);
+  assert.equal(defaultPrefs.enabled, false);
+
+  // Custom preferences round-trip cleanly
+  writeDesktopMeshPreferences({ version: 1, enabled: false, port: 0, deviceName: 'Desktop Test Mac' }, meshDataDir);
+  assert.equal(readDesktopMeshPreferences(meshDataDir).deviceName, 'Desktop Test Mac');
+
+  const events: string[] = [];
+  const manager = new DesktopMeshManager({
+    dataDir: meshDataDir,
+    localLodyDataDir: localLodyDir,
+    onStateChange: (snap) => {
+      events.push(`${snap.networkMode ?? 'none'}:${snap.running ? 'up' : 'down'}`);
+    },
+  });
+
+  try {
+    // 1. Create Personal Mesh on ephemeral port (fallback enabled)
+    const created = await manager.createNetwork({
+      mode: 'personal',
+      port: 0,
+      networkName: 'My Personal Mesh',
+    });
+    assert.equal(created.running, true);
+    assert.equal(created.initialized, true);
+    assert.equal(created.networkMode, 'personal');
+    assert.ok(created.loopbackOrigin && created.loopbackToken);
+    const originalNetworkId = created.networkId;
+    assert.ok(originalNetworkId);
+
+    // 2. Start Pairing (128-bit URI + 8-char LAN short code) — never leak pairSecret in snapshots
+    const pair = await manager.startPairing({ withLanShortCode: true, ttlMs: 60_000 });
+    assert.ok(pair.pairUri.startsWith('lodynest://pair/v1?'));
+    assert.match(pair.lanShortCode ?? '', /^[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}$/);
+    assert.equal('pairSecret' in (pair as unknown as Record<string, unknown>), false);
+    assert.equal(manager.getSnapshot().activePairing?.pairUri, pair.pairUri);
+    assert.equal(
+      'pairSecret' in ((manager.getSnapshot().activePairing ?? {}) as unknown as Record<string, unknown>),
+      false
+    );
+
+    // 3. Upgrade Personal -> Team in place without changing networkId
+    const upgraded = await manager.upgradeToTeam({
+      ownerEmail: 'owner@desktop.mesh',
+      ownerPassword: 'DesktopPassword!2026',
+    });
+    assert.equal(upgraded.networkMode, 'team');
+    assert.equal(upgraded.networkId, originalNetworkId);
+
+    // 4. Create Team Invite URI
+    const invite = await manager.createTeamInvite({ role: 'member', maxUses: 1 });
+    assert.ok(invite.inviteUri.startsWith('lodynest://invite/v1?'));
+
+    // 5. Local emergency blocklist works unilaterally
+    const fakePeerId = 'peer-lost-laptop-123';
+    const afterBlock = await manager.blockPeer(fakePeerId, 'lost laptop');
+    assert.equal(afterBlock.running, true);
+    await manager.unblockPeer(fakePeerId);
+
+    // 6. Stop cleanly
+    const stopped = await manager.stop();
+    assert.equal(stopped.running, false);
+    assert.ok(events.length >= 2);
+  } finally {
+    await manager.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

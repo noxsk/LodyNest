@@ -18,6 +18,9 @@
   "dependencies": {
     "@lodynest/blob-edge": "workspace:*",
     "@lodynest/cli": "workspace:*",
+    "@lodynest/mesh-core": "workspace:*",
+    "@lodynest/mesh-daemon": "workspace:*",
+    "@lodynest/mesh-transport": "workspace:*",
     "@lodynest/pki": "workspace:*",
     "@lodynest/runtime-env-shim": "workspace:*",
     "@lodynest/server": "workspace:*",
