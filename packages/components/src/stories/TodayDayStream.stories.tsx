@@ -113,6 +113,7 @@ function DayStream(props: {
         <TodayNodeActions
           pinned={props.placement !== undefined && props.placement !== 'page'}
           ConvertDialog={() => null}
+          BindSessionDialog={() => null}
         />
       </div>
     </TodayEditorContext.Provider>

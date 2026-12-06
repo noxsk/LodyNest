@@ -65,8 +65,9 @@ export function bindLoroText(options: {
   text: LoroText;
   undo: TodayPageUndo;
   isComposing: () => boolean;
+  onAfterEdit?: () => void;
 }): { dispose(): void } {
-  const { editor, text, undo } = options;
+  const { editor, text, undo, onAfterEdit } = options;
   const composing = () => options.isComposing() || editor.isComposing();
   let base = readTodayText(text);
   let buffered: TextDeltaStep[][] = [];
@@ -130,6 +131,7 @@ export function bindLoroText(options: {
       undo.editText(text, (target) => {
         if (deleteCount > 0) target.delete(start, deleteCount);
         insertTodayRich(target, start, insert);
+        onAfterEdit?.();
       });
     } finally {
       writing = false;

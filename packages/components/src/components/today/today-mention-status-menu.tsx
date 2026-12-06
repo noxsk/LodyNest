@@ -1,4 +1,13 @@
-import { AlarmClock, ArrowUpCircle, CheckCircle2, Mail, MailOpen, Timer } from 'lucide-react';
+import {
+  AlarmClock,
+  ArrowUpCircle,
+  CheckCircle2,
+  Mail,
+  MailOpen,
+  RefreshCw,
+  Timer,
+  Unlink,
+} from 'lucide-react';
 import { useContext, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useAtomValue } from 'jotai';
@@ -22,6 +31,7 @@ import { useSessionActions } from '@/hooks/use-session-actions';
 import { buildSnoozePresets, type SnoozePresetId } from '@lody/shared';
 import { toast } from '@/lib/toast';
 import { useTodayEditor } from './editor/today-editor-context';
+import type { TodayActiveNode } from './editor/today-editor-controller';
 import { useTodaySessionDisplay } from './today-session-mention';
 import { TodayMobileContext } from './outline.stylex';
 import { TodayMobileSessionMentionSheet } from './today-mobile-chrome';
@@ -60,21 +70,39 @@ export function TodayMentionStatusMenuHost() {
 export function TodayMentionStatusMenu(props: { actions: TodayMentionStatusActions }) {
   const controller = useTodayEditor();
   const mobile = useContext(TodayMobileContext);
-  const [target, setTarget] = useState<{ sessionId: SessionId; anchor: HTMLElement } | null>(null);
-  const [mobileSessionId, setMobileSessionId] = useState<SessionId | null>(null);
+  const [target, setTarget] = useState<{
+    sessionId: SessionId;
+    anchor: HTMLElement;
+    start?: number;
+    location: TodayActiveNode | null;
+  } | null>(null);
+  const [mobileTarget, setMobileTarget] = useState<{
+    sessionId: SessionId;
+    start?: number;
+    location: TodayActiveNode | null;
+  } | null>(null);
   const [custom, setCustom] = useState<CustomSnoozeDialogTarget | null>(null);
   useEffect(() => {
     if (!controller) return undefined;
-    controller.onMentionMenu = (sessionId, anchor) => {
-      if (mobile) setMobileSessionId(sessionId as SessionId);
-      else setTarget({ sessionId: sessionId as SessionId, anchor });
+    controller.onMentionMenu = (sessionId, anchor, start) => {
+      const location = controller.resolveMentionLocation(anchor);
+      if (mobile) {
+        if (controller.getActive()) controller.deactivate();
+        setMobileTarget({ sessionId: sessionId as SessionId, start, location });
+      } else {
+        setTarget({ sessionId: sessionId as SessionId, anchor, start, location });
+      }
     };
     controller.onSessionMentionTap = mobile
-      ? (sessionId, _anchor, mode) => {
+      ? (sessionId, anchor, mode, start) => {
           if (mode === 'edit') {
-            controller.selectMentionInEditor(sessionId);
+            controller.selectMentionInEditor(sessionId, start);
           } else {
-            setMobileSessionId(sessionId as SessionId);
+            setMobileTarget({
+              sessionId: sessionId as SessionId,
+              start,
+              location: controller.resolveMentionLocation(anchor),
+            });
           }
         }
       : null;
@@ -84,13 +112,35 @@ export function TodayMentionStatusMenu(props: { actions: TodayMentionStatusActio
     };
   }, [controller, mobile]);
   if (mobile) {
-    return mobileSessionId ? (
+    return mobileTarget ? (
       <TodayMobileSessionMentionHost
-        sessionId={mobileSessionId}
+        sessionId={mobileTarget.sessionId}
         workspaceId={controller?.workspaceId ?? null}
         actions={props.actions}
         onOpenSession={(sessionId) => controller?.onOpenSession?.(sessionId)}
-        onClose={() => setMobileSessionId(null)}
+        onUnbind={
+          controller && mobileTarget.location
+            ? () =>
+                controller.unbindSessionMention(
+                  mobileTarget.location!.store,
+                  mobileTarget.location!.nodeId,
+                  { sessionId: mobileTarget.sessionId, start: mobileTarget.start }
+                )
+            : undefined
+        }
+        onRebind={
+          controller?.onRequestBindSession && mobileTarget.location
+            ? () =>
+                controller.onRequestBindSession?.({
+                  mode: 'rebind',
+                  store: mobileTarget.location!.store,
+                  nodeId: mobileTarget.location!.nodeId,
+                  sessionId: mobileTarget.sessionId,
+                  start: mobileTarget.start,
+                })
+            : undefined
+        }
+        onClose={() => setMobileTarget(null)}
       />
     ) : null;
   }
@@ -98,9 +148,31 @@ export function TodayMentionStatusMenu(props: { actions: TodayMentionStatusActio
     <>
       {target ? (
         <TodayMentionStatusMenuContent
-          key={target.sessionId}
-          {...target}
+          key={`${target.location?.nodeId ?? ''}:${target.sessionId}:${target.start ?? ''}`}
+          sessionId={target.sessionId}
+          anchor={target.anchor}
           actions={props.actions}
+          onUnbind={
+            controller && target.location
+              ? () =>
+                  controller.unbindSessionMention(target.location!.store, target.location!.nodeId, {
+                    sessionId: target.sessionId,
+                    start: target.start,
+                  })
+              : undefined
+          }
+          onRebind={
+            controller?.onRequestBindSession && target.location
+              ? () =>
+                  controller.onRequestBindSession?.({
+                    mode: 'rebind',
+                    store: target.location!.store,
+                    nodeId: target.location!.nodeId,
+                    sessionId: target.sessionId,
+                    start: target.start,
+                  })
+              : undefined
+          }
           onClose={() => setTarget(null)}
           onCustom={(title) => setCustom({ sessionId: target.sessionId, title })}
         />
@@ -125,22 +197,21 @@ function TodayMentionStatusMenuContent(props: {
   sessionId: SessionId;
   anchor: HTMLElement;
   actions: TodayMentionStatusActions;
+  onUnbind?: () => void;
+  onRebind?: () => void;
   onClose: () => void;
   onCustom: (title: string) => void;
 }) {
   const { t } = useTranslation();
   const { sessionId, actions } = props;
   const display = useTodaySessionDisplay(sessionId);
-  const canManage = useCanManageSessionStatus(sessionId);
-  const now = new Date(getServerNow());
-  if (display.state !== 'ok') return null;
-  const laterLabel = t('sessions.contextMenu.snooze', 'Later');
-  const presetLabel: Record<SnoozePresetId, string> = {
-    oneHour: t('sessions.contextMenu.snoozeOneHour', 'In 1 hour'),
-    laterToday: t('sessions.contextMenu.snoozeLaterToday', 'In 3 hours'),
-    tomorrowMorning: t('sessions.contextMenu.snoozeTomorrowMorning', 'Tomorrow morning'),
-    nextWeek: t('sessions.contextMenu.snoozeNextWeek', 'Next week'),
-  };
+  const hasBindingActions = !!props.onUnbind || !!props.onRebind;
+  const unavailable =
+    display.state === 'loading' || (display.state === 'missing' && !hasBindingActions);
+  useEffect(() => {
+    if (unavailable) props.onClose();
+  }, [unavailable, props.onClose]);
+  if (unavailable) return null;
   return (
     <Menu.Root
       open
@@ -151,57 +222,113 @@ function TodayMentionStatusMenuContent(props: {
       }}
     >
       <Menu.Content anchor={props.anchor} align="start" finalFocus={false}>
-        {display.unread ? (
+        {display.state === 'ok' ? (
+          <>
+            <TodayActiveMentionStatusItems
+              sessionId={sessionId}
+              display={display}
+              actions={actions}
+              onCustom={props.onCustom}
+            />
+            {hasBindingActions ? <Menu.Separator /> : null}
+          </>
+        ) : null}
+        {props.onRebind ? (
           <Menu.Item
-            icon={MailOpen}
-            onClick={() => run(actions.markRead(sessionId, display.lastMessageAt))}
+            icon={RefreshCw}
+            onClick={() => {
+              props.onClose();
+              props.onRebind?.();
+            }}
           >
-            {t('today.markRead', 'Mark as read')}
-          </Menu.Item>
-        ) : (
-          <Menu.Item icon={Mail} onClick={() => run(actions.markUnread(sessionId))}>
-            {t('sessions.contextMenu.markUnread', 'Mark as unread')}
-          </Menu.Item>
-        )}
-        {canManage ? (
-          <Menu.Submenu>
-            <Menu.SubmenuTrigger icon={AlarmClock}>
-              {display.snoozeCountdown
-                ? t('today.laterWithCountdown', '{{label}} · {{countdown}}', {
-                    label: laterLabel,
-                    countdown: display.snoozeCountdown,
-                  })
-                : laterLabel}
-            </Menu.SubmenuTrigger>
-            <Menu.Content>
-              {buildSnoozePresets(now).map((preset) => (
-                <Menu.Item
-                  key={preset.id}
-                  shortcut={preset.countdown}
-                  onClick={() => run(actions.snooze(sessionId, preset.timestamp))}
-                >
-                  {presetLabel[preset.id]}
-                </Menu.Item>
-              ))}
-              <Menu.Separator />
-              <Menu.Item icon={Timer} onClick={() => props.onCustom(display.title)}>
-                {t('sessions.contextMenu.snoozeCustom', 'Custom time…')}
-              </Menu.Item>
-            </Menu.Content>
-          </Menu.Submenu>
-        ) : null}
-        {canManage && display.group !== 'settled' ? (
-          <Menu.Item icon={CheckCircle2} onClick={() => run(actions.settle(sessionId))}>
-            {t('today.markDone', 'Done')}
+            {t('today.rebindSession', 'Rebind conversation…')}
           </Menu.Item>
         ) : null}
-        {canManage && display.group !== 'focus' ? (
-          <Menu.Item icon={ArrowUpCircle} onClick={() => run(actions.moveToFocus(sessionId))}>
-            {t('sessions.contextMenu.moveToFocus', 'Move to Focus')}
+        {props.onUnbind ? (
+          <Menu.Item
+            icon={Unlink}
+            onClick={() => {
+              props.onClose();
+              props.onUnbind?.();
+            }}
+          >
+            {t('today.unbindSession', 'Unbind conversation')}
           </Menu.Item>
         ) : null}
       </Menu.Content>
     </Menu.Root>
+  );
+}
+
+function TodayActiveMentionStatusItems(props: {
+  sessionId: SessionId;
+  display: Extract<ReturnType<typeof useTodaySessionDisplay>, { state: 'ok' }>;
+  actions: TodayMentionStatusActions;
+  onCustom: (title: string) => void;
+}) {
+  const { t } = useTranslation();
+  const { sessionId, display, actions } = props;
+  const canManage = useCanManageSessionStatus(sessionId);
+  const now = new Date(getServerNow());
+  const laterLabel = t('sessions.contextMenu.snooze', 'Later');
+  const presetLabel: Record<SnoozePresetId, string> = {
+    oneHour: t('sessions.contextMenu.snoozeOneHour', 'In 1 hour'),
+    laterToday: t('sessions.contextMenu.snoozeLaterToday', 'In 3 hours'),
+    tomorrowMorning: t('sessions.contextMenu.snoozeTomorrowMorning', 'Tomorrow morning'),
+    nextWeek: t('sessions.contextMenu.snoozeNextWeek', 'Next week'),
+  };
+  return (
+    <>
+      {display.unread ? (
+        <Menu.Item
+          icon={MailOpen}
+          onClick={() => run(actions.markRead(sessionId, display.lastMessageAt))}
+        >
+          {t('today.markRead', 'Mark as read')}
+        </Menu.Item>
+      ) : (
+        <Menu.Item icon={Mail} onClick={() => run(actions.markUnread(sessionId))}>
+          {t('sessions.contextMenu.markUnread', 'Mark as unread')}
+        </Menu.Item>
+      )}
+      {canManage ? (
+        <Menu.Submenu>
+          <Menu.SubmenuTrigger icon={AlarmClock}>
+            {display.snoozeCountdown
+              ? t('today.laterWithCountdown', '{{label}} · {{countdown}}', {
+                  label: laterLabel,
+                  countdown: display.snoozeCountdown,
+                })
+              : laterLabel}
+          </Menu.SubmenuTrigger>
+          <Menu.Content>
+            {buildSnoozePresets(now).map((preset) => (
+              <Menu.Item
+                key={preset.id}
+                shortcut={preset.countdown}
+                onClick={() => run(actions.snooze(sessionId, preset.timestamp))}
+              >
+                {presetLabel[preset.id]}
+              </Menu.Item>
+            ))}
+            <Menu.Separator />
+            <Menu.Item icon={Timer} onClick={() => props.onCustom(display.title)}>
+              {t('sessions.contextMenu.snoozeCustom', 'Custom time…')}
+            </Menu.Item>
+          </Menu.Content>
+        </Menu.Submenu>
+      ) : null}
+      {canManage && display.group !== 'settled' ? (
+        <Menu.Item icon={CheckCircle2} onClick={() => run(actions.settle(sessionId))}>
+          {t('today.markDone', 'Done')}
+        </Menu.Item>
+      ) : null}
+      {canManage && display.group !== 'focus' ? (
+        <Menu.Item icon={ArrowUpCircle} onClick={() => run(actions.moveToFocus(sessionId))}>
+          {t('sessions.contextMenu.moveToFocus', 'Move to Focus')}
+        </Menu.Item>
+      ) : null}
+    </>
   );
 }
 
@@ -210,6 +337,24 @@ function TodayMobileSessionMentionHost(props: {
   workspaceId: string | null;
   actions: TodayMentionStatusActions;
   onOpenSession: (sessionId: SessionId) => void;
+  onUnbind?: () => void;
+  onRebind?: () => void;
+  onClose: () => void;
+}) {
+  const display = useTodaySessionDisplay(props.sessionId);
+  if (display.state === 'ok') {
+    return <TodayMobileActiveSessionMentionHost {...props} />;
+  }
+  return <TodayMobileSessionMentionSheet {...props} canManage={false} />;
+}
+
+function TodayMobileActiveSessionMentionHost(props: {
+  sessionId: SessionId;
+  workspaceId: string | null;
+  actions: TodayMentionStatusActions;
+  onOpenSession: (sessionId: SessionId) => void;
+  onUnbind?: () => void;
+  onRebind?: () => void;
   onClose: () => void;
 }) {
   const canManage = useCanManageSessionStatus(props.sessionId);

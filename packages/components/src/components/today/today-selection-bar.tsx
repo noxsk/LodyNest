@@ -7,6 +7,7 @@ import {
   SquareCheck,
   Trash2,
   Type,
+  Unlink,
 } from 'lucide-react';
 import {
   useEffect,
@@ -17,7 +18,7 @@ import {
   type ReactNode,
 } from 'react';
 import { useTranslation } from 'react-i18next';
-import { TODAY_MENTION_CHAR, type TodayNodeId } from '@lody/shared';
+import type { TodayNodeId } from '@lody/shared';
 import { Button } from '@lody/ui/button';
 import { Kbd } from '@lody/ui/kbd';
 import { Tooltip } from '@lody/ui/tooltip';
@@ -25,7 +26,12 @@ import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { radius, space } from '@lody/ui/tokens/scales.stylex';
 import { formatKeyBinding } from '@/lib/commands';
 import type { TodayPageStore } from '@/lib/today/today-page-store';
-import { topLevelSelection } from './editor/block-selection';
+import {
+  canConvertTodayNode,
+  nodeHasSessionMention,
+  selectionCovers,
+  topLevelSelection,
+} from './editor/block-selection';
 import { useTodayEditor } from './editor/today-editor-context';
 
 const BAR_HEIGHT = 36;
@@ -112,10 +118,14 @@ export function TodaySelectionBar(props: {
 
   if (!controller || !selection) return null;
   const { store } = selection;
-  const visible = snapshot?.visible ?? [];
+  const visible = controller.rowsOf(store);
   const roots = topLevelSelection(visible, selection.ids);
   const root = roots.length === 1 ? store.outline.getNode(roots[0]!) : undefined;
-  const canConvert = !!root && root.text.replaceAll(TODAY_MENTION_CHAR, '').trim().length > 0;
+  const canConvert = !!root && canConvertTodayNode(store.outline, root.id);
+  const coveredIds = selectionCovers(visible, selection.ids);
+  const hasBoundSession = [...coveredIds].some((id) =>
+    nodeHasSessionMention(store.outline.getNode(id))
+  );
   const state = visible.find((node) => node.id === selection.ids[0])?.todo;
   const todo =
     state === undefined
@@ -151,6 +161,12 @@ export function TodaySelectionBar(props: {
           <MessageSquarePlus size={16} />
           {t('today.convertToTask', 'Convert to task')}
         </Button>
+        {hasBoundSession ? (
+          <Button variant="ghost" size="small" onClick={() => controller.unbindSelectionSessions()}>
+            <Unlink size={16} />
+            {t('today.unbindSession', 'Unbind conversation')}
+          </Button>
+        ) : null}
         {controller.canMoveToToday(store) ? (
           <BarButton
             label={t('today.moveToToday', 'Move to today')}

@@ -149,6 +149,17 @@ const styles = stylex.create({
     textDecorationColor: 'currentColor',
   },
   muted: { color: colors.tertiaryLabel, fontStyle: 'italic' },
+  missingButton: {
+    cursor: 'pointer',
+    borderRadius: radius.mini,
+    textDecorationLine: 'underline',
+    textDecorationColor: 'transparent',
+    textUnderlineOffset: '3px',
+    ':hover': {
+      color: colors.secondaryLabel,
+      textDecorationColor: 'currentColor',
+    },
+  },
   member: {
     display: 'inline-flex',
     alignItems: 'center',
@@ -327,9 +338,10 @@ export function TodayMention(props: {
   mention: TodayMentionTarget;
   selected?: boolean;
   gaps: TodayMentionGaps;
+  start?: number;
 }) {
   const { t } = useTranslation();
-  const { mention, selected = false, gaps } = props;
+  const { mention, selected = false, gaps, start } = props;
   if (mention.kind === 'member' && mention.id) {
     return <TodayMemberMention userId={mention.id} selected={selected} />;
   }
@@ -350,7 +362,9 @@ export function TodayMention(props: {
       </span>
     );
   }
-  return <TodaySessionMention sessionId={mention.id} selected={selected} gaps={gaps} />;
+  return (
+    <TodaySessionMention sessionId={mention.id} selected={selected} gaps={gaps} start={start} />
+  );
 }
 
 function TodayMemberMention(props: { userId: string; selected: boolean }) {
@@ -404,6 +418,7 @@ function TodaySessionMention(props: {
   sessionId: string;
   selected: boolean;
   gaps: TodayMentionGaps;
+  start?: number;
 }) {
   const { t } = useTranslation();
   const controller = useTodayEditor();
@@ -414,12 +429,56 @@ function TodaySessionMention(props: {
   const rootProps = {
     'data-today-mention': '',
     'data-today-session': sessionId,
+    ...(props.start !== undefined ? { 'data-today-mention-start': props.start } : {}),
     contentEditable: false,
     onPointerDown: (event: React.PointerEvent) => {
       pressedStatus.current = false;
       event.stopPropagation();
     },
   } as const;
+  if (display.state === 'missing') {
+    const missingLabel = t('today.sessionMissing', 'Session deleted / No access');
+    return (
+      <span
+        role="button"
+        tabIndex={-1}
+        aria-haspopup="menu"
+        aria-label={missingLabel}
+        data-today-mention-missing=""
+        {...stylex.props(
+          styles.mention,
+          props.gaps.before && styles.gapStart,
+          !props.gaps.after && styles.flushEnd,
+          styles.muted,
+          styles.missingButton,
+          props.selected && styles.selected
+        )}
+        {...rootProps}
+        onPointerDown={(event) => {
+          pressedStatus.current = false;
+          // Keep the editor's focus and selection stable while opening the menu.
+          event.preventDefault();
+          event.stopPropagation();
+        }}
+        onClick={(event) => {
+          event.stopPropagation();
+          if (mobile && controller?.onSessionMentionTap) {
+            const inEditor = event.currentTarget.closest('[contenteditable="true"]') !== null;
+            controller.onSessionMentionTap(
+              sessionId,
+              event.currentTarget,
+              inEditor ? 'edit' : 'browse',
+              props.start
+            );
+          } else {
+            controller?.onMentionMenu?.(sessionId, event.currentTarget, props.start);
+          }
+        }}
+      >
+        {missingLabel}
+      </span>
+    );
+  }
   if (display.state !== 'ok') {
     return (
       <span
@@ -432,9 +491,7 @@ function TodaySessionMention(props: {
         )}
         {...rootProps}
       >
-        {display.state === 'missing'
-          ? t('today.sessionMissing', 'Session deleted / No access')
-          : '…'}
+        …
       </span>
     );
   }
@@ -456,6 +513,7 @@ function TodaySessionMention(props: {
         )}
         data-today-mention=""
         data-today-session={sessionId}
+        data-today-mention-start={props.start}
         data-today-status={display.status}
         contentEditable={false}
         aria-label={t('today.mentionLabel', 'Session: {{title}}, {{status}}', {
@@ -472,7 +530,8 @@ function TodaySessionMention(props: {
             controller.onSessionMentionTap(
               sessionId,
               event.currentTarget,
-              inEditor ? 'edit' : 'browse'
+              inEditor ? 'edit' : 'browse',
+              props.start
             );
           } else {
             controller?.onOpenSession?.(sessionId, event);
@@ -529,7 +588,7 @@ function TodaySessionMention(props: {
         }}
         onClick={(event) => {
           event.stopPropagation();
-          controller?.onMentionMenu?.(sessionId, event.currentTarget);
+          controller?.onMentionMenu?.(sessionId, event.currentTarget, props.start);
         }}
       >
         <StatusIcon display={display} />

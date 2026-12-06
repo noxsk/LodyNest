@@ -22,9 +22,11 @@ import { todayMentionMarkdown } from '@/components/today/editor/block-selection'
 import { TodayEditorContext } from '@/components/today/editor/today-editor-context';
 import { TodayEditorController } from '@/components/today/editor/today-editor-controller';
 import { TodayDaySection } from '@/components/today/today-day-section';
+import { TodayBindSessionDialog } from '@/components/today/today-bind-session-dialog';
 import {
   TodayNodeActions,
   TodayOutlineSurface,
+  type TodayBindSessionDialogComponent,
   type TodayConvertDialogComponent,
 } from '@/components/today/today-view';
 import { TodaySessionPicker } from '@/components/today/today-mention-picker';
@@ -300,6 +302,8 @@ function Surface() {
             ? MEMBERS_BY_ID.get(mention.id)?.name
             : SESSIONS.find((demo) => demo.id === mention.id)?.title,
       });
+    created.sessionTitle = (sessionId) =>
+      SESSIONS.find((demo) => demo.id === sessionId)?.title ?? null;
     setController(created);
     return () => created.dispose();
   }, [cache]);
@@ -311,6 +315,11 @@ function Surface() {
       activityAt: NOW - index * MINUTE,
       projectKey: 'chat',
     })
+  );
+  const DemoBindDialog: TodayBindSessionDialogComponent = useMemo(
+    () => (dialogProps) => <TodayBindSessionDialog {...dialogProps} items={items} />,
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    []
   );
   return (
     <TodayEditorContext.Provider value={controller}>
@@ -327,7 +336,11 @@ function Surface() {
             />
           </TodayOutlineSurface>
           <TodaySessionPicker items={items} />
-          <TodayNodeActions pinned={false} ConvertDialog={DemoConvertDialog} />
+          <TodayNodeActions
+            pinned={false}
+            ConvertDialog={DemoConvertDialog}
+            BindSessionDialog={DemoBindDialog}
+          />
           <TodayMentionStatusMenu actions={actions} />
         </div>
       </TodayMembersContext.Provider>

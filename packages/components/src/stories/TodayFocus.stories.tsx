@@ -151,7 +151,11 @@ function FocusHarness(props: { initial?: Target }) {
             />
           ))}
         </TodayOutlineSurface>
-        <TodayNodeActions pinned={false} />
+        <TodayNodeActions
+          pinned={false}
+          ConvertDialog={() => null}
+          BindSessionDialog={() => null}
+        />
       </div>
     </TodayEditorContext.Provider>
   );

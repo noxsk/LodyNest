@@ -1252,6 +1252,7 @@ function TodayStaticText(props: { node: TodayNodeView }) {
         key={mention.start}
         mention={mention}
         gaps={todayMentionGaps(text, mention.start)}
+        start={mention.start}
       />
     );
     cursor = mention.start + 1;

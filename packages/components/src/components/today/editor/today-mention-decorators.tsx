@@ -15,6 +15,8 @@ type Painted = {
   selected: ReadonlySet<string>;
   /** Each mention's own gaps (`todayMentionGaps`), by node key. */
   gaps: Readonly<Record<string, TodayMentionGaps>>;
+  /** Each mention's character offset inside node text, by node key. */
+  starts: Readonly<Record<string, number>>;
 };
 
 const sameKeys = (a: ReadonlySet<string>, b: ReadonlySet<string>) =>
@@ -29,6 +31,10 @@ const sameGaps = (
     ([key, gaps]) => b[key]?.before === gaps.before && b[key]?.after === gaps.after
   );
 
+const sameStarts = (a: Readonly<Record<string, number>>, b: Readonly<Record<string, number>>) =>
+  Object.keys(a).length === Object.keys(b).length &&
+  Object.entries(a).every(([key, start]) => b[key] === start);
+
 const NO_GAPS: TodayMentionGaps = { before: false, after: false };
 
 /**
@@ -42,6 +48,7 @@ export function TodayMentionDecorators(props: { controller: TodayEditorControlle
     decorators: {},
     selected: new Set(),
     gaps: {},
+    starts: {},
   });
   useLayoutEffect(() => {
     const read = () => {
@@ -58,17 +65,20 @@ export function TodayMentionDecorators(props: { controller: TodayEditorControlle
       }
       // The same rule and node text as the static row, so mounting the editor moves nothing.
       const gaps: Record<string, TodayMentionGaps> = {};
+      const starts: Record<string, number> = {};
       for (const [key, range] of Object.entries(offsets)) {
         gaps[key] = todayMentionGaps(text, range.start);
+        starts[key] = range.start;
       }
       setPainted((previous) => {
         const decorators = editor.getDecorators<MentionDecoration>();
         const same =
           sameKeys(previous.selected, selected) &&
           sameGaps(previous.gaps, gaps) &&
+          sameStarts(previous.starts, starts) &&
           Object.keys(decorators).length === Object.keys(previous.decorators).length &&
           Object.entries(decorators).every(([key, value]) => previous.decorators[key] === value);
-        return same ? previous : { decorators: { ...decorators }, selected, gaps };
+        return same ? previous : { decorators: { ...decorators }, selected, gaps, starts };
       });
     };
     read();
@@ -92,6 +102,7 @@ export function TodayMentionDecorators(props: { controller: TodayEditorControlle
             mention={{ kind, id: kind ? value : '' }}
             selected={painted.selected.has(key)}
             gaps={painted.gaps[key] ?? NO_GAPS}
+            start={painted.starts[key]}
           />,
           element,
           key

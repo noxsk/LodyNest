@@ -223,10 +223,10 @@ User decision (2026-12-02), after Notion.
 
 - Clicking the status icon opens a status menu that changes the conversation's status (writing the same session
   metadata as the sidebar): Mark as unread / Mark as read (whichever applies), Later (presets and custom, reusing
-  the sidebar's), Done, Move to Focus (only when Later or Done).
+  the sidebar's), Done, Move to Focus (only when Later or Done), plus Rebind conversation and Unbind conversation.
 - When the conversation was deleted or the current user cannot access it, the mention shows "Session deleted / No
-  access" without a title; it stays until the user removes it. Removing a mention does not affect the
-  conversation.
+  access" without a title; clicking it opens a menu to rebind it to another conversation or unbind it. Removing or
+  unbinding a mention does not affect the conversation.
 - In plain text (copy, the Convert to task prompt) each mention is written as
   `[@Title](lody://session/<id>?workspace=<id>)`.
 
@@ -254,9 +254,17 @@ User decision (2026-12-02), after Notion.
   - The dialog uses its own draft and leaves the page's draft untouched. Enter sends (not during IME composition).
 - A selected node shows its subtree as selected too: what Convert to task will take.
 - On success, if the node's text is unchanged, the line becomes a line holding only the new conversation's
-  mention, its original children kept under it, folded; if the text was edited meanwhile, the mention is inserted
-  at the line start without overwriting the edit. On failure the original node is unchanged. When pinned, the new conversation also opens in the main area on the
-  right; otherwise Today stays.
+  mention, its original children kept under it, folded, and its original rich text (plus whether conversion folded
+  its children) is recorded on the node (`convertedFrom`) so unbinding can restore it; if the text was edited
+  meanwhile, the mention is inserted at the line start without overwriting the edit. On failure the original node
+  is unchanged. When pinned, the new conversation also opens in the main area on the right; otherwise Today stays.
+- Unbinding and rebinding: any node carrying conversation mention(s) — active or deleted — can be unbound from the
+  mention menu, the node menu (`⋯`), or the selection bar (acting on every visually covered row in the block
+  selection), in one undo step. Unbinding a converted mention restores its recorded `convertedFrom` text and
+  unfolds children that conversion folded; for legacy mention-only nodes without `convertedFrom`, it falls back to
+  the live conversation title when available (or clears the mention and unfolds children when deleted). Nodes can
+  also bind an existing conversation or rebind a bound/deleted mention directly to another conversation while
+  preserving `convertedFrom`.
 - The new conversation is an ordinary conversation, listed in the sidebar with no extra marking.
 
 ### Mobile and native iOS
@@ -353,9 +361,10 @@ switching, live conversation mentions and Convert to task capabilities, adapted 
   subscription and heals inside the SDK, as session rooms do. Opening a page that holds local content but was never
   registered registers it then, so one failure cannot leave notes local-only.
 - Page content: a `LoroTree` holds the outline structure (fractional-index ordering); each node's data holds a
-  `LoroText` for its text (conversation mentions are marked characters in it); fold state and the to-do state
-  (`todo: 'todo' | 'done'`, absent for plain text) are stored alongside. A client that does not know the to-do key
-  ignores it and shows the node as text.
+  `LoroText` for its text (conversation mentions are marked characters in it); fold state, the to-do state
+  (`todo: 'todo' | 'done'`, absent for plain text), and optional conversion origin (`convertedFrom`, preserving
+  original rich text and fold state when replaced by a session mention) are stored alongside. A client that does
+  not know those keys ignores them.
 - Data is workspace-shared: every member can read and write every member's Today; neither the UI nor the sync
   layer distinguishes the page owner.
 - Encrypted workspaces: document rooms are encrypted by docId automatically and the meta flock is protected too,

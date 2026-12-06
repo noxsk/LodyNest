@@ -29,6 +29,7 @@ import {
   type TodayNodeView,
   type TodayMentionTarget,
   type TodayNodeId,
+  type TodayRichText,
 } from '@lody/shared';
 import type { TodayPageStore } from '@/lib/today/today-page-store';
 import type { TodayPageStoreCache } from '../../../providers/today-page-store-cache';
@@ -74,6 +75,19 @@ import {
 
 export type TodayActiveNode = { store: TodayPageStore; nodeId: TodayNodeId };
 export type TodayBlockSelection = { store: TodayPageStore; ids: TodayNodeId[] };
+export type TodayBindSessionRequest =
+  | {
+      mode: 'rebind';
+      store: TodayPageStore;
+      nodeId: TodayNodeId;
+      sessionId: string;
+      start?: number;
+    }
+  | {
+      mode: 'bind';
+      store: TodayPageStore;
+      nodeId: TodayNodeId;
+    };
 export type TodayDropIndicator =
   | {
       kind: 'line';
@@ -198,7 +212,7 @@ export class TodayEditorController {
   private selectedMention: { kind: string; id: string; start: number } | null = null;
   mobile = false;
   onSessionMentionTap:
-    | ((sessionId: string, anchor: HTMLElement, mode: 'browse' | 'edit') => void)
+    | ((sessionId: string, anchor: HTMLElement, mode: 'browse' | 'edit', start?: number) => void)
     | null = null;
   private pointerSelecting = false;
   /** Workspace whose session links may be pasted into a node. */
@@ -213,6 +227,8 @@ export class TodayEditorController {
   private multiSelecting = false;
   /** Plain-text form of a mention in copies and the Convert to task prompt (set by the host). */
   mentionText: TodayMentionText = (mention) => `@${mention.id}`;
+  /** Live title of a conversation, used as fallback when unbinding legacy mention-only nodes. */
+  sessionTitle: (sessionId: string) => string | null | undefined = () => null;
   private pendingCaret: CaretTarget = 'end';
   private root: HTMLElement | null = null;
   private binding: { dispose(): void } | null = null;
@@ -408,13 +424,16 @@ export class TodayEditorController {
   redo(): boolean {
     return this.history('redo');
   }
-  selectMentionInEditor(sessionId: string): boolean {
+  selectMentionInEditor(sessionId: string, start?: number): boolean {
     if (!this.active) return false;
-    const mention = this.editor
-      .getEditorState()
-      .read(() =>
-        $readTodayEditorRich().mentions.find((m) => m.kind === 'session' && m.id === sessionId)
+    const mention = this.editor.getEditorState().read(() => {
+      const mentions = $readTodayEditorRich().mentions;
+      return (
+        (start !== undefined
+          ? mentions.find((m) => m.kind === 'session' && m.id === sessionId && m.start === start)
+          : undefined) ?? mentions.find((m) => m.kind === 'session' && m.id === sessionId)
       );
+    });
     if (!mention) return false;
     this.editor.update(() => $setSelectionOffsets(mention.start, mention.start + 1), {
       discrete: true,
@@ -1367,6 +1386,136 @@ export class TodayEditorController {
     store.undo.structural(() => store.outline.cycleTodo(ids));
   }
 
+  /** Locate the page and node owning a rendered mention element (or the active node). */
+  resolveMentionLocation(anchor: HTMLElement | null): TodayActiveNode | null {
+    if (anchor) {
+      const row = anchor.closest<HTMLElement>('[data-today-node]');
+      const day = anchor.closest<HTMLElement>('[data-today-date]');
+      const nodeId = row?.dataset.todayNode as TodayNodeId | undefined;
+      const date = day?.dataset.todayDate as TodayDate | undefined;
+      const store = date ? this.days.get(date) : undefined;
+      if (store && nodeId && store.outline.getNode(nodeId)) return { store, nodeId };
+    }
+    if (this.active && this.active.store.outline.getNode(this.active.nodeId)) {
+      return { store: this.active.store, nodeId: this.active.nodeId };
+    }
+    return null;
+  }
+
+  private prepareStoreMutation(store: TodayPageStore, fallbackIds: readonly TodayNodeId[]) {
+    this.pin(store);
+    if (this.active?.store === store) return;
+    if (this.selection?.store === store) {
+      store.undo.setSelection({ blockSelect: [...this.selection.ids] });
+      return;
+    }
+    store.undo.setSelection(fallbackIds.length > 0 ? { blockSelect: [...fallbackIds] } : null);
+  }
+
+  private focusSurfaceForUndo() {
+    if (!this.mobile && !this.active && !this.selection) {
+      this.surface?.focus({ preventScroll: true });
+    }
+  }
+
+  unbindSessionMention(
+    store: TodayPageStore,
+    nodeId: TodayNodeId,
+    target: { sessionId: string; start?: number }
+  ): boolean {
+    this.prepareStoreMutation(store, [nodeId]);
+    const result = store.undo.structural(() =>
+      store.outline.unbindSessionMention(nodeId, target, {
+        fallbackTitle: this.sessionTitle(target.sessionId),
+      })
+    );
+    if (!result.changed) return false;
+    if (result.focus) {
+      this.clearBlockSelection();
+      this.apply(store, result.focus);
+    } else {
+      this.focusSurfaceForUndo();
+      this.notify();
+    }
+    return true;
+  }
+
+  unbindNodesSessions(
+    store: TodayPageStore,
+    ids: readonly TodayNodeId[],
+    options: { keepBlockSelection?: boolean; preserveIds?: readonly TodayNodeId[] } = {}
+  ): boolean {
+    if (ids.length === 0) return false;
+    const selectionIds = options.preserveIds ?? ids;
+    this.prepareStoreMutation(store, selectionIds);
+    const result = store.undo.structural(() =>
+      store.outline.unbindSessions(ids, {
+        fallbackTitle: (sessionId) => this.sessionTitle(sessionId),
+      })
+    );
+    if (!result.changed) return false;
+    const anchor = this.blockAnchor ?? undefined;
+    const focusNode = this.blockFocus ?? undefined;
+    if (result.focus && 'nodeId' in result.focus) {
+      const node = store.outline.getNode(result.focus.nodeId);
+      if (options.keepBlockSelection && node?.hasChildren) {
+        this.selectBlocks(store, [...selectionIds], { anchor, focus: focusNode });
+      } else {
+        this.clearBlockSelection();
+        this.apply(store, result.focus);
+      }
+    } else if (options.keepBlockSelection) {
+      this.selectBlocks(store, [...selectionIds], { anchor, focus: focusNode });
+    } else {
+      this.focusSurfaceForUndo();
+      this.notify();
+    }
+    return true;
+  }
+
+  unbindSelectionSessions(): boolean {
+    const selection = this.selection;
+    if (!selection) return false;
+    const { store, ids } = selection;
+    const covered = [...selectionCovers(this.rowsOf(store), ids)];
+    return this.unbindNodesSessions(store, covered, {
+      keepBlockSelection: !this.multiSelecting,
+      preserveIds: ids,
+    });
+  }
+
+  rebindSessionMention(
+    store: TodayPageStore,
+    nodeId: TodayNodeId,
+    target: { sessionId: string; start?: number },
+    nextSessionId: string
+  ): boolean {
+    this.prepareStoreMutation(store, [nodeId]);
+    const changed = store.undo.structural(() =>
+      store.outline.replaceSessionMention(nodeId, target, nextSessionId)
+    );
+    if (!changed) return false;
+    this.focusSurfaceForUndo();
+    this.notify();
+    return true;
+  }
+
+  bindNodeSession(
+    store: TodayPageStore,
+    nodeId: TodayNodeId,
+    sessionId: string,
+    snapshot: TodayRichText
+  ): boolean {
+    this.prepareStoreMutation(store, [nodeId]);
+    const changed = store.undo.structural(() =>
+      store.outline.convertToMention(nodeId, { kind: 'session', id: sessionId }, snapshot)
+    );
+    if (!changed) return false;
+    this.focusSurfaceForUndo();
+    this.notify();
+    return true;
+  }
+
   toggleDone(store: TodayPageStore, nodeId: TodayNodeId) {
     const state = store.outline.getNode(nodeId)?.todo;
     if (!state) return;
@@ -1484,7 +1633,10 @@ export class TodayEditorController {
   }
 
   /** Opens a mention's status menu (wired by the host). */
-  onMentionMenu: ((sessionId: string, anchor: HTMLElement) => void) | null = null;
+  onMentionMenu: ((sessionId: string, anchor: HTMLElement, start?: number) => void) | null = null;
+
+  /** Opens the conversation bind / rebind picker (wired by the host). */
+  onRequestBindSession: ((request: TodayBindSessionRequest) => void) | null = null;
 
   /** Opens a conversation (wired by the host). */
   onOpenSession:
@@ -1612,6 +1764,7 @@ export class TodayEditorController {
       text,
       undo: active.store.undo,
       isComposing: () => this.editor.isComposing(),
+      onAfterEdit: () => active.store.outline.pruneStaleConvertedOrigin(active.nodeId),
     });
     this.placeCaret();
     element.focus({ preventScroll: true });
@@ -1699,14 +1852,35 @@ export class TodayEditorController {
     else {
       const mention = mentions.find((candidate) => candidate.start === intent.start);
       if (!mention || mention.kind !== 'session') return true;
-      if (intent.type === 'open') {
-        const modifiers = { metaKey: event.metaKey, ctrlKey: event.ctrlKey };
-        queueMicrotask(() => this.onOpenSession?.(mention.id, modifiers));
-      } else {
-        const chip = root.querySelector<HTMLElement>(
-          `[data-today-session="${CSS.escape(mention.id)}"] [data-today-mention-status]`
+      const escaped =
+        typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+          ? CSS.escape(mention.id)
+          : mention.id.replace(/["\\]/g, '\\$&');
+      const startAttr = `[data-today-mention-start="${mention.start}"]`;
+      const missingChip =
+        root.querySelector<HTMLElement>(
+          `[data-today-session="${escaped}"]${startAttr}[data-today-mention-missing]`
+        ) ??
+        root.querySelector<HTMLElement>(
+          `[data-today-session="${escaped}"][data-today-mention-missing]`
         );
-        if (chip) queueMicrotask(() => this.onMentionMenu?.(mention.id, chip));
+      if (intent.type === 'open') {
+        if (missingChip) {
+          queueMicrotask(() => this.onMentionMenu?.(mention.id, missingChip, mention.start));
+        } else {
+          const modifiers = { metaKey: event.metaKey, ctrlKey: event.ctrlKey };
+          queueMicrotask(() => this.onOpenSession?.(mention.id, modifiers));
+        }
+      } else {
+        const chip =
+          root.querySelector<HTMLElement>(
+            `[data-today-session="${escaped}"]${startAttr} [data-today-mention-status]`
+          ) ??
+          missingChip ??
+          root.querySelector<HTMLElement>(
+            `[data-today-session="${escaped}"] [data-today-mention-status]`
+          );
+        if (chip) queueMicrotask(() => this.onMentionMenu?.(mention.id, chip, mention.start));
       }
     }
     return true;
