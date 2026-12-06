@@ -482,7 +482,7 @@ export class DesktopMeshManager {
     }
     if (classified.kind === 'legacy-bootstrap-uri') {
       throw new Error(
-        'This is a Classic Server bootstrap URI (lodynest://v1). Use Settings → Server Management or Server → Connect a Server… to connect to a self-hosted server.'
+        'This is a legacy Classic Server URI (lodynest://v1) and is not supported by Mesh Network. Paste a Mesh pairing link (lodynest://pair/v1), team invite (lodynest://invite/v1), or 8-character LAN code instead.'
       );
     }
     throw new Error(

@@ -12,8 +12,6 @@ import {
   LODYNEST_MESH_TAB_ID,
   LODYNEST_MIGRATION_TAB_ID,
   LODYNEST_OPEN_MESH_SETTINGS_EVENT,
-  LODYNEST_OPEN_SERVER_SETTINGS_EVENT,
-  LODYNEST_SERVER_TAB_ID,
 } from './selfhost-settings-tabs-policy';
 
 ensureLodyNestI18nOverlay();
@@ -27,8 +25,7 @@ type LodyNestWindowGlobals = Window & {
 /**
  * Zero-upstream-edit wrapper around `DesktopSettingsModal` that ensures
  * LodyNest i18n keys are registered before the sidebar renders and handles
- * deep-opening straight into Mesh Network or Server Management tabs from the
- * native desktop menus.
+ * deep-opening straight into Mesh Network from the native desktop menus.
  */
 export function DesktopSettingsModal() {
   ensureLodyNestI18nOverlay();
@@ -40,11 +37,7 @@ export function DesktopSettingsModal() {
     if (typeof window === 'undefined') return;
     const win = window as LodyNestWindowGlobals;
     const pending = win.__LODYNEST_PENDING_SETTINGS_TAB__;
-    if (
-      pending === LODYNEST_MESH_TAB_ID ||
-      pending === LODYNEST_SERVER_TAB_ID ||
-      pending === LODYNEST_MIGRATION_TAB_ID
-    ) {
+    if (pending === LODYNEST_MESH_TAB_ID || pending === LODYNEST_MIGRATION_TAB_ID) {
       win.__LODYNEST_PENDING_SETTINGS_TAB__ = null;
       setActiveTab(pending as SettingsTabId);
       setOpen(true);
@@ -59,17 +52,9 @@ export function DesktopSettingsModal() {
       setActiveTab(LODYNEST_MESH_TAB_ID as SettingsTabId);
       setOpen(true);
     };
-    const openServer = (event: Event) => {
-      event.preventDefault();
-      (window as LodyNestWindowGlobals).__LODYNEST_PENDING_SETTINGS_TAB__ = null;
-      setActiveTab(LODYNEST_SERVER_TAB_ID as SettingsTabId);
-      setOpen(true);
-    };
     window.addEventListener(LODYNEST_OPEN_MESH_SETTINGS_EVENT, openMesh);
-    window.addEventListener(LODYNEST_OPEN_SERVER_SETTINGS_EVENT, openServer);
     return () => {
       window.removeEventListener(LODYNEST_OPEN_MESH_SETTINGS_EVENT, openMesh);
-      window.removeEventListener(LODYNEST_OPEN_SERVER_SETTINGS_EVENT, openServer);
     };
   }, [setActiveTab, setOpen]);
 

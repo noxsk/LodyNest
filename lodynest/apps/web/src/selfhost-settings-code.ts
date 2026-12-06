@@ -25,7 +25,6 @@ import {
 import {
   LODYNEST_MESH_TAB_ID,
   LODYNEST_MIGRATION_TAB_ID,
-  LODYNEST_SERVER_TAB_ID,
 } from './selfhost-settings-tabs-policy';
 
 export {
@@ -50,12 +49,6 @@ export {
   loadWorkspaceSettings,
 };
 
-export function loadLodyNestServerSettingsComponent() {
-  return import('./selfhost-server-setting').then((module) => ({
-    default: module.LodyNestServerSettingsComponent,
-  }));
-}
-
 export function loadLodyNestMeshSettingsComponent() {
   return import('./selfhost-mesh-setting').then((module) => ({
     default: module.LodyNestMeshSettingsComponent,
@@ -69,9 +62,6 @@ export function loadLodyNestMigrationSettingsComponent() {
 }
 
 export function preloadSettingsPanel(tab: SettingsTabId) {
-  if ((tab as string) === LODYNEST_SERVER_TAB_ID) {
-    return loadLodyNestServerSettingsComponent();
-  }
   if ((tab as string) === LODYNEST_MESH_TAB_ID) {
     return loadLodyNestMeshSettingsComponent();
   }
@@ -82,13 +72,6 @@ export function preloadSettingsPanel(tab: SettingsTabId) {
 }
 
 export async function preloadSettings(tab: SettingsTabId, mobile = false) {
-  if ((tab as string) === LODYNEST_SERVER_TAB_ID) {
-    await Promise.all([
-      ...(mobile ? [] : [loadSettingsModal()]),
-      loadLodyNestServerSettingsComponent(),
-    ]);
-    return;
-  }
   if ((tab as string) === LODYNEST_MESH_TAB_ID) {
     await Promise.all([
       ...(mobile ? [] : [loadSettingsModal()]),

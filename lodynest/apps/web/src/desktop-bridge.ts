@@ -136,89 +136,6 @@ export interface DesktopMigrationInfo {
   lastOutcome: DesktopLastMigrationOutcome | null;
 }
 
-export interface DesktopHostEndpoint {
-  kind: 'public' | 'tailscale' | 'lan' | 'local';
-  label: string;
-  host: string;
-  origin: string;
-  bootstrapUri?: string;
-}
-
-export interface DesktopHostInvite {
-  code: string;
-  maxUses: number;
-  used: number;
-  createdAt: string;
-  expiresAt: string | null;
-}
-
-export interface DesktopHostPreferences {
-  version: 1;
-  enabled: boolean;
-  port: number;
-  name?: string;
-  publicHost?: string;
-  withLocalAgent: boolean;
-}
-
-export interface DesktopHostStateSnapshot {
-  status: 'stopped' | 'starting' | 'running' | 'stopping' | 'error';
-  phase:
-    | 'stopped'
-    | 'initializing'
-    | 'downloading-convex'
-    | 'starting-convex'
-    | 'deploying-convex'
-    | 'starting-gateway'
-    | 'bootstrapping-agent'
-    | 'running'
-    | 'stopping'
-    | 'error';
-  statusMessage: string;
-  dataDir: string;
-  initialized: boolean;
-  serverName: string;
-  port: number;
-  listenHost: string;
-  publicHost: string;
-  publicOrigin: string | null;
-  localOrigin: string | null;
-  caCertPath: string | null;
-  caFingerprintHuman: string | null;
-  caFingerprintHex: string | null;
-  bootstrapUri: string | null;
-  endpoints: DesktopHostEndpoint[];
-  adminEmail: string | null;
-  initialAdminPassword: string | null;
-  invites: DesktopHostInvite[];
-  downloadProgress: {
-    downloadedBytes: number;
-    totalBytes: number | null;
-    percent: number | null;
-  } | null;
-  convexDeployed: boolean;
-  convexBinaryPath: string | null;
-  agent: {
-    enabled: boolean;
-    state: 'stopped' | 'bootstrapping' | 'running' | 'missing' | 'failed';
-    machineName: string;
-    pid: number | null;
-    dataDir: string;
-    lastError?: string;
-  };
-  error: string | null;
-  preferences: DesktopHostPreferences;
-  cloudCliAvailable: boolean;
-  convexBundleAvailable: boolean;
-}
-
-export interface DesktopStartHostInput {
-  port?: number;
-  name?: string;
-  publicHost?: string;
-  withLocalAgent?: boolean;
-}
-
 export type DesktopMeshGrantScope =
   | { kind: 'session'; workspaceId: string; sessionId: string }
   | { kind: 'selectedSessions'; workspaceId: string; sessionIds: string[] }
@@ -354,13 +271,6 @@ export interface LodyNestDesktopBridge {
     { status: 'restarting' } | { status: 'done'; result: DesktopMigrationResult }
   >;
   clearLastMigrationResult?: () => Promise<{ cleared: boolean }>;
-  getHostState?: () => Promise<DesktopHostStateSnapshot>;
-  startHost?: (input?: DesktopStartHostInput) => Promise<DesktopHostStateSnapshot>;
-  stopHost?: () => Promise<DesktopHostStateSnapshot>;
-  createHostInvite?: (input?: { maxUses?: number; ttlHours?: number }) => Promise<DesktopHostInvite>;
-  refreshHostNetwork?: () => Promise<DesktopHostStateSnapshot>;
-  connectSelfToHost?: () => Promise<{ profileId: string; origin: string }>;
-  onHostStateChange?: (listener: (snapshot: DesktopHostStateSnapshot) => void) => () => void;
   getMeshState?: () => Promise<DesktopMeshStateSnapshot>;
   createMeshNetwork?: (input: {
     mode: 'personal' | 'team';

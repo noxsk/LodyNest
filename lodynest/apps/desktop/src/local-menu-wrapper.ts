@@ -42,13 +42,13 @@ function installMenuAugmentor(): void {
     if (isApplicationMenuTemplate(template)) {
       lastAppMenuTemplate = template;
       const hooks = getDesktopRuntimeHooks();
-      const serverItems = hooks?.buildServerMenuItems(activeMenuLocale) ?? [];
+      const meshItems = hooks?.buildServerMenuItems(activeMenuLocale) ?? [];
       const copy = getDesktopMenuCopy(activeMenuLocale);
       const augmented = injectServerSubmenuIntoTemplate(
         template,
-        serverItems,
+        meshItems,
         process.platform,
-        copy.serverMenuLabel
+        copy.meshMenuLabel
       );
       return originalBuildFromTemplate(augmented);
     }
@@ -58,24 +58,24 @@ function installMenuAugmentor(): void {
   const hooks = getDesktopRuntimeHooks();
   hooks?.registerMenuRefresher(() => {
     if (!lastAppMenuTemplate) return;
-    const serverItems = hooks.buildServerMenuItems(activeMenuLocale);
+    const meshItems = hooks.buildServerMenuItems(activeMenuLocale);
     const copy = getDesktopMenuCopy(activeMenuLocale);
     const augmented = injectServerSubmenuIntoTemplate(
       lastAppMenuTemplate,
-      serverItems,
+      meshItems,
       process.platform,
-      copy.serverMenuLabel
+      copy.meshMenuLabel
     );
     Menu.setApplicationMenu(originalBuildFromTemplate(augmented));
   });
-  hooks?.registerOpenAboutSettings((tab = 'server') => {
+  hooks?.registerOpenAboutSettings(() => {
     let win = BrowserWindow.getFocusedWindow() ?? lastMenuOptions?.getMainWindow() ?? null;
     if (!win || win.isDestroyed()) {
       win = lastMenuOptions?.openOrFocusMainWindow() ?? null;
     }
     if (!win || win.isDestroyed() || win.webContents.isDestroyed()) return;
-    const tabId = tab === 'mesh' ? 'lodynest-mesh' : 'lodynest-server';
-    const eventName = tab === 'mesh' ? 'lodynest:open-mesh-settings' : 'lodynest:open-server-settings';
+    const tabId = 'lodynest-mesh';
+    const eventName = 'lodynest:open-mesh-settings';
     const triggerSettings = () => {
       if (!win || win.isDestroyed() || win.webContents.isDestroyed()) return;
       void win.webContents

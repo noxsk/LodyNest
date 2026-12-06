@@ -1,5 +1,5 @@
 import { useMemo } from 'react';
-import { ArrowLeftRight, Network, Server } from 'lucide-react';
+import { ArrowLeftRight, Network } from 'lucide-react';
 import {
   getActiveSettingsTabId as upstreamGetActiveSettingsTabId,
   getSettingsNavTabId,
@@ -17,7 +17,6 @@ import {
   insertLodyNestSettingsTabs,
   LODYNEST_MESH_TAB_ID,
   LODYNEST_MIGRATION_TAB_ID,
-  LODYNEST_SERVER_TAB_ID,
 } from './selfhost-settings-tabs-policy';
 
 ensureLodyNestI18nOverlay();
@@ -42,16 +41,6 @@ export const LODYNEST_MESH_TAB_CONFIG: SettingsTabConfig = {
   path: '/$workspaceName/settings/about',
 };
 
-export const LODYNEST_SERVER_TAB_CONFIG: SettingsTabConfig = {
-  id: LODYNEST_SERVER_TAB_ID as SettingsTabId,
-  section: 'personal',
-  labelKey: 'settings.tabs.serverManagement',
-  descriptionKey: 'settings.categories.serverManagement.description',
-  icon: Server,
-  desktopOnly: true,
-  path: '/$workspaceName/settings/about',
-};
-
 export const LODYNEST_MIGRATION_TAB_CONFIG: SettingsTabConfig = {
   id: LODYNEST_MIGRATION_TAB_ID as SettingsTabId,
   section: 'personal',
@@ -64,7 +53,6 @@ export const LODYNEST_MIGRATION_TAB_CONFIG: SettingsTabConfig = {
 
 const LODYNEST_EXTRA_TABS: readonly SettingsTabConfig[] = [
   LODYNEST_MESH_TAB_CONFIG,
-  LODYNEST_SERVER_TAB_CONFIG,
   LODYNEST_MIGRATION_TAB_CONFIG,
 ];
 
@@ -85,9 +73,6 @@ export function useVisibleSettingsTabs(): SettingsTabConfig[] {
 export function getActiveSettingsTabId(pathname: string): SettingsTabId | null {
   if (pathname.endsWith('/settings/mesh') || pathname.endsWith('/settings/mesh/')) {
     return LODYNEST_MESH_TAB_ID as SettingsTabId;
-  }
-  if (pathname.endsWith('/settings/server') || pathname.endsWith('/settings/server/')) {
-    return LODYNEST_SERVER_TAB_ID as SettingsTabId;
   }
   if (pathname.endsWith('/settings/migration') || pathname.endsWith('/settings/migration/')) {
     return LODYNEST_MIGRATION_TAB_ID as SettingsTabId;

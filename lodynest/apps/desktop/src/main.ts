@@ -4,9 +4,9 @@ import path from 'node:path';
 import { app, BrowserWindow, dialog, ipcMain, Menu, net, session, shell } from 'electron';
 import {
   connectProfileFromBootstrapUri,
-  LOCAL_HOST_PROFILE_ID,
   removeProfile,
   resolveLodyNestHome,
+  resolveLocalModePaths,
   setClientMode,
 } from '../../../packages/cli/src/profiles.ts';
 import {
@@ -30,16 +30,10 @@ import {
   type DesktopLocale,
 } from './desktop-i18n.ts';
 import {
-  DesktopEmbeddedHostManager,
-  renderLocalHostBootingHtml,
-  type DesktopStartHostInput,
-} from './embedded-server.ts';
-import {
   DesktopMeshManager,
   readDesktopMeshPreferences,
   type DesktopMeshStateSnapshot,
 } from './mesh-manager.ts';
-import { resolveLocalModePaths } from '../../../packages/cli/src/profiles.ts';
 import { startLocalRendererServer } from './local-renderer-server.ts';
 import {
   getDesktopConnectionStateSnapshot,
@@ -119,15 +113,34 @@ function parseCliArg(flag: string): string | undefined {
 const requestedProfileId = parseCliArg('--profile');
 const forceLocal = process.argv.includes('--local');
 const forceConnectServer = process.argv.includes('--connect-server');
+const localEngineEntry = resolveLocalEngineEntry([currentDir]);
+const localRuntimeAvailable = Boolean(localEngineEntry);
+
+// Classic Desktop Server Management / Built-in 8443 Server UI has been removed in favor of Mesh.
+// If a user previously left `profiles.json` in `mode: 'cloud'` and launches Desktop normally
+// (without an explicit `--profile` or `--connect-server` CLI flag), safely fall back to Local Mode
+// so they are never trapped in a legacy Cloud window.
+const shouldFallbackToLocal =
+  !requestedProfileId && !forceConnectServer && localRuntimeAvailable;
+if (shouldFallbackToLocal) {
+  const preLaunch = resolveDesktopLaunchContext({
+    localRendererUrl: process.env.LODYNEST_LOCAL_RENDERER_URL?.trim(),
+  });
+  if (preLaunch.mode === 'cloud') {
+    try {
+      setClientMode('local');
+    } catch {
+      // Ignore best-effort profile mode normalization
+    }
+  }
+}
 
 const launchContext: DesktopLaunchContext = resolveDesktopLaunchContext({
   profileId: requestedProfileId,
-  forceLocal,
+  forceLocal: forceLocal || shouldFallbackToLocal,
   localRendererUrl: process.env.LODYNEST_LOCAL_RENDERER_URL?.trim(),
 });
 
-const localEngineEntry = resolveLocalEngineEntry([currentDir]);
-const localRuntimeAvailable = Boolean(localEngineEntry);
 const useLocalEngine =
   launchContext.mode === 'local' && !forceConnectServer && Boolean(localEngineEntry);
 
@@ -226,42 +239,11 @@ let runtimeArtifactsRelayPromise: Promise<string | null> | null = null;
 let pendingRelayUpstreamBaseUrl: string | undefined;
 let pendingRelayProxyUrl: string | undefined;
 let localEngineMenuRefresher: (() => void) | null = null;
-let localEngineOpenAboutSettings: ((tab?: 'mesh' | 'server') => void) | null = null;
+let localEngineOpenAboutSettings: (() => void) | null = null;
 let pendingRelaunchArgs: string[] | null = null;
-let hostStoppedForQuit = false;
+let meshStoppedForQuit = false;
 let relaunchInProgress = false;
 let desktopMeshInstance: DesktopMeshManager | null = null;
-
-const isActiveLocalHostProfile =
-  launchContext.mode === 'cloud' &&
-  (launchContext.profile.id === LOCAL_HOST_PROFILE_ID || launchContext.profile.isLocalHost === true);
-
-const embeddedHost = new DesktopEmbeddedHostManager({
-  searchDirs: [currentDir],
-  resolveWebDistDir: resolveLocalWebDistDir,
-  ensureRuntimeRelayOrigin: ensureRuntimeArtifactsRelay,
-  downloadFetchImpl: async (input, init) => {
-    if (!app.isReady()) {
-      await app.whenReady();
-    }
-    return net.fetch(input as string, init as RequestInit) as unknown as Response;
-  },
-  onStateChange: (snapshot) => {
-    for (const win of BrowserWindow.getAllWindows()) {
-      if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
-        win.webContents.send('lodynest:host:state-changed', snapshot);
-      }
-    }
-    if (app.isReady()) {
-      refreshNativeMenus();
-    }
-  },
-  onLog: (level, message) => {
-    if (level === 'error') console.error(message);
-    else if (level === 'warn') console.warn(message);
-    else console.info(message);
-  },
-});
 
 function toRendererMeshSnapshot(snapshot: DesktopMeshStateSnapshot): DesktopMeshStateSnapshot {
   return {
@@ -485,13 +467,12 @@ function relaunchIntoTarget(
       }
       localRendererServer = null;
     }
-    // Always release embedded server & mesh ports/handles BEFORE spawning the new instance
+    // Always release Mesh ports/handles BEFORE spawning the new instance
     try {
-      await Promise.allSettled([
-        embeddedHost.stop({ persistDisabled: false }),
-        desktopMeshInstance ? desktopMeshInstance.close() : Promise.resolve(),
-      ]);
-      desktopMeshInstance = null;
+      if (desktopMeshInstance) {
+        await desktopMeshInstance.close();
+        desktopMeshInstance = null;
+      }
     } catch {
       // Ignore teardown errors during relaunch
     }
@@ -616,12 +597,10 @@ async function openConnectServerWindow(): Promise<void> {
   }
 }
 
-function navigateToNativeServerSettings(tab: 'mesh' | 'server' = 'server'): void {
+function navigateToNativeMeshSettings(): void {
   if (useLocalEngine) {
     if (localEngineOpenAboutSettings) {
-      localEngineOpenAboutSettings(tab);
-    } else {
-      void openConnectServerWindow();
+      localEngineOpenAboutSettings();
     }
     return;
   }
@@ -637,8 +616,8 @@ function navigateToNativeServerSettings(tab: 'mesh' | 'server' = 'server'): void
     `);
     return;
   }
-  const tabId = tab === 'mesh' ? 'lodynest-mesh' : 'lodynest-server';
-  const eventName = tab === 'mesh' ? 'lodynest:open-mesh-settings' : 'lodynest:open-server-settings';
+  const tabId = 'lodynest-mesh';
+  const eventName = 'lodynest:open-mesh-settings';
   void mainWindow.webContents.executeJavaScript(`
     (() => {
       window.__LODYNEST_PENDING_SETTINGS_TAB__ = ${JSON.stringify(tabId)};
@@ -658,48 +637,9 @@ function navigateToNativeServerSettings(tab: 'mesh' | 'server' = 'server'): void
 }
 
 function buildServerMenuItems(locale?: DesktopLocale): Electron.MenuItemConstructorOptions[] {
-  const snapshot = getLiveConnectionStateSnapshot();
-  const hostSnap = embeddedHost.getSnapshot();
   const meshSnap = desktopMeshInstance ? desktopMeshInstance.getSnapshot() : null;
   const meshPrefs = meshSnap ? meshSnap.preferences : readDesktopMeshPreferences();
   const copy = getDesktopMenuCopy(locale ?? getSystemDesktopLocale());
-
-  const hostMenuItems: Electron.MenuItemConstructorOptions[] =
-    hostSnap.status === 'running'
-      ? [
-          {
-            label: `${copy.hostServerRunningPrefix} (:${hostSnap.port})`,
-            enabled: false,
-          },
-          {
-            label: copy.hostServerStopLabel,
-            click: () => {
-              void embeddedHost.stop({ persistDisabled: true }).then(() => {
-                if (isActiveLocalHostProfile) {
-                  setClientMode('local');
-                  relaunchIntoTarget({ mode: 'local' });
-                }
-              });
-            },
-          },
-        ]
-      : hostSnap.status === 'starting'
-        ? [
-            {
-              label: copy.hostServerStartingLabel,
-              enabled: false,
-            },
-          ]
-        : [
-            {
-              label: copy.hostServerStartLabel,
-              click: () => {
-                void embeddedHost.start().catch((err) => {
-                  console.error('[lodynest] Failed to start embedded server from menu:', err);
-                });
-              },
-            },
-          ];
 
   const meshItems: Electron.MenuItemConstructorOptions[] = meshSnap?.running
     ? [
@@ -732,56 +672,11 @@ function buildServerMenuItems(locale?: DesktopLocale): Electron.MenuItemConstruc
       ];
 
   return [
-    {
-      label: copy.localModeLabel,
-      type: 'radio',
-      checked: snapshot.mode === 'local',
-      click: () => {
-        if (snapshot.mode !== 'local' || forceConnectServer) {
-          setClientMode('local');
-          relaunchIntoTarget({ mode: 'local' });
-        }
-      },
-    },
-    ...(snapshot.profiles.length > 0 ? [{ type: 'separator' as const }] : []),
-    ...snapshot.profiles.map((p) => {
-      let host = p.publicOrigin;
-      try {
-        host = new URL(p.publicOrigin).host;
-      } catch {
-        // Keep raw origin string if URL parsing fails
-      }
-      return {
-        label: `${p.name} (${host})`,
-        type: 'radio' as const,
-        checked: snapshot.mode === 'cloud' && snapshot.activeProfileId === p.id,
-        click: () => {
-          if (snapshot.mode !== 'cloud' || snapshot.activeProfileId !== p.id) {
-            setClientMode('cloud', { profileId: p.id });
-            relaunchIntoTarget({ mode: 'cloud', profileId: p.id });
-          }
-        },
-      };
-    }),
-    { type: 'separator' },
     ...meshItems,
+    { type: 'separator' },
     {
       label: copy.manageMeshInSettingsLabel,
-      click: () => navigateToNativeServerSettings('mesh'),
-    },
-    { type: 'separator' },
-    ...hostMenuItems,
-    { type: 'separator' },
-    {
-      label: copy.connectServerLabel,
-      accelerator: 'CmdOrCtrl+Shift+K',
-      click: () => {
-        void openConnectServerWindow();
-      },
-    },
-    {
-      label: copy.manageServersInSettingsLabel,
-      click: () => navigateToNativeServerSettings('server'),
+      click: () => navigateToNativeMeshSettings(),
     },
   ];
 }
@@ -789,12 +684,12 @@ function buildServerMenuItems(locale?: DesktopLocale): Electron.MenuItemConstruc
 function installCloudNativeMenu(): void {
   const locale = getSystemDesktopLocale();
   const copy = getDesktopMenuCopy(locale);
-  const serverSubmenu = buildServerMenuItems(locale);
+  const meshSubmenu = buildServerMenuItems(locale);
   const template: Electron.MenuItemConstructorOptions[] = [
     {
       label: 'LodyNest',
       submenu: [
-        { label: copy.serverMenuLabel, submenu: serverSubmenu },
+        { label: copy.meshMenuLabel, submenu: meshSubmenu },
         { type: 'separator' },
         { role: 'hide' },
         { role: 'hideOthers' },
@@ -995,40 +890,6 @@ function registerIpcHandlers(): void {
     }
     return { cleared: true };
   });
-  ipcMain.handle('lodynest:host:get-state', () => embeddedHost.getSnapshot());
-  ipcMain.handle('lodynest:host:start', async (_evt, input?: DesktopStartHostInput) => {
-    const snap = await embeddedHost.start(input);
-    refreshNativeMenus();
-    return snap;
-  });
-  ipcMain.handle('lodynest:host:stop', async () => {
-    const snap = await embeddedHost.stop({ persistDisabled: true });
-    refreshNativeMenus();
-    if (isActiveLocalHostProfile) {
-      setClientMode('local');
-      setTimeout(() => {
-        relaunchIntoTarget({ mode: 'local' });
-      }, 150);
-    }
-    return snap;
-  });
-  ipcMain.handle(
-    'lodynest:host:create-invite',
-    async (_evt, input?: { maxUses?: number; ttlHours?: number }) => {
-      return embeddedHost.createInvite(input);
-    }
-  );
-  ipcMain.handle('lodynest:host:refresh-network', async () => {
-    return embeddedHost.refreshNetwork();
-  });
-  ipcMain.handle('lodynest:host:connect-self', async () => {
-    const target = await embeddedHost.prepareSelfConnectProfile();
-    refreshNativeMenus();
-    setTimeout(() => {
-      relaunchIntoTarget({ mode: 'cloud', profileId: target.profileId });
-    }, 120);
-    return target;
-  });
   ipcMain.handle('lodynest:mesh:get-state', (evt) => {
     assertTrustedIpcSender(evt);
     return toRendererMeshSnapshot(getDesktopMesh().getSnapshot());
@@ -1201,40 +1062,7 @@ async function createCloudOrConnectWindow(): Promise<BrowserWindow> {
       }
     });
 
-    if (isActiveLocalHostProfile) {
-      const menuCopy = getDesktopMenuCopy(getSystemDesktopLocale());
-      const bootHtml = renderLocalHostBootingHtml({
-        title: menuCopy.hostBootTitle,
-        subtitle: menuCopy.hostBootSubtitle,
-      });
-      void win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(bootHtml)}`);
-
-      void embeddedHost
-        .start()
-        .then((snap) => {
-          if (win.isDestroyed()) return;
-          const origin = snap.localOrigin || launchContext.targetOrigin;
-          void win.loadURL(origin);
-        })
-        .catch((err) => {
-          if (win.isDestroyed()) return;
-          const html = renderCloudLoadFailureHtml({
-            serverName: launchContext.profile.name,
-            targetOrigin: launchContext.targetOrigin,
-            errorDescription: err instanceof Error ? err.message : String(err),
-            localRuntimeAvailable,
-            locale: getSystemDesktopLocale(),
-          });
-          void win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
-        });
-    } else {
-      if (embeddedHost.getPreferences().enabled) {
-        void embeddedHost.start().catch((err) => {
-          console.warn('[lodynest] Failed to auto-start embedded server alongside remote cloud:', err);
-        });
-      }
-      void win.loadURL(launchContext.targetOrigin);
-    }
+    void win.loadURL(launchContext.targetOrigin);
   } else if (localOrigin) {
     void win.loadURL(localOrigin);
   } else {
@@ -1250,24 +1078,20 @@ async function createCloudOrConnectWindow(): Promise<BrowserWindow> {
   return win;
 }
 
-// Option B lifecycle: Embedded server + Convex + local Cloud Agent CLI + Mesh live & die strictly
-// with the Desktop process. Intercept `before-quit` once to tear down cleanly without orphans.
+// Mesh daemon lives & dies cleanly with the Desktop process.
+// Intercept `before-quit` once to close SQLite and sockets cleanly without orphans.
 app.on('before-quit', (event) => {
-  const snap = embeddedHost.getSnapshot();
   const hasMesh = desktopMeshInstance !== null;
-  if (hostStoppedForQuit || (snap.status === 'stopped' && !hasMesh)) {
+  if (meshStoppedForQuit || !hasMesh) {
     return;
   }
   event.preventDefault();
-  hostStoppedForQuit = true;
+  meshStoppedForQuit = true;
   const meshToClose = desktopMeshInstance;
   desktopMeshInstance = null;
-  void Promise.allSettled([
-    embeddedHost.stop({ persistDisabled: false }),
-    meshToClose ? meshToClose.close() : Promise.resolve(),
-  ])
+  void (meshToClose ? meshToClose.close() : Promise.resolve())
     .catch((err) => {
-      console.warn('[lodynest] Error during embedded server/mesh shutdown:', err);
+      console.warn('[lodynest] Error during mesh shutdown:', err);
     })
     .finally(() => {
       app.quit();
@@ -1318,11 +1142,6 @@ if (useLocalEngine && localEngineEntry) {
   });
   void app.whenReady().then(() => {
     void ensureRuntimeArtifactsRelay();
-    if (embeddedHost.getPreferences().enabled) {
-      void embeddedHost.start().catch((err) => {
-        console.warn('[lodynest] Failed to auto-start embedded server in Local Mode:', err);
-      });
-    }
     if (readDesktopMeshPreferences().enabled) {
       void getDesktopMesh()
         .start()

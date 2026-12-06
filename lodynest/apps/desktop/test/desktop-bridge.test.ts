@@ -22,20 +22,13 @@ import {
   type CloudProfile,
 } from '../../../packages/cli/src/profiles.ts';
 import { initServerState } from '../../../packages/server/src/index.ts';
-import {
-  readDesktopHostPreferences,
-  renderLocalHostBootingHtml,
-  writeDesktopHostPreferences,
-} from '../src/embedded-server.ts';
 import { startLocalRendererServer } from '../src/local-renderer-server.ts';
 import { resolveLocalOnboardingWorkspaceContext } from '../src/local-onboarding-context.ts';
 import { resolveLodyNestWorkspaceBrandName } from '../src/local-sidebar-brand-policy.ts';
 import {
-  insertLodyNestServerTab,
   insertLodyNestSettingsTabs,
   LODYNEST_MESH_TAB_ID,
   LODYNEST_MIGRATION_TAB_ID,
-  LODYNEST_SERVER_TAB_ID,
   transformUpstreamDesktopSettingsModal,
 } from '../../web/src/selfhost-settings-tabs-policy.ts';
 import {
@@ -611,37 +604,37 @@ test('resolveLodyNestWorkspaceBrandName rebrands Local Mode sidebar nameplate to
   );
 });
 
-test('insertLodyNestServerTab places Server Management directly below preferences without duplicating', () => {
+test('insertLodyNestSettingsTabs places Mesh Network and Data Migration directly below preferences without duplicating', () => {
   const upstream = [
     { id: 'account' },
     { id: 'preferences' },
     { id: 'machines' },
     { id: 'about' },
   ];
-  const serverTab = { id: LODYNEST_SERVER_TAB_ID };
+  const extraTabs = [{ id: LODYNEST_MESH_TAB_ID }, { id: LODYNEST_MIGRATION_TAB_ID }];
 
-  const inserted = insertLodyNestServerTab(upstream, serverTab);
+  const inserted = insertLodyNestSettingsTabs(upstream, extraTabs);
   assert.deepEqual(
     inserted.map((t) => t.id),
-    ['account', 'preferences', LODYNEST_SERVER_TAB_ID, 'machines', 'about']
+    ['account', 'preferences', LODYNEST_MESH_TAB_ID, LODYNEST_MIGRATION_TAB_ID, 'machines', 'about']
   );
 
   // Idempotent when already present
-  const again = insertLodyNestServerTab(inserted, serverTab);
+  const again = insertLodyNestSettingsTabs(inserted, extraTabs);
   assert.deepEqual(
     again.map((t) => t.id),
-    ['account', 'preferences', LODYNEST_SERVER_TAB_ID, 'machines', 'about']
+    ['account', 'preferences', LODYNEST_MESH_TAB_ID, LODYNEST_MIGRATION_TAB_ID, 'machines', 'about']
   );
 
   // Fallback when preferences is absent
-  const withoutPrefs = insertLodyNestServerTab([{ id: 'about' }], serverTab);
+  const withoutPrefs = insertLodyNestSettingsTabs([{ id: 'about' }], extraTabs);
   assert.deepEqual(
     withoutPrefs.map((t) => t.id),
-    [LODYNEST_SERVER_TAB_ID, 'about']
+    [LODYNEST_MESH_TAB_ID, LODYNEST_MIGRATION_TAB_ID, 'about']
   );
 });
 
-test('transformUpstreamDesktopSettingsModal cleanly injects Server Management and Data Migration panels into real upstream modal', () => {
+test('transformUpstreamDesktopSettingsModal cleanly injects Mesh Network and Data Migration panels into real upstream modal', () => {
   const upstreamModalPath = path.resolve(
     import.meta.dirname,
     '../../../../packages/components/src/components/settings/desktop-settings-modal.tsx'
@@ -649,13 +642,13 @@ test('transformUpstreamDesktopSettingsModal cleanly injects Server Management an
   const upstreamSource = fs.readFileSync(upstreamModalPath, 'utf8');
   const transformed = transformUpstreamDesktopSettingsModal(
     upstreamSource,
-    '/abs/selfhost-server-setting.tsx',
+    '/abs/selfhost-mesh-setting.tsx',
     '/abs/selfhost-migration-setting.tsx'
   );
 
   assert.ok(
     transformed.includes(
-      'import { LodyNestServerSettingsComponent } from "/abs/selfhost-server-setting.tsx";\n'
+      'import { LodyNestMeshSettingsComponent } from "/abs/selfhost-mesh-setting.tsx";\n'
     )
   );
   assert.ok(
@@ -663,21 +656,22 @@ test('transformUpstreamDesktopSettingsModal cleanly injects Server Management an
       'import { LodyNestMigrationSettingsComponent } from "/abs/selfhost-migration-setting.tsx";\n'
     )
   );
+  assert.equal(transformed.includes('LodyNestServerSettingsComponent'), false);
   const hookIdx = transformed.indexOf('useAtom(settingsSelectedMachineIdAtom)');
-  const serverBranchIdx = transformed.indexOf(
-    `if ((tabId as string) === "${LODYNEST_SERVER_TAB_ID}") return <LodyNestServerSettingsComponent />;`
+  const meshBranchIdx = transformed.indexOf(
+    `if ((tabId as string) === "${LODYNEST_MESH_TAB_ID}") return <LodyNestMeshSettingsComponent />;`
   );
   const migBranchIdx = transformed.indexOf(
     `if ((tabId as string) === "${LODYNEST_MIGRATION_TAB_ID}") return <LodyNestMigrationSettingsComponent />;`
   );
   const switchIdx = transformed.indexOf('switch (tabId) {');
-  assert.ok(hookIdx > 0 && serverBranchIdx > hookIdx && migBranchIdx > serverBranchIdx && switchIdx > migBranchIdx);
+  assert.ok(hookIdx > 0 && meshBranchIdx > hookIdx && migBranchIdx > meshBranchIdx && switchIdx > migBranchIdx);
 
   // Idempotent
   assert.equal(
     transformUpstreamDesktopSettingsModal(
       transformed,
-      '/abs/selfhost-server-setting.tsx',
+      '/abs/selfhost-mesh-setting.tsx',
       '/abs/selfhost-migration-setting.tsx'
     ),
     transformed
@@ -688,27 +682,14 @@ test('transformUpstreamDesktopSettingsModal cleanly injects Server Management an
     () => transformUpstreamDesktopSettingsModal('export function Other() {}', '/abs/x.tsx'),
     /SettingsTabContent/
   );
-
-  // Multi-tab placement directly below preferences
-  const ordered = insertLodyNestSettingsTabs(
-    [{ id: 'account' }, { id: 'preferences' }, { id: 'machines' }],
-    [{ id: LODYNEST_SERVER_TAB_ID }, { id: LODYNEST_MIGRATION_TAB_ID }]
-  );
-  assert.deepEqual(
-    ordered.map((t) => t.id),
-    ['account', 'preferences', LODYNEST_SERVER_TAB_ID, LODYNEST_MIGRATION_TAB_ID, 'machines']
-  );
 });
 
-test('lodynest-i18n defines Server Management, Data Migration, and LodyNest developer attribution across all 8 languages', () => {
+test('lodynest-i18n defines Mesh Network, Data Migration, and LodyNest developer attribution across all 8 languages', () => {
   const i18nPath = path.resolve(import.meta.dirname, '../../web/src/lodynest-i18n.ts');
   const source = fs.readFileSync(i18nPath, 'utf8');
   for (const key of [
-    "'settings.tabs.serverManagement'",
+    "'settings.tabs.meshNetwork'",
     "'settings.tabs.dataMigration'",
-    "'settings.serverManagement.lead'",
-    "'settings.serverManagement.developedByBadge'",
-    "'settings.serverManagement.developedByHelper'",
     "'settings.migration.lead'",
     "'settings.migration.shortLead'",
     "'settings.migration.importFromLody'",
@@ -920,26 +901,10 @@ test('selfhost-native-folder-picker gates OS picker to local machine and injects
   }
 });
 
-test('Desktop Built-in Server preferences, local-host loopback CA pinning, booting splash, and 8-language host i18n', () => {
+test('local-host loopback CA pinning verification passes strict SPKI check', () => {
   const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'lodynest-desktop-host-home-'));
   const tmpServer = fs.mkdtempSync(path.join(os.tmpdir(), 'lodynest-desktop-host-srv-'));
   try {
-    // 1. Default preferences & round-trip persistence
-    const defaults = readDesktopHostPreferences(tmpServer);
-    assert.equal(defaults.enabled, false);
-    assert.equal(defaults.port, 8443);
-    assert.equal(defaults.withLocalAgent, true);
-
-    writeDesktopHostPreferences(
-      { version: 1, enabled: true, port: 9443, name: 'Studio Mac', withLocalAgent: true },
-      tmpServer
-    );
-    const reloaded = readDesktopHostPreferences(tmpServer);
-    assert.equal(reloaded.enabled, true);
-    assert.equal(reloaded.port, 9443);
-    assert.equal(reloaded.name, 'Studio Mac');
-
-    // 2. Local host profile registers loopback origin + passes strict SPKI CA pin verification
     const init = initServerState({
       dataDir: tmpServer,
       port: 9443,
@@ -969,36 +934,6 @@ test('Desktop Built-in Server preferences, local-host loopback CA pinning, booti
       }),
       0
     );
-
-    // 3. Booting splash escapes untrusted HTML
-    const splash = renderLocalHostBootingHtml({
-      title: 'Starting <script>x</script>',
-      subtitle: 'Preparing & verifying',
-    });
-    assert.ok(splash.includes('Starting &lt;script&gt;x&lt;/script&gt;'));
-    assert.ok(splash.includes('Preparing &amp; verifying'));
-
-    // 4. All 8 languages define Built-in Server UI keys
-    const i18nPath = path.resolve(import.meta.dirname, '../../web/src/lodynest-i18n.ts');
-    const i18nSource = fs.readFileSync(i18nPath, 'utf8');
-    for (const key of [
-      "'settings.serverManagement.shortLead'",
-      "'settings.serverManagement.connectionsTitle'",
-      "'settings.serverManagement.footerAttribution'",
-      "'settings.host.sectionTitle'",
-      "'settings.host.startButton'",
-      "'settings.host.stopButton'",
-      "'settings.host.connectSelfButton'",
-      "'settings.host.withAgentLabel'",
-      "'settings.host.advancedToggle'",
-      "'settings.host.credentialsToggle'",
-      "'settings.host.endpointsLabel'",
-      "'settings.host.invitesLabel'",
-      "'settings.host.kind.lan'",
-    ]) {
-      const matches = i18nSource.split(key).length - 1;
-      assert.equal(matches, 8, `expected ${key} in all 8 locales, found ${matches}`);
-    }
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
     fs.rmSync(tmpServer, { recursive: true, force: true });
@@ -1194,7 +1129,7 @@ test('mergeLocalAndMeshWorkspaces stays local without remote peers and upgrades 
   assert.equal(resolveNextActiveWorkspaceId({ currentActiveId: null, workspaces: [] }), null);
 });
 
-test('transformUpstreamDesktopSettingsModal injects Mesh, Server Management, and Migration panels together', () => {
+test('legacy Server Management UI and embedded 8443 desktop server stay removed in favor of Mesh + Data Migration', () => {
   const modalPath = path.resolve(
     import.meta.dirname,
     '../../../../packages/components/src/components/settings/desktop-settings-modal.tsx'
@@ -1202,49 +1137,41 @@ test('transformUpstreamDesktopSettingsModal injects Mesh, Server Management, and
   const upstreamSource = fs.readFileSync(modalPath, 'utf8');
   const transformed = transformUpstreamDesktopSettingsModal(
     upstreamSource,
-    '/virtual/selfhost-server-setting.tsx',
-    '/virtual/selfhost-migration-setting.tsx',
-    '/virtual/selfhost-mesh-setting.tsx'
+    '/virtual/selfhost-mesh-setting.tsx',
+    '/virtual/selfhost-migration-setting.tsx'
   );
 
-  assert.ok(transformed.includes('LodyNestServerSettingsComponent'));
+  assert.equal(transformed.includes('LodyNestServerSettingsComponent'), false);
   assert.ok(transformed.includes('LodyNestMeshSettingsComponent'));
   assert.ok(transformed.includes('LodyNestMigrationSettingsComponent'));
-  assert.ok(transformed.includes(`=== "${LODYNEST_SERVER_TAB_ID}"`));
   assert.ok(transformed.includes(`=== "${LODYNEST_MESH_TAB_ID}"`));
   assert.ok(transformed.includes(`=== "${LODYNEST_MIGRATION_TAB_ID}"`));
 
   // Idempotent on second pass
   const second = transformUpstreamDesktopSettingsModal(
     transformed,
-    '/virtual/selfhost-server-setting.tsx',
-    '/virtual/selfhost-migration-setting.tsx',
-    '/virtual/selfhost-mesh-setting.tsx'
+    '/virtual/selfhost-mesh-setting.tsx',
+    '/virtual/selfhost-migration-setting.tsx'
   );
   assert.equal(second, transformed);
 
-  // Classic Server Management panel remains intact for Cloud Mode & Built-in Server users
+  // Legacy Server Management page & desktop 8443 embedded host manager are removed
   const serverSettingPath = path.resolve(
     import.meta.dirname,
     '../../web/src/selfhost-server-setting.tsx'
   );
-  assert.equal(fs.existsSync(serverSettingPath), true);
+  const embeddedServerPath = path.resolve(import.meta.dirname, '../src/embedded-server.ts');
+  assert.equal(fs.existsSync(serverSettingPath), false);
+  assert.equal(fs.existsSync(embeddedServerPath), false);
 
-  // insertLodyNestSettingsTabs inserts mesh, server, and migration right after preferences
+  // insertLodyNestSettingsTabs inserts mesh and migration right after preferences
   const ordered = insertLodyNestSettingsTabs(
     [{ id: 'account' }, { id: 'preferences' }, { id: 'about' }],
-    [{ id: LODYNEST_MESH_TAB_ID }, { id: LODYNEST_SERVER_TAB_ID }, { id: LODYNEST_MIGRATION_TAB_ID }]
+    [{ id: LODYNEST_MESH_TAB_ID }, { id: LODYNEST_MIGRATION_TAB_ID }]
   );
   assert.deepEqual(
     ordered.map((t) => t.id),
-    [
-      'account',
-      'preferences',
-      LODYNEST_MESH_TAB_ID,
-      LODYNEST_SERVER_TAB_ID,
-      LODYNEST_MIGRATION_TAB_ID,
-      'about',
-    ]
+    ['account', 'preferences', LODYNEST_MESH_TAB_ID, LODYNEST_MIGRATION_TAB_ID, 'about']
   );
 });
 

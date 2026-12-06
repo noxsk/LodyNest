@@ -27,7 +27,6 @@ import type {
   MachinePairingCloudProvisionConfig,
   MachinePairingDialogProps,
 } from '@lody-upstream/components/chat/machine-pairing-dialog';
-import { getDesktopBridge, type DesktopConnectionState } from './desktop-bridge';
 import { ensureLodyNestI18nOverlay } from './lodynest-i18n';
 import {
   LODYNEST_SERVER_QUICKSTART_COMMAND,
@@ -223,25 +222,8 @@ function LocalInterconnectGuideDialog({
 }) {
   ensureLodyNestI18nOverlay();
   const { t } = useTranslation();
-  const desktopBridge = getDesktopBridge();
   const setSettingsOpen = useSetAtom(settingsDialogOpenAtom);
   const setSettingsActiveTab = useSetAtom(settingsActiveTabAtom);
-  const [connState, setConnState] = useState<DesktopConnectionState | null>(null);
-  const [switchingId, setSwitchingId] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!open || !desktopBridge) return;
-    let cancelled = false;
-    void desktopBridge
-      .getState()
-      .then((next) => {
-        if (!cancelled) setConnState(next);
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [desktopBridge, open]);
 
   const openLodyNestSettingsTab = (tabId: string) => {
     onOpenChange(false);
@@ -258,19 +240,6 @@ function LocalInterconnectGuideDialog({
     }
   };
 
-  const handleSwitchProfile = async (profileId: string) => {
-    if (!desktopBridge) return;
-    setSwitchingId(profileId);
-    try {
-      await desktopBridge.switchMode({ mode: 'cloud', profileId });
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
-      setSwitchingId(null);
-    }
-  };
-
-  const savedProfiles = connState?.profiles ?? [];
-
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Content width="38rem">
@@ -282,48 +251,10 @@ function LocalInterconnectGuideDialog({
             <Dialog.Description>
               {t(
                 'pairing.local.description',
-                'You are in Local Mode. Turn on Mesh Network to connect other computers and servers directly, or switch to a self-hosted LodyNest server.'
+                'You are in Local Mode. Turn on Mesh Network to connect your other computers and remote Linux servers directly.'
               )}
             </Dialog.Description>
           </Dialog.Header>
-
-          {savedProfiles.length > 0 ? (
-            <div {...stylex.props(styles.card)}>
-              <div {...stylex.props(styles.cardRow)}>
-                <div {...stylex.props(styles.iconBox)}>
-                  <Server {...stylex.props(styles.icon16)} aria-hidden="true" />
-                </div>
-                <div {...stylex.props(styles.cardText)}>
-                  <p {...stylex.props(styles.cardTitle)}>
-                    {t('pairing.local.savedServersTitle', 'Switch to a saved LodyNest server')}
-                  </p>
-                  <p {...stylex.props(styles.cardDesc)}>
-                    {t(
-                      'pairing.local.savedServersDesc',
-                      'You already have a configured LodyNest hub. Switch to it now to pair and manage multiple devices.'
-                    )}
-                  </p>
-                </div>
-              </div>
-              {savedProfiles.map((profile) => (
-                <div key={profile.id} {...stylex.props(styles.savedProfileRow)}>
-                  <div {...stylex.props(styles.savedProfileMeta)}>
-                    <span {...stylex.props(styles.savedProfileName)}>{profile.name}</span>
-                    <span {...stylex.props(styles.monoSmall)}>{profile.publicOrigin}</span>
-                  </div>
-                  <Button
-                    size="small"
-                    variant="secondary"
-                    disabled={switchingId !== null}
-                    onClick={() => void handleSwitchProfile(profile.id)}
-                  >
-                    {switchingId === profile.id ? <Spinner size="small" /> : null}
-                    {t('pairing.local.switchNow', 'Switch & connect')}
-                  </Button>
-                </div>
-              ))}
-            </div>
-          ) : null}
 
           <div {...stylex.props(styles.card)}>
             <div {...stylex.props(styles.cardRow)}>
@@ -408,7 +339,7 @@ function LocalInterconnectGuideDialog({
             <p {...stylex.props(styles.cardDesc)}>
               {t(
                 'pairing.local.selfHostFootnote',
-                'Once running, connect via `lodynest cloud connect <uri>` or switch from the Server menu.'
+                'Or open Settings → Mesh Network to pair computers and servers directly.'
               )}
             </p>
           </div>
