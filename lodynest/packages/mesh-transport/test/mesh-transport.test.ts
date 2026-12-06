@@ -9,14 +9,19 @@ import {
 } from '../../mesh-core/src/index.ts';
 import { generatePrivateRootCa, generateServerLeafCert } from '../../pki/src/index.ts';
 import {
+  classifyRemoteIpScope,
   decodeMdnsPairingPacket,
+  DEFAULT_MESH_CONNECTION_ADDRESSES,
   dialDirectPeer,
   encodeMdnsPairingPacket,
+  isInboundConnectionAllowed,
   isSafePublicProbeTarget,
   MeshDirectPeerServer,
   MeshPeerRouter,
   MeshRelayClient,
   MeshRelayServer,
+  resolveMeshConnectionPlan,
+  validateMeshConnectionAddressConfig,
   type MeshFrameLink,
 } from '../src/index.ts';
 
@@ -309,4 +314,215 @@ test('mDNS LAN pairing packet encodes and decodes cleanly with zero private fiel
 
   const goodbye = encodeMdnsPairingPacket(decoded.ad, 0);
   assert.equal(decodeMdnsPairingPacket(goodbye)?.ttl, 0);
+});
+
+test('Mesh connection address policy defaults to LAN-only, validates Tailscale/Public inputs, and enforces inbound scope filtering', () => {
+  assert.deepEqual(DEFAULT_MESH_CONNECTION_ADDRESSES, {
+    allowLan: true,
+    allowTailscale: false,
+    allowPublic: false,
+  });
+
+  // Remote IP scope classification (IPv4, IPv6, IPv4-mapped IPv6)
+  assert.equal(classifyRemoteIpScope('127.0.0.1'), 'loopback');
+  assert.equal(classifyRemoteIpScope('::1'), 'loopback');
+  assert.equal(classifyRemoteIpScope('::ffff:127.0.0.1'), 'loopback');
+  assert.equal(classifyRemoteIpScope('192.168.1.42'), 'lan');
+  assert.equal(classifyRemoteIpScope('10.20.30.40'), 'lan');
+  assert.equal(classifyRemoteIpScope('172.16.5.1'), 'lan');
+  assert.equal(classifyRemoteIpScope('::ffff:192.168.1.42'), 'lan');
+  assert.equal(classifyRemoteIpScope('fe80::1%en0'), 'lan');
+  assert.equal(classifyRemoteIpScope('fd12:3456:789a::1'), 'lan');
+  assert.equal(classifyRemoteIpScope('100.64.0.5'), 'tailscale');
+  assert.equal(classifyRemoteIpScope('100.127.255.254'), 'tailscale');
+  assert.equal(classifyRemoteIpScope('::ffff:100.100.10.2'), 'tailscale');
+  assert.equal(classifyRemoteIpScope('fd7a:115c:a1e0::42'), 'tailscale');
+  assert.equal(classifyRemoteIpScope('203.0.113.10'), 'public');
+  assert.equal(classifyRemoteIpScope('::ffff:203.0.113.10'), 'public');
+  assert.equal(classifyRemoteIpScope('2001:4860:4860::8888'), 'public');
+  assert.equal(classifyRemoteIpScope('169.254.169.254'), 'unknown');
+
+  // Validation enforces explicit device IP/domain for Tailscale and Public
+  assert.throws(
+    () => validateMeshConnectionAddressConfig({ allowLan: true, allowTailscale: true }, 8787),
+    /Tailscale/
+  );
+  assert.throws(
+    () =>
+      validateMeshConnectionAddressConfig(
+        { allowLan: true, allowTailscale: true, tailscaleAddress: '192.168.1.10' },
+        8787
+      ),
+    /Invalid Tailscale address/
+  );
+  assert.throws(
+    () =>
+      validateMeshConnectionAddressConfig(
+        { allowLan: true, allowTailscale: true, tailscaleAddress: '203.0.113.10' },
+        8787
+      ),
+    /Invalid Tailscale address/
+  );
+  assert.throws(
+    () => validateMeshConnectionAddressConfig({ allowLan: true, allowPublic: true }, 8787),
+    /Public/
+  );
+  for (const badPublic of [
+    '192.168.1.10',
+    '100.64.1.2',
+    '127.0.0.1',
+    '169.254.169.254',
+    'box.ts.net',
+    'mac.local',
+  ]) {
+    assert.throws(
+      () =>
+        validateMeshConnectionAddressConfig(
+          { allowLan: true, allowPublic: true, publicAddress: badPublic },
+          8787
+        ),
+      /Invalid Public address/,
+      `Expected publicAddress "${badPublic}" to be rejected`
+    );
+  }
+  assert.throws(
+    () =>
+      validateMeshConnectionAddressConfig(
+        { allowLan: false, allowTailscale: false, allowPublic: false },
+        8787
+      ),
+    /At least one connection scope/
+  );
+
+  const validAll = validateMeshConnectionAddressConfig(
+    {
+      allowLan: true,
+      lanAddress: '192.168.1.10',
+      allowTailscale: true,
+      tailscaleAddress: 'my-mac.tail123.ts.net',
+      allowPublic: true,
+      publicAddress: 'mesh.example.com:9443',
+    },
+    8787
+  );
+  assert.equal(validAll.allowTailscale, true);
+  assert.equal(validAll.allowPublic, true);
+
+  // Inbound access control enforcement (remoteAddress + reverse-proxy Host check)
+  const lanOnly = DEFAULT_MESH_CONNECTION_ADDRESSES;
+  assert.equal(
+    isInboundConnectionAllowed({
+      remoteAddress: '127.0.0.1',
+      requestHost: '127.0.0.1:8787',
+      config: lanOnly,
+    }).allowed,
+    true
+  );
+  assert.equal(
+    isInboundConnectionAllowed({
+      remoteAddress: '192.168.1.25',
+      requestHost: '192.168.1.10:8787',
+      config: lanOnly,
+    }).allowed,
+    true
+  );
+  assert.equal(
+    isInboundConnectionAllowed({
+      remoteAddress: '100.64.1.20',
+      requestHost: '100.64.1.10:8787',
+      config: lanOnly,
+    }).allowed,
+    false
+  );
+  assert.equal(
+    isInboundConnectionAllowed({
+      remoteAddress: '203.0.113.50',
+      requestHost: '203.0.113.10:8787',
+      config: lanOnly,
+    }).allowed,
+    false
+  );
+  // Reverse proxy from 127.0.0.1 with public/tailscale Host MUST be blocked when disabled
+  assert.equal(
+    isInboundConnectionAllowed({
+      remoteAddress: '127.0.0.1',
+      requestHost: 'mesh.example.com:8787',
+      config: lanOnly,
+    }).allowed,
+    false
+  );
+  assert.equal(
+    isInboundConnectionAllowed({
+      remoteAddress: '127.0.0.1',
+      requestHost: 'my-mac.tail123.ts.net:8787',
+      config: lanOnly,
+    }).allowed,
+    false
+  );
+
+  const withTs = validateMeshConnectionAddressConfig(
+    { allowLan: true, allowTailscale: true, tailscaleAddress: '100.64.1.10' },
+    8787
+  );
+  assert.equal(
+    isInboundConnectionAllowed({
+      remoteAddress: '100.64.1.99',
+      requestHost: '100.64.1.10:8787',
+      config: withTs,
+    }).allowed,
+    true
+  );
+  assert.equal(
+    isInboundConnectionAllowed({
+      remoteAddress: '203.0.113.50',
+      requestHost: 'mesh.example.com:8787',
+      config: withTs,
+    }).allowed,
+    false
+  );
+
+  const withPublic = validateMeshConnectionAddressConfig(
+    { allowLan: true, allowPublic: true, publicAddress: 'mesh.example.com' },
+    8787
+  );
+  assert.equal(
+    isInboundConnectionAllowed({
+      remoteAddress: '203.0.113.50',
+      requestHost: 'mesh.example.com:8787',
+      config: withPublic,
+    }).allowed,
+    true
+  );
+  assert.equal(
+    isInboundConnectionAllowed({
+      remoteAddress: '100.64.1.99',
+      requestHost: '100.64.1.10:8787',
+      config: withPublic,
+    }).allowed,
+    false
+  );
+
+  // Connection plan omits non-RFC1918 IPs from LAN discovery and populates TLS SANs
+  const lanPlan = resolveMeshConnectionPlan({
+    config: lanOnly,
+    listenPort: 8787,
+    discoveredLanIpv4s: ['192.168.1.10', '203.0.113.99', '100.64.5.5'],
+  });
+  assert.deepEqual(lanPlan.origins, ['https://192.168.1.10:8787']);
+  assert.equal(lanPlan.sanIps.includes('203.0.113.99'), false);
+  assert.equal(lanPlan.sanIps.includes('100.64.5.5'), false);
+
+  const fullPlan = resolveMeshConnectionPlan({
+    config: validAll,
+    listenPort: 8787,
+    discoveredLanIpv4s: ['192.168.1.99'],
+  });
+  assert.deepEqual(fullPlan.origins, [
+    'https://192.168.1.10:8787',
+    'https://my-mac.tail123.ts.net:8787',
+    'https://mesh.example.com:9443',
+  ]);
+  assert.ok(fullPlan.sanIps.includes('192.168.1.10'));
+  assert.ok(fullPlan.sanDns.includes('my-mac.tail123.ts.net'));
+  assert.ok(fullPlan.sanDns.includes('mesh.example.com'));
 });

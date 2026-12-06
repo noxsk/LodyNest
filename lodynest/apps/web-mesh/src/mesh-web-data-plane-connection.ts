@@ -1,0 +1,44 @@
+/**
+ * Data Plane v7 transport adapter aliased over
+ * `packages/components/src/providers/local-loro-data-plane-connection.ts`
+ * strictly for `@lodynest/web-mesh`.
+ */
+import type { LocalLoroDataPlaneConnection } from '@lody/shared/local-loro-transport';
+import { getIpcServices, onIpcEvent, sendIpc } from '@/lib/electron-ipc-client';
+
+export function createLocalLoroDataPlaneConnection(): {
+  connection: LocalLoroDataPlaneConnection;
+  dispose: () => void;
+} | null {
+  const ipc = getIpcServices();
+  if (!ipc) return null;
+
+  let connected = false;
+  const statusListeners = new Set<(connected: boolean) => void>();
+  const setConnected = (next: boolean) => {
+    if (connected === next) return;
+    connected = next;
+    for (const listener of statusListeners) listener(next);
+  };
+
+  sendIpc('loro.subscribe', null);
+  const unsubscribeStatus = onIpcEvent('loro.status', setConnected);
+  void ipc.loro.isConnected().then(setConnected).catch(() => {});
+
+  return {
+    connection: {
+      send: (message) => sendIpc('loro.send', message),
+      onMessage: (listener) => onIpcEvent('loro.event', listener),
+      onStatusChange: (listener) => {
+        statusListeners.add(listener);
+        listener(connected);
+        return () => statusListeners.delete(listener);
+      },
+      isConnected: () => connected,
+    },
+    dispose: () => {
+      unsubscribeStatus();
+      statusListeners.clear();
+    },
+  };
+}

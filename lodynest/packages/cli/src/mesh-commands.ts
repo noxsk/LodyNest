@@ -13,8 +13,10 @@ import {
   LodyNestMeshNode,
   resolveDefaultMeshDataDir,
   UpstreamLocalCliIpcAdapter,
+  type MeshConnectionAddressConfig,
 } from '../../mesh-daemon/src/index.ts';
 import { resolveLocalModePaths } from './profiles.ts';
+import { resolveDefaultWebMeshDistDir } from './main.ts';
 
 const BOOLEAN_FLAGS = new Set([
   'json',
@@ -26,7 +28,15 @@ const BOOLEAN_FLAGS = new Set([
   'wait',
   'resume',
   'no-mdns',
+  'no-lan',
+  'allow-lan',
+  'auto-lan',
+  'no-tailscale',
+  'no-public',
   'password-stdin',
+  'passkey-only',
+  'off',
+  'keep-enabled',
   'help',
 ]);
 
@@ -134,19 +144,42 @@ function createCliMeshNode(flags: Record<string, string | boolean>): {
   const dataDir = resolveDefaultMeshDataDir(getStringFlag(flags, 'data-dir'));
   const localPaths = resolveLocalModePaths();
   const adapter = new UpstreamLocalCliIpcAdapter({ localDataDir: localPaths.dataDir });
+  const webDistDir = resolveDefaultWebMeshDistDir({
+    explicitDir: getStringFlag(flags, 'web-dist'),
+  });
   const node = new LodyNestMeshNode({
     dataDir,
     localHostAdapter: adapter,
     deviceName: getStringFlag(flags, 'device-name') ?? os.hostname(),
+    webDistDir,
   });
   return { node, adapter };
 }
 
+function printMeshWebHelp(): void {
+  console.log(`Usage:
+  lodynest mesh web status [--data-dir <dir>] [--json]
+  lodynest mesh web enable [--password <pw> | --password-stdin] [--passkey-only] [--rp-id <host>] [--rp-name <name>] [--data-dir <dir>] [--json]
+  lodynest mesh web disable [--data-dir <dir>] [--json]
+  lodynest mesh web set-password [--password <pw> | --password-stdin] [--data-dir <dir>] [--json]
+  lodynest mesh web passkey enroll-link [--rp-id <host>] [--label <label>] [--passkey-only] [--ttl-sec 300] [--data-dir <dir>] [--json]
+  lodynest mesh web passkey list [--data-dir <dir>] [--json]
+  lodynest mesh web passkey revoke <credentialId> [--data-dir <dir>] [--json]
+  lodynest mesh web passkey require [--off [--password <pw> | --password-stdin]] [--data-dir <dir>] [--json]
+  lodynest mesh web auth reset [--password <pw> | --password-stdin] [--keep-enabled] [--data-dir <dir>] [--json]
+  lodynest mesh web sessions [--data-dir <dir>] [--json]
+  lodynest mesh web revoke-sessions [--id <sessionId>] [--data-dir <dir>] [--json]
+  lodynest mesh web cert set --cert <path> --key <path> [--data-dir <dir>] [--json]
+  lodynest mesh web cert reset [--data-dir <dir>] [--json]`);
+}
+
 function printMeshHelp(): void {
   console.log(`Usage:
-  lodynest mesh create [--mode personal|team] [--port ${MESH_DEFAULT_PORT}] [--name <label>] [--email <email>] [--password <pw> | --password-stdin] [--data-dir <dir>] [--json]
+  lodynest mesh create [--mode personal|team] [--port ${MESH_DEFAULT_PORT}] [--name <label>] [--lan-address <ip|host>] [--no-lan] [--tailscale <ip|domain>] [--public <domain|ip>] [--email <email>] [--password <pw> | --password-stdin] [--data-dir <dir>] [--json]
   lodynest mesh status [--data-dir <dir>] [--json]
-  lodynest mesh start [--role primary|standby|recovery-readonly] [--listen-host 0.0.0.0] [--data-dir <dir>]
+  lodynest mesh address [--lan-address <ip|host> | --auto-lan] [--allow-lan | --no-lan] [--tailscale <ip|domain> | --no-tailscale] [--public <domain|ip> | --no-public] [--data-dir <dir>] [--json]
+  lodynest mesh start [--role primary|standby|recovery-readonly] [--listen-host 0.0.0.0] [--web-dist <dir>] [--data-dir <dir>]
+  lodynest mesh web <status|enable|disable|set-password|passkey|auth|sessions|revoke-sessions|cert> ...
   lodynest mesh upgrade-team --email <email> [--password <pw> | --password-stdin] [--name <display>] [--data-dir <dir>] [--json]
   lodynest mesh pair [--lan-code] [--ttl-sec 300] [--wait] [--data-dir <dir>] [--json]
   lodynest mesh approve <lookupId> --secret <pairSecret> [--data-dir <dir>] [--json]
@@ -159,6 +192,60 @@ function printMeshHelp(): void {
   lodynest mesh grants [--data-dir <dir>] [--json]
   lodynest mesh revoke-grant <grantId> [--data-dir <dir>] [--json]
   lodynest mesh migrate-execution <workspaceId> <sessionId> --to <deviceId> [--data-dir <dir>] [--json]`);
+}
+
+function buildConnectionAddressPatchFromFlags(
+  flags: Record<string, string | boolean>,
+  base?: MeshConnectionAddressConfig
+): { hasPatch: boolean; next: Partial<MeshConnectionAddressConfig> } {
+  const next: Partial<MeshConnectionAddressConfig> = base ? { ...base } : { allowLan: true, allowTailscale: false, allowPublic: false };
+  let hasPatch = false;
+
+  const lanAddr = getStringFlag(flags, 'lan-address');
+  if (lanAddr !== undefined) {
+    next.allowLan = true;
+    next.lanAddress = lanAddr;
+    hasPatch = true;
+  }
+  if (flags['auto-lan'] === true) {
+    next.allowLan = true;
+    delete next.lanAddress;
+    hasPatch = true;
+  }
+  if (flags['allow-lan'] === true) {
+    next.allowLan = true;
+    hasPatch = true;
+  }
+  if (flags['no-lan'] === true) {
+    next.allowLan = false;
+    hasPatch = true;
+  }
+
+  const tsAddr = getStringFlag(flags, 'tailscale');
+  if (tsAddr !== undefined) {
+    next.allowTailscale = true;
+    next.tailscaleAddress = tsAddr;
+    hasPatch = true;
+  }
+  if (flags['no-tailscale'] === true) {
+    next.allowTailscale = false;
+    delete next.tailscaleAddress;
+    hasPatch = true;
+  }
+
+  const pubAddr = getStringFlag(flags, 'public');
+  if (pubAddr !== undefined) {
+    next.allowPublic = true;
+    next.publicAddress = pubAddr;
+    hasPatch = true;
+  }
+  if (flags['no-public'] === true) {
+    next.allowPublic = false;
+    delete next.publicAddress;
+    hasPatch = true;
+  }
+
+  return { hasPatch, next };
 }
 
 function printTeamHelp(): void {
@@ -195,6 +282,283 @@ export async function handleMeshCommand(args: readonly string[]): Promise<void> 
       console.log(`Center role/port : ${snap.centerRole ?? 'peer-only'} / ${snap.listenPort ?? '-'}`);
       console.log(`Control term/seq : term=${snap.controlTerm} seq=${snap.latestSeq}`);
       console.log(`Counts           : accounts=${snap.accountsCount} devices=${snap.devicesCount} grants=${snap.grantsCount}`);
+      const scopes = [
+        snap.connectionAddresses.allowLan ? 'lan' : null,
+        snap.connectionAddresses.allowTailscale && snap.connectionAddresses.tailscaleAddress ? 'tailscale' : null,
+        snap.connectionAddresses.allowPublic && snap.connectionAddresses.publicAddress ? 'public' : null,
+      ].filter(Boolean);
+      console.log(`Inbound scopes   : ${scopes.join(', ') || 'lan'}`);
+      console.log(
+        `Endpoints        : ${snap.resolvedEndpoints.map((e) => `${e.origin} (${e.kind})`).join(', ') || '-'}`
+      );
+      console.log(
+        `LodyNest Web     : ${snap.webEnabled ? `enabled (mode=${snap.webAuthMode}, passkeys=${snap.webPasskeyCount}, sessions=${snap.webActiveSessionCount})` : 'disabled (default)'}`
+      );
+      if (snap.webEnabled && snap.webUrls.length > 0) {
+        console.log(`Web URLs         : ${snap.webUrls.join(', ')}`);
+      }
+      return;
+    }
+
+    if (sub === 'web') {
+      const webSub = positionals[0];
+      if (!webSub || webSub === 'help' || flags.help === true) {
+        printMeshWebHelp();
+        return;
+      }
+
+      if (webSub === 'status') {
+        const web = node.getWebAdminSnapshot();
+        if (json) {
+          console.log(JSON.stringify(web, null, 2));
+          return;
+        }
+        console.log(`LodyNest Web : ${web.enabled ? 'enabled' : 'disabled (default)'}`);
+        console.log(`Auth mode    : ${web.authMode} (password=${web.hasPassword ? 'set' : 'none'})`);
+        console.log(`Passkeys     : ${web.passkeys.length} (rpId=${web.passkeyRpId ?? 'auto-from-host'})`);
+        console.log(`Sessions     : ${web.activeSessions.length} active`);
+        console.log(
+          `TLS cert     : ${web.customTlsCertPath ? `custom (${web.customTlsCertPath})` : 'self-signed Private Root CA'}`
+        );
+        if (web.enabled && web.urls.length > 0) {
+          console.log(`Web URLs     : ${web.urls.join(', ')}`);
+          console.log(`CA Bootstrap : ${web.bootstrapUrl ?? '-'}`);
+        }
+        return;
+      }
+
+      if (webSub === 'enable') {
+        const res = await node.enableWeb({
+          password: resolvePasswordFlag(flags),
+          passkeyOnly: flags['passkey-only'] === true,
+          rpId: getStringFlag(flags, 'rp-id'),
+          rpName: getStringFlag(flags, 'rp-name'),
+        });
+        if (json) {
+          console.log(JSON.stringify(res, null, 2));
+          return;
+        }
+        console.log(`Enabled LodyNest Web (mode=${res.web.authMode}).`);
+        if (res.web.urls.length > 0) {
+          console.log(`  Web URLs     : ${res.web.urls.join(', ')}`);
+          console.log(`  CA Bootstrap : ${res.web.bootstrapUrl}`);
+        }
+        if (res.enrollUrl) {
+          console.log(`  One-time Passkey Enroll Link (expires in 5m):\n    ${res.enrollUrl}`);
+        }
+        return;
+      }
+
+      if (webSub === 'disable') {
+        const web = node.disableWeb();
+        if (json) {
+          console.log(JSON.stringify(web, null, 2));
+          return;
+        }
+        console.log('Disabled LodyNest Web and revoked all active Web sessions.');
+        return;
+      }
+
+      if (webSub === 'set-password') {
+        const password = resolvePasswordFlag(flags);
+        if (!password) {
+          throw new Error('Missing --password <pw> or --password-stdin');
+        }
+        const web = node.setWebPassword(password);
+        if (json) {
+          console.log(JSON.stringify(web, null, 2));
+          return;
+        }
+        console.log(`Updated LodyNest Web access password (mode=${web.authMode}).`);
+        return;
+      }
+
+      if (webSub === 'passkey') {
+        const pkAction = positionals[1];
+        if (!pkAction || pkAction === 'list') {
+          const web = node.getWebAdminSnapshot();
+          if (json) {
+            console.log(JSON.stringify({ rpId: web.passkeyRpId, authMode: web.authMode, passkeys: web.passkeys }, null, 2));
+            return;
+          }
+          if (web.passkeys.length === 0) {
+            console.log('No WebAuthn Passkeys registered.');
+            return;
+          }
+          for (const p of web.passkeys) {
+            console.log(
+              `- ${p.credentialId} | ${p.label} | rpId=${p.rpId} | alg=${p.coseAlg} | verified=${p.verifiedAssertion} | synced=${p.backedUp}`
+            );
+          }
+          return;
+        }
+        if (pkAction === 'enroll-link') {
+          const ttlSec = parseIntInRange(getStringFlag(flags, 'ttl-sec'), 300, 30, 900, '--ttl-sec');
+          const created = node.createWebPasskeyEnrollLink({
+            rpId: getStringFlag(flags, 'rp-id'),
+            label: getStringFlag(flags, 'label'),
+            activatePasskeyOnly: flags['passkey-only'] === true,
+            ttlMs: ttlSec * 1000,
+          });
+          if (json) {
+            console.log(JSON.stringify(created, null, 2));
+            return;
+          }
+          console.log(`One-time Passkey Enroll Link (valid ${ttlSec}s):\n  ${created.enrollUrl}`);
+          return;
+        }
+        if (pkAction === 'revoke') {
+          const credentialId = positionals[2];
+          if (!credentialId) {
+            throw new Error('Usage: lodynest mesh web passkey revoke <credentialId>');
+          }
+          const web = node.revokeWebPasskey(credentialId);
+          if (json) {
+            console.log(JSON.stringify(web, null, 2));
+            return;
+          }
+          console.log(`Revoked Passkey ${credentialId}. Remaining: ${web.passkeys.length}`);
+          return;
+        }
+        if (pkAction === 'require') {
+          const turnOff = flags.off === true;
+          const web = turnOff
+            ? node.setWebAuthMode('password-and-passkey', { newPassword: resolvePasswordFlag(flags) })
+            : node.setWebAuthMode('passkey-only');
+          if (json) {
+            console.log(JSON.stringify(web, null, 2));
+            return;
+          }
+          console.log(`Updated LodyNest Web auth mode -> ${web.authMode}.`);
+          return;
+        }
+        throw new Error(`Unknown passkey action "${pkAction}". Run "lodynest mesh web --help".`);
+      }
+
+      if (webSub === 'auth') {
+        const authAction = positionals[1];
+        if (authAction !== 'reset') {
+          throw new Error('Usage: lodynest mesh web auth reset [--password <pw> | --password-stdin] [--keep-enabled]');
+        }
+        const web = node.resetWebAuth({
+          newPassword: resolvePasswordFlag(flags),
+          keepEnabled: flags['keep-enabled'] === true,
+        });
+        if (json) {
+          console.log(JSON.stringify(web, null, 2));
+          return;
+        }
+        console.log(
+          `Reset LodyNest Web auth (enabled=${web.enabled}, mode=${web.authMode}; all Passkeys and sessions cleared).`
+        );
+        return;
+      }
+
+      if (webSub === 'sessions') {
+        const web = node.getWebAdminSnapshot();
+        if (json) {
+          console.log(JSON.stringify({ sessions: web.activeSessions }, null, 2));
+          return;
+        }
+        if (web.activeSessions.length === 0) {
+          console.log('No active LodyNest Web sessions.');
+          return;
+        }
+        for (const s of web.activeSessions) {
+          console.log(
+            `- ${s.sessionId} | ${s.authMethod} | ip=${s.remoteIp} | lastSeen=${new Date(s.lastSeenAt).toISOString()} | ua=${s.userAgent.slice(0, 64)}`
+          );
+        }
+        return;
+      }
+
+      if (webSub === 'revoke-sessions') {
+        const sid = getStringFlag(flags, 'id');
+        if (sid) {
+          const web = node.revokeWebSession(sid);
+          if (json) {
+            console.log(JSON.stringify({ ok: true, sessionId: sid, web }, null, 2));
+            return;
+          }
+          console.log(`Revoked Web session ${sid}.`);
+          return;
+        }
+        const res = node.revokeAllWebSessions();
+        if (json) {
+          console.log(JSON.stringify(res, null, 2));
+          return;
+        }
+        console.log(`Revoked ${res.revokedCount} active Web session(s).`);
+        return;
+      }
+
+      if (webSub === 'cert') {
+        const certAction = positionals[1];
+        if (certAction === 'set') {
+          const certPath = getStringFlag(flags, 'cert');
+          const keyPath = getStringFlag(flags, 'key');
+          if (!certPath || !keyPath) {
+            throw new Error('Usage: lodynest mesh web cert set --cert <path> --key <path>');
+          }
+          const web = node.setWebCustomTlsCert({
+            certPath: path.resolve(certPath),
+            keyPath: path.resolve(keyPath),
+          });
+          if (json) {
+            console.log(JSON.stringify(web, null, 2));
+            return;
+          }
+          console.log(`Configured custom TLS certificate (${web.customTlsCertPath}).`);
+          return;
+        }
+        if (certAction === 'reset') {
+          const web = node.setWebCustomTlsCert({ certPath: null, keyPath: null });
+          if (json) {
+            console.log(JSON.stringify(web, null, 2));
+            return;
+          }
+          console.log('Reverted to built-in self-signed Private Root CA certificate.');
+          return;
+        }
+        throw new Error('Usage: lodynest mesh web cert set --cert <path> --key <path> | reset');
+      }
+
+      throw new Error(`Unknown mesh web subcommand "${webSub}". Run "lodynest mesh web --help".`);
+    }
+
+    if (sub === 'address') {
+      const currentSnap = node.getSnapshot();
+      const { hasPatch, next } = buildConnectionAddressPatchFromFlags(
+        flags,
+        currentSnap.connectionAddresses
+      );
+      const snap = hasPatch ? await node.updateConnectionAddresses(next) : currentSnap;
+      if (json) {
+        console.log(
+          JSON.stringify(
+            {
+              connectionAddresses: snap.connectionAddresses,
+              resolvedEndpoints: snap.resolvedEndpoints,
+              centerEndpoints: snap.centerEndpoints,
+            },
+            null,
+            2
+          )
+        );
+        return;
+      }
+      console.log(
+        `LAN       : ${snap.connectionAddresses.allowLan ? 'enabled' : 'disabled'}${snap.connectionAddresses.lanAddress ? ` (${snap.connectionAddresses.lanAddress})` : ' (auto)'}`
+      );
+      console.log(
+        `Tailscale : ${snap.connectionAddresses.allowTailscale ? `enabled (${snap.connectionAddresses.tailscaleAddress})` : 'disabled'}`
+      );
+      console.log(
+        `Public    : ${snap.connectionAddresses.allowPublic ? `enabled (${snap.connectionAddresses.publicAddress})` : 'disabled'}`
+      );
+      console.log(
+        `Endpoints : ${snap.resolvedEndpoints.map((e) => `${e.origin} [${e.kind}]`).join(', ') || '-'}`
+      );
       return;
     }
 
@@ -204,6 +568,7 @@ export async function handleMeshCommand(args: readonly string[]): Promise<void> 
         throw new Error(`Invalid --mode "${modeRaw}". Use "personal" or "team".`);
       }
       const port = parseIntInRange(getStringFlag(flags, 'port'), MESH_DEFAULT_PORT, 0, 65535, '--port');
+      const { hasPatch, next: addrPatch } = buildConnectionAddressPatchFromFlags(flags);
       const snap = await node.createNetwork({
         mode: modeRaw as MeshNetworkMode,
         networkName: getStringFlag(flags, 'name'),
@@ -214,6 +579,7 @@ export async function handleMeshCommand(args: readonly string[]): Promise<void> 
         ownerEmail: getStringFlag(flags, 'email'),
         ownerPassword: resolvePasswordFlag(flags),
         deviceName: getStringFlag(flags, 'device-name'),
+        ...(hasPatch ? { connectionAddresses: addrPatch } : {}),
       });
       await node.stop();
       if (json) {
@@ -242,8 +608,11 @@ export async function handleMeshCommand(args: readonly string[]): Promise<void> 
         listenHost: getStringFlag(flags, 'listen-host') ?? '0.0.0.0',
       });
       console.log(
-        `LodyNest Mesh running (${snap.networkMode}, role=${snap.centerRole ?? 'peer'}, port=${snap.listenPort ?? 'outbound-only'})`
+        `LodyNest Mesh running (${snap.networkMode}, role=${snap.centerRole ?? 'peer'}, port=${snap.listenPort ?? 'outbound-only'}, web=${snap.webEnabled ? `enabled/${snap.webAuthMode}` : 'disabled'})`
       );
+      if (snap.webEnabled && snap.webUrls.length > 0) {
+        console.log(`  LodyNest Web : ${snap.webUrls.join(', ')}`);
+      }
       await new Promise<void>((resolve) => {
         const shutdown = () => {
           void node.stop().finally(() => resolve());

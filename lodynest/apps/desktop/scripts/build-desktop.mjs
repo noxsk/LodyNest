@@ -410,6 +410,7 @@ const skipLocalEngine = hasFlag('--skip-local-engine');
 const outDir = path.resolve(getArgValue('--out-dir') ?? path.join(desktopDir, 'dist-packages'));
 const stageDir = path.resolve(getArgValue('--stage-dir') ?? path.join(desktopDir, 'dist-stage'));
 const explicitWebDist = getArgValue('--web-dist');
+const explicitWebMeshDist = getArgValue('--web-mesh-dist');
 const explicitLocalCliDist = getArgValue('--local-cli-dist');
 const explicitCloudCliDist = getArgValue('--cloud-cli-dist');
 const explicitConvexBundle = getArgValue('--convex-bundle');
@@ -420,6 +421,18 @@ const webDistCandidates = [
   path.join(lodyNestRoot, 'apps/web/dist'),
 ].filter(Boolean);
 const webDistDir = webDistCandidates.find((dir) => fs.existsSync(path.join(dir, 'index.html')));
+
+const webMeshDistCandidates = [
+  explicitWebMeshDist ? path.resolve(explicitWebMeshDist) : undefined,
+  process.env.LODYNEST_WEB_MESH_DIST_DIR?.trim()
+    ? path.resolve(process.env.LODYNEST_WEB_MESH_DIST_DIR.trim())
+    : undefined,
+  path.join(lodyNestRoot, 'web-mesh-dist'),
+  path.join(lodyNestRoot, 'apps/web-mesh/dist'),
+].filter(Boolean);
+const webMeshDistDir = webMeshDistCandidates.find((dir) =>
+  fs.existsSync(path.join(dir, 'index.html'))
+);
 
 const convexBundleCandidates = [
   explicitConvexBundle ? path.resolve(explicitConvexBundle) : undefined,
@@ -443,6 +456,7 @@ fs.mkdirSync(path.join(stageDir, 'out/renderer'), { recursive: true });
 fs.mkdirSync(path.join(stageDir, 'resources'), { recursive: true });
 fs.mkdirSync(path.join(stageDir, 'build'), { recursive: true });
 fs.mkdirSync(path.join(stageDir, 'web-dist'), { recursive: true });
+fs.mkdirSync(path.join(stageDir, 'web-mesh-dist'), { recursive: true });
 fs.mkdirSync(path.join(stageDir, 'server'), { recursive: true });
 
 const esbuild = loadEsbuild();
@@ -496,6 +510,13 @@ if (webDistDir) {
   fs.cpSync(webDistDir, path.join(stageDir, 'web-dist'), { recursive: true });
 } else {
   console.warn('[build:desktop] Warning: web-dist not found; packaging desktop shell without embedded Web SPA.');
+}
+
+if (webMeshDistDir) {
+  console.log(`[build:desktop] Embedding LodyNest Web Mesh SPA from ${webMeshDistDir}`);
+  fs.cpSync(webMeshDistDir, path.join(stageDir, 'web-mesh-dist'), { recursive: true });
+} else {
+  console.warn('[build:desktop] Warning: web-mesh-dist not found; Mesh Web will serve Login Gate until web-mesh-dist is built.');
 }
 
 if (convexBundlePath && fs.existsSync(convexBundlePath)) {

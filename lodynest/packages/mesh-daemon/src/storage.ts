@@ -85,6 +85,60 @@ export interface TeamAuditEntry {
   createdAt: number;
 }
 
+export type WebAuthMode = 'password' | 'password-and-passkey' | 'passkey-only';
+
+export interface WebAuthConfigRow {
+  enabled: boolean;
+  authMode: WebAuthMode;
+  passwordHash: string | null;
+  passkeyRpId: string | null;
+  passkeyRpName: string | null;
+  sessionMaxAgeSeconds: number;
+  sessionIdleTimeoutSeconds: number;
+  customTlsCertPath: string | null;
+  customTlsKeyPath: string | null;
+  updatedAt: number;
+}
+
+export interface WebPasskeyRow {
+  credentialId: string;
+  rpId: string;
+  publicKeyCose: string;
+  coseAlg: number;
+  signCount: number;
+  label: string;
+  transports: string[];
+  backedUp: boolean;
+  verifiedAssertion: boolean;
+  createdAt: number;
+  lastUsedAt: number | null;
+  revokedAt: number | null;
+}
+
+export interface WebSessionRow {
+  sessionId: string;
+  tokenHash: string;
+  authMethod: 'password' | 'passkey';
+  credentialId: string | null;
+  userAgent: string;
+  remoteIp: string;
+  createdAt: number;
+  lastSeenAt: number;
+  expiresAt: number;
+  revokedAt: number | null;
+}
+
+export interface WebEnrollTokenRow {
+  tokenHash: string;
+  purpose: 'initial_passkey' | 'add_passkey';
+  rpId: string | null;
+  label: string | null;
+  activatePasskeyOnly: boolean;
+  expiresAt: number;
+  consumedAt: number | null;
+  createdAt: number;
+}
+
 export function deriveDeterministicTurnId(networkId: string, requestId: string): string {
   return `mturn_${sha256Hex(`lodynest-mesh/turn-id/v1\0${networkId}\0${requestId}`).slice(0, 24)}`;
 }
@@ -133,6 +187,8 @@ export class MeshSqliteStore {
       this.db
         .prepare('DELETE FROM team_pending_approvals WHERE expires_at <= ?')
         .run(nowMs);
+      this.db.prepare('DELETE FROM web_sessions WHERE expires_at <= ?').run(nowMs);
+      this.db.prepare('DELETE FROM web_enroll_tokens WHERE expires_at <= ?').run(nowMs);
       const journalCutoff = nowMs - 7 * 24 * 60 * 60 * 1000;
       this.db
         .prepare("DELETE FROM execution_journal WHERE status IN ('completed', 'rejected') AND updated_at < ?")
@@ -289,6 +345,62 @@ export class MeshSqliteStore {
         device_id TEXT PRIMARY KEY,
         endpoints_json TEXT NOT NULL,
         updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS web_auth_config (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        enabled INTEGER NOT NULL DEFAULT 0,
+        auth_mode TEXT NOT NULL DEFAULT 'password',
+        password_hash TEXT,
+        passkey_rp_id TEXT,
+        passkey_rp_name TEXT,
+        session_max_age_sec INTEGER NOT NULL DEFAULT 604800,
+        session_idle_sec INTEGER NOT NULL DEFAULT 86400,
+        custom_tls_cert_path TEXT,
+        custom_tls_key_path TEXT,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS web_passkeys (
+        credential_id TEXT PRIMARY KEY,
+        rp_id TEXT NOT NULL,
+        public_key_cose TEXT NOT NULL,
+        cose_alg INTEGER NOT NULL,
+        sign_count INTEGER NOT NULL DEFAULT 0,
+        label TEXT NOT NULL,
+        transports_json TEXT NOT NULL DEFAULT '[]',
+        backed_up INTEGER NOT NULL DEFAULT 0,
+        verified_assertion INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        last_used_at INTEGER,
+        revoked_at INTEGER
+      );
+
+      CREATE TABLE IF NOT EXISTS web_sessions (
+        session_id TEXT PRIMARY KEY,
+        token_hash TEXT NOT NULL UNIQUE,
+        auth_method TEXT NOT NULL,
+        credential_id TEXT,
+        user_agent TEXT NOT NULL DEFAULT '',
+        remote_ip TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL,
+        last_seen_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        revoked_at INTEGER
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_web_sessions_active
+        ON web_sessions (revoked_at, expires_at);
+
+      CREATE TABLE IF NOT EXISTS web_enroll_tokens (
+        token_hash TEXT PRIMARY KEY,
+        purpose TEXT NOT NULL,
+        rp_id TEXT,
+        label TEXT,
+        activate_passkey_only INTEGER NOT NULL DEFAULT 0,
+        expires_at INTEGER NOT NULL,
+        consumed_at INTEGER,
+        created_at INTEGER NOT NULL
       );
     `);
   }
@@ -869,5 +981,349 @@ export class MeshSqliteStore {
     return row
       ? (JSON.parse(row.endpoints_json) as Array<{ kind: 'lan' | 'tailscale' | 'public'; origin: string }>)
       : [];
+  }
+
+  // --- LodyNest Web Auth, Passkey & Sessions ---
+
+  getWebAuthConfig(): WebAuthConfigRow {
+    const row = this.db
+      .prepare(
+        'SELECT enabled, auth_mode, password_hash, passkey_rp_id, passkey_rp_name, session_max_age_sec, session_idle_sec, custom_tls_cert_path, custom_tls_key_path, updated_at FROM web_auth_config WHERE id = 1'
+      )
+      .get() as
+      | {
+          enabled: number;
+          auth_mode: string;
+          password_hash: string | null;
+          passkey_rp_id: string | null;
+          passkey_rp_name: string | null;
+          session_max_age_sec: number;
+          session_idle_sec: number;
+          custom_tls_cert_path: string | null;
+          custom_tls_key_path: string | null;
+          updated_at: number;
+        }
+      | undefined;
+    if (!row) {
+      return {
+        enabled: false,
+        authMode: 'password',
+        passwordHash: null,
+        passkeyRpId: null,
+        passkeyRpName: null,
+        sessionMaxAgeSeconds: 7 * 24 * 60 * 60,
+        sessionIdleTimeoutSeconds: 24 * 60 * 60,
+        customTlsCertPath: null,
+        customTlsKeyPath: null,
+        updatedAt: 0,
+      };
+    }
+    const authMode: WebAuthMode =
+      row.auth_mode === 'password-and-passkey' || row.auth_mode === 'passkey-only'
+        ? row.auth_mode
+        : 'password';
+    return {
+      enabled: row.enabled === 1,
+      authMode,
+      passwordHash: row.password_hash ?? null,
+      passkeyRpId: row.passkey_rp_id ?? null,
+      passkeyRpName: row.passkey_rp_name ?? null,
+      sessionMaxAgeSeconds: row.session_max_age_sec,
+      sessionIdleTimeoutSeconds: row.session_idle_sec,
+      customTlsCertPath: row.custom_tls_cert_path ?? null,
+      customTlsKeyPath: row.custom_tls_key_path ?? null,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  saveWebAuthConfig(config: WebAuthConfigRow): void {
+    this.db
+      .prepare(
+        `INSERT INTO web_auth_config (
+          id, enabled, auth_mode, password_hash, passkey_rp_id, passkey_rp_name,
+          session_max_age_sec, session_idle_sec, custom_tls_cert_path, custom_tls_key_path, updated_at
+        ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          enabled = excluded.enabled,
+          auth_mode = excluded.auth_mode,
+          password_hash = excluded.password_hash,
+          passkey_rp_id = excluded.passkey_rp_id,
+          passkey_rp_name = excluded.passkey_rp_name,
+          session_max_age_sec = excluded.session_max_age_sec,
+          session_idle_sec = excluded.session_idle_sec,
+          custom_tls_cert_path = excluded.custom_tls_cert_path,
+          custom_tls_key_path = excluded.custom_tls_key_path,
+          updated_at = excluded.updated_at`
+      )
+      .run(
+        config.enabled ? 1 : 0,
+        config.authMode,
+        config.passwordHash,
+        config.passkeyRpId,
+        config.passkeyRpName,
+        config.sessionMaxAgeSeconds,
+        config.sessionIdleTimeoutSeconds,
+        config.customTlsCertPath,
+        config.customTlsKeyPath,
+        config.updatedAt
+      );
+  }
+
+  private mapWebPasskeyRow(r: Record<string, unknown>): WebPasskeyRow {
+    let transports: string[] = [];
+    try {
+      const parsed = JSON.parse(String(r.transports_json ?? '[]'));
+      if (Array.isArray(parsed)) transports = parsed.filter((t): t is string => typeof t === 'string');
+    } catch {
+      transports = [];
+    }
+    return {
+      credentialId: String(r.credential_id),
+      rpId: String(r.rp_id),
+      publicKeyCose: String(r.public_key_cose),
+      coseAlg: Number(r.cose_alg),
+      signCount: Number(r.sign_count),
+      label: String(r.label),
+      transports,
+      backedUp: Number(r.backed_up) === 1,
+      verifiedAssertion: Number(r.verified_assertion) === 1,
+      createdAt: Number(r.created_at),
+      lastUsedAt: r.last_used_at === null || r.last_used_at === undefined ? null : Number(r.last_used_at),
+      revokedAt: r.revoked_at === null || r.revoked_at === undefined ? null : Number(r.revoked_at),
+    };
+  }
+
+  listWebPasskeys(options?: { includeRevoked?: boolean }): WebPasskeyRow[] {
+    const sql = options?.includeRevoked
+      ? 'SELECT * FROM web_passkeys ORDER BY created_at ASC'
+      : 'SELECT * FROM web_passkeys WHERE revoked_at IS NULL ORDER BY created_at ASC';
+    const rows = this.db.prepare(sql).all() as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapWebPasskeyRow(r));
+  }
+
+  getWebPasskey(credentialId: string): WebPasskeyRow | null {
+    const row = this.db
+      .prepare('SELECT * FROM web_passkeys WHERE credential_id = ?')
+      .get(credentialId) as Record<string, unknown> | undefined;
+    return row ? this.mapWebPasskeyRow(row) : null;
+  }
+
+  insertWebPasskey(row: WebPasskeyRow): void {
+    this.db
+      .prepare(
+        `INSERT INTO web_passkeys (
+          credential_id, rp_id, public_key_cose, cose_alg, sign_count, label,
+          transports_json, backed_up, verified_assertion, created_at, last_used_at, revoked_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        row.credentialId,
+        row.rpId,
+        row.publicKeyCose,
+        row.coseAlg,
+        row.signCount,
+        row.label,
+        JSON.stringify(row.transports),
+        row.backedUp ? 1 : 0,
+        row.verifiedAssertion ? 1 : 0,
+        row.createdAt,
+        row.lastUsedAt,
+        row.revokedAt
+      );
+  }
+
+  updateWebPasskeyUsage(
+    credentialId: string,
+    input: { signCount: number; lastUsedAt: number; verifiedAssertion?: boolean; backedUp?: boolean }
+  ): void {
+    this.db
+      .prepare(
+        `UPDATE web_passkeys
+         SET sign_count = ?, last_used_at = ?,
+             verified_assertion = CASE WHEN ? = 1 THEN 1 ELSE verified_assertion END,
+             backed_up = COALESCE(?, backed_up)
+         WHERE credential_id = ?`
+      )
+      .run(
+        input.signCount,
+        input.lastUsedAt,
+        input.verifiedAssertion ? 1 : 0,
+        input.backedUp === undefined ? null : input.backedUp ? 1 : 0,
+        credentialId
+      );
+  }
+
+  revokeWebPasskey(credentialId: string, revokedAt = Date.now()): boolean {
+    const res = this.db
+      .prepare('UPDATE web_passkeys SET revoked_at = ? WHERE credential_id = ? AND revoked_at IS NULL')
+      .run(revokedAt, credentialId);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  revokeAllWebPasskeys(revokedAt = Date.now()): number {
+    const res = this.db
+      .prepare('UPDATE web_passkeys SET revoked_at = ? WHERE revoked_at IS NULL')
+      .run(revokedAt);
+    return Number(res.changes ?? 0);
+  }
+
+  private mapWebSessionRow(r: Record<string, unknown>): WebSessionRow {
+    return {
+      sessionId: String(r.session_id),
+      tokenHash: String(r.token_hash),
+      authMethod: r.auth_method === 'passkey' ? 'passkey' : 'password',
+      credentialId: r.credential_id ? String(r.credential_id) : null,
+      userAgent: String(r.user_agent ?? ''),
+      remoteIp: String(r.remote_ip ?? ''),
+      createdAt: Number(r.created_at),
+      lastSeenAt: Number(r.last_seen_at),
+      expiresAt: Number(r.expires_at),
+      revokedAt: r.revoked_at === null || r.revoked_at === undefined ? null : Number(r.revoked_at),
+    };
+  }
+
+  createWebSession(input: {
+    sessionId: string;
+    tokenHash: string;
+    authMethod: 'password' | 'passkey';
+    credentialId?: string | null;
+    userAgent?: string;
+    remoteIp?: string;
+    createdAt: number;
+    expiresAt: number;
+  }): WebSessionRow {
+    this.db
+      .prepare(
+        `INSERT INTO web_sessions (
+          session_id, token_hash, auth_method, credential_id, user_agent, remote_ip,
+          created_at, last_seen_at, expires_at, revoked_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`
+      )
+      .run(
+        input.sessionId,
+        input.tokenHash,
+        input.authMethod,
+        input.credentialId ?? null,
+        (input.userAgent ?? '').slice(0, 512),
+        (input.remoteIp ?? '').slice(0, 128),
+        input.createdAt,
+        input.createdAt,
+        input.expiresAt
+      );
+    return {
+      sessionId: input.sessionId,
+      tokenHash: input.tokenHash,
+      authMethod: input.authMethod,
+      credentialId: input.credentialId ?? null,
+      userAgent: (input.userAgent ?? '').slice(0, 512),
+      remoteIp: (input.remoteIp ?? '').slice(0, 128),
+      createdAt: input.createdAt,
+      lastSeenAt: input.createdAt,
+      expiresAt: input.expiresAt,
+      revokedAt: null,
+    };
+  }
+
+  getWebSessionByTokenHash(tokenHash: string): WebSessionRow | null {
+    const row = this.db
+      .prepare('SELECT * FROM web_sessions WHERE token_hash = ?')
+      .get(tokenHash) as Record<string, unknown> | undefined;
+    return row ? this.mapWebSessionRow(row) : null;
+  }
+
+  getWebSessionById(sessionId: string): WebSessionRow | null {
+    const row = this.db
+      .prepare('SELECT * FROM web_sessions WHERE session_id = ?')
+      .get(sessionId) as Record<string, unknown> | undefined;
+    return row ? this.mapWebSessionRow(row) : null;
+  }
+
+  touchWebSession(sessionId: string, lastSeenAt: number): void {
+    this.db
+      .prepare('UPDATE web_sessions SET last_seen_at = ? WHERE session_id = ?')
+      .run(lastSeenAt, sessionId);
+  }
+
+  listActiveWebSessions(nowMs = Date.now()): WebSessionRow[] {
+    const rows = this.db
+      .prepare(
+        'SELECT * FROM web_sessions WHERE revoked_at IS NULL AND expires_at > ? ORDER BY last_seen_at DESC'
+      )
+      .all(nowMs) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapWebSessionRow(r));
+  }
+
+  revokeWebSession(sessionId: string, revokedAt = Date.now()): boolean {
+    const res = this.db
+      .prepare('UPDATE web_sessions SET revoked_at = ? WHERE session_id = ? AND revoked_at IS NULL')
+      .run(revokedAt, sessionId);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  revokeAllWebSessions(revokedAt = Date.now()): string[] {
+    const active = this.db
+      .prepare('SELECT session_id FROM web_sessions WHERE revoked_at IS NULL')
+      .all() as Array<{ session_id: string }>;
+    this.db
+      .prepare('UPDATE web_sessions SET revoked_at = ? WHERE revoked_at IS NULL')
+      .run(revokedAt);
+    return active.map((r) => r.session_id);
+  }
+
+  createWebEnrollToken(row: WebEnrollTokenRow): void {
+    this.db
+      .prepare(
+        `INSERT INTO web_enroll_tokens (
+          token_hash, purpose, rp_id, label, activate_passkey_only, expires_at, consumed_at, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)`
+      )
+      .run(
+        row.tokenHash,
+        row.purpose,
+        row.rpId,
+        row.label,
+        row.activatePasskeyOnly ? 1 : 0,
+        row.expiresAt,
+        row.createdAt
+      );
+  }
+
+  getWebEnrollTokenByHash(tokenHash: string): WebEnrollTokenRow | null {
+    const r = this.db
+      .prepare('SELECT * FROM web_enroll_tokens WHERE token_hash = ?')
+      .get(tokenHash) as Record<string, unknown> | undefined;
+    if (!r) return null;
+    return {
+      tokenHash: String(r.token_hash),
+      purpose: r.purpose === 'initial_passkey' ? 'initial_passkey' : 'add_passkey',
+      rpId: r.rp_id ? String(r.rp_id) : null,
+      label: r.label ? String(r.label) : null,
+      activatePasskeyOnly: Number(r.activate_passkey_only) === 1,
+      expiresAt: Number(r.expires_at),
+      consumedAt: r.consumed_at === null || r.consumed_at === undefined ? null : Number(r.consumed_at),
+      createdAt: Number(r.created_at),
+    };
+  }
+
+  consumeWebEnrollToken(tokenHash: string, nowMs = Date.now()): boolean {
+    const res = this.db
+      .prepare(
+        'UPDATE web_enroll_tokens SET consumed_at = ? WHERE token_hash = ? AND consumed_at IS NULL AND expires_at > ?'
+      )
+      .run(nowMs, tokenHash, nowMs);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  hasActiveWebEnrollToken(nowMs = Date.now()): boolean {
+    const row = this.db
+      .prepare(
+        'SELECT COUNT(*) AS cnt FROM web_enroll_tokens WHERE consumed_at IS NULL AND expires_at > ?'
+      )
+      .get(nowMs) as { cnt: number } | undefined;
+    return (row?.cnt ?? 0) > 0;
+  }
+
+  clearWebEnrollTokens(): void {
+    this.db.prepare('DELETE FROM web_enroll_tokens').run();
   }
 }

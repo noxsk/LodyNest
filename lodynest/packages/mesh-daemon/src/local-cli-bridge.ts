@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import path from 'node:path';
 import {
   authorizeMeshRequest,
@@ -14,6 +15,17 @@ import {
   type VerifiedMeshState,
 } from '../../mesh-core/src/index.ts';
 import type { MeshSqliteStore } from './storage.ts';
+
+export const MESH_DATA_PLANE_FRAME_TOPIC = 'cli/data-plane/frame';
+const DATA_PLANE_MAX_LINE_BYTES = 32 * 1024 * 1024;
+const DATA_PLANE_PING_MS = 15_000;
+const DATA_PLANE_IDLE_TIMEOUT_MS = 45_000;
+
+export interface LocalDataPlaneHandle {
+  send(frame: Record<string, unknown>): void;
+  close(): void;
+  isConnected(): boolean;
+}
 
 export interface LocalWorkspaceDescriptor {
   workspaceId: string;
@@ -61,6 +73,22 @@ export interface LocalCliHostAdapter {
     content: string;
     mimeType: string;
   }>;
+  /** Opens a persistent NDJSON Local Data Plane v7 bridge to the running local CLI daemon. */
+  openDataPlane?(
+    onFrame: (frame: Record<string, unknown>) => void,
+    onStatus?: (connected: boolean) => void
+  ): LocalDataPlaneHandle;
+  /** Forwards a raw `/session-control` request (with optional NDJSON streaming responses). */
+  sendRawSessionControl?(
+    request: Record<string, unknown>,
+    onResponse?: (chunk: Record<string, unknown>) => void
+  ): Promise<Record<string, unknown>>;
+  /** Forwards a raw `/automation-control` request. */
+  sendRawAutomationControl?(request: Record<string, unknown>): Promise<Record<string, unknown>>;
+  /** Forwards a raw `/machine-rpc` request. */
+  sendRawMachineRpc?(request: Record<string, unknown>): Promise<Record<string, unknown>>;
+  /** Forwards a raw `/local-project-control` request. */
+  sendRawLocalProjectControl?(request: Record<string, unknown>): Promise<Record<string, unknown>>;
 }
 
 export interface UpstreamLocalRunFile {
@@ -137,6 +165,104 @@ function unixSocketHttpRequest(input: {
     if (payload !== undefined) req.write(payload);
     req.end();
   });
+}
+
+function unixSocketStreamingHttpRequest(input: {
+  socketPath: string;
+  token?: string;
+  pathname: string;
+  isControlEndpoint?: boolean;
+  body: unknown;
+  onChunk?: (chunk: Record<string, unknown>) => void;
+  timeoutMs?: number;
+}): Promise<{ status: number; body: Record<string, unknown> }> {
+  return new Promise((resolve, reject) => {
+    const payload = JSON.stringify(input.body);
+    const req = http.request(
+      {
+        socketPath: input.socketPath,
+        path: input.pathname,
+        method: 'POST',
+        headers: {
+          ...(input.token ? { [LOCAL_IPC_TOKEN_HEADER]: input.token } : {}),
+          ...(input.isControlEndpoint ? { [LOCAL_CONTROL_HEADER]: '1' } : {}),
+          'Content-Type': 'application/json',
+          'Content-Length': String(Buffer.byteLength(payload)),
+        },
+        timeout: input.timeoutMs ?? 30_000,
+      },
+      (res) => {
+        const contentType = String(res.headers['content-type'] ?? '').toLowerCase();
+        const isNdjson = contentType.includes('application/x-ndjson');
+        let lineBuffer = '';
+        const chunks: Buffer[] = [];
+        let totalBytes = 0;
+        let lastParsed: Record<string, unknown> = { ok: (res.statusCode ?? 0) === 200 };
+
+        res.on('data', (c: Buffer) => {
+          totalBytes += c.length;
+          if (totalBytes > LOCAL_IPC_MAX_RESPONSE_BODY_BYTES) {
+            req.destroy(new Error(`Local IPC response exceeds ${LOCAL_IPC_MAX_RESPONSE_BODY_BYTES} bytes`));
+            return;
+          }
+          if (isNdjson) {
+            lineBuffer += c.toString('utf8');
+            let nl: number;
+            while ((nl = lineBuffer.indexOf('\n')) !== -1) {
+              const line = lineBuffer.slice(0, nl).trim();
+              lineBuffer = lineBuffer.slice(nl + 1);
+              if (!line) continue;
+              try {
+                const parsed = JSON.parse(line) as Record<string, unknown>;
+                lastParsed = parsed;
+                input.onChunk?.(parsed);
+              } catch {
+                // Ignore malformed NDJSON fragment
+              }
+            }
+          } else {
+            chunks.push(c);
+          }
+        });
+        res.on('end', () => {
+          if (isNdjson) {
+            const tail = lineBuffer.trim();
+            if (tail) {
+              try {
+                const parsed = JSON.parse(tail) as Record<string, unknown>;
+                lastParsed = parsed;
+                input.onChunk?.(parsed);
+              } catch {
+                // Ignore tail error
+              }
+            }
+            resolve({ status: res.statusCode ?? 0, body: lastParsed });
+            return;
+          }
+          const text = Buffer.concat(chunks).toString('utf8');
+          let parsed: Record<string, unknown> = {};
+          try {
+            parsed = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+          } catch {
+            parsed = { raw: text };
+          }
+          resolve({ status: res.statusCode ?? 0, body: parsed });
+        });
+      }
+    );
+    req.on('timeout', () => req.destroy(new Error(`Local IPC timeout on ${input.pathname}`)));
+    req.on('error', reject);
+    req.write(payload);
+    req.end();
+  });
+}
+
+function resolveDataPlaneSocketPathFromRunFile(rf: UpstreamLocalRunFile): string {
+  if (rf.dataPlaneSocketPath) return rf.dataPlaneSocketPath;
+  if (rf.socketPath.includes('-probe')) {
+    return rf.socketPath.replace('-probe', '-loro-data-plane');
+  }
+  return path.join(path.dirname(rf.socketPath), 'lody-oss-loro-data-plane.sock');
 }
 
 function validateSafeRelativePreviewPath(relativePath: string): string {
@@ -394,6 +520,242 @@ export class UpstreamLocalCliIpcAdapter implements LocalCliHostAdapter {
     }
     return { cancelled: true };
   }
+
+  openDataPlane(
+    onFrame: (frame: Record<string, unknown>) => void,
+    onStatus?: (connected: boolean) => void
+  ): LocalDataPlaneHandle {
+    let closed = false;
+    let connected = false;
+    let socket: net.Socket | null = null;
+    let redialTimer: ReturnType<typeof setTimeout> | null = null;
+    let pingTimer: ReturnType<typeof setInterval> | null = null;
+    let lastInboundAt = 0;
+    const pendingOutbound: string[] = [];
+
+    const setConnected = (next: boolean) => {
+      if (connected === next) return;
+      connected = next;
+      try {
+        onStatus?.(next);
+      } catch {
+        // Ignore listener errors
+      }
+    };
+
+    const clearTimers = () => {
+      if (redialTimer) {
+        clearTimeout(redialTimer);
+        redialTimer = null;
+      }
+      if (pingTimer) {
+        clearInterval(pingTimer);
+        pingTimer = null;
+      }
+    };
+
+    const scheduleRedial = () => {
+      if (closed || redialTimer) return;
+      redialTimer = setTimeout(() => {
+        redialTimer = null;
+        dial();
+      }, 1_500);
+      redialTimer.unref();
+    };
+
+    const dial = () => {
+      if (closed) return;
+      let rf: UpstreamLocalRunFile;
+      try {
+        rf = this.loadRunFile();
+      } catch {
+        scheduleRedial();
+        return;
+      }
+      const sockPath = resolveDataPlaneSocketPathFromRunFile(rf);
+      const sock = net.createConnection(sockPath);
+      socket = sock;
+      let authenticated = false;
+      let buffer = '';
+
+      sock.on('connect', () => {
+        if (closed) {
+          sock.destroy();
+          return;
+        }
+        lastInboundAt = Date.now();
+        sock.write(`${JSON.stringify({ type: 'authenticate', token: rf.token ?? '' })}\n`);
+      });
+
+      sock.on('data', (chunk: Buffer) => {
+        lastInboundAt = Date.now();
+        buffer += chunk.toString('utf8');
+        if (Buffer.byteLength(buffer, 'utf8') > DATA_PLANE_MAX_LINE_BYTES) {
+          sock.destroy(new Error('Local Data Plane line exceeds frame limit'));
+          return;
+        }
+        let nl: number;
+        while ((nl = buffer.indexOf('\n')) !== -1) {
+          const line = buffer.slice(0, nl).trim();
+          buffer = buffer.slice(nl + 1);
+          if (!line) continue;
+          let msg: Record<string, unknown>;
+          try {
+            msg = JSON.parse(line) as Record<string, unknown>;
+          } catch {
+            continue;
+          }
+          if (!authenticated) {
+            if (msg.type === 'authenticated') {
+              authenticated = true;
+              setConnected(true);
+              while (pendingOutbound.length > 0 && !sock.destroyed) {
+                const nextLine = pendingOutbound.shift()!;
+                sock.write(nextLine);
+              }
+              if (pingTimer) clearInterval(pingTimer);
+              pingTimer = setInterval(() => {
+                if (closed || sock.destroyed) return;
+                if (Date.now() - lastInboundAt > DATA_PLANE_IDLE_TIMEOUT_MS) {
+                  sock.destroy(new Error('Local Data Plane idle timeout'));
+                  return;
+                }
+                sock.write(`${JSON.stringify({ protocolVersion: 7, type: 'ping' })}\n`);
+              }, DATA_PLANE_PING_MS);
+              pingTimer.unref();
+            } else {
+              sock.destroy();
+            }
+            continue;
+          }
+          if (msg.type === 'pong') continue;
+          try {
+            onFrame(msg);
+          } catch {
+            // Isolate callback failures
+          }
+        }
+      });
+
+      const onDrop = () => {
+        if (socket === sock) socket = null;
+        if (pingTimer) {
+          clearInterval(pingTimer);
+          pingTimer = null;
+        }
+        setConnected(false);
+        scheduleRedial();
+      };
+      sock.on('error', () => {
+        // Handled by close
+      });
+      sock.once('close', onDrop);
+    };
+
+    dial();
+
+    return {
+      send(frame: Record<string, unknown>) {
+        if (closed) return;
+        const line = `${JSON.stringify(frame)}\n`;
+        if (connected && socket && !socket.destroyed) {
+          socket.write(line);
+        } else if (pendingOutbound.length < 256) {
+          pendingOutbound.push(line);
+        }
+      },
+      close() {
+        closed = true;
+        clearTimers();
+        pendingOutbound.length = 0;
+        if (socket) {
+          const s = socket;
+          socket = null;
+          s.destroy();
+        }
+        setConnected(false);
+      },
+      isConnected() {
+        return connected;
+      },
+    };
+  }
+
+  async sendRawSessionControl(
+    request: Record<string, unknown>,
+    onResponse?: (chunk: Record<string, unknown>) => void
+  ): Promise<Record<string, unknown>> {
+    const rf = this.loadRunFile();
+    const machineId = await this.resolveMachineId(rf);
+    const body = { machineId, ...request };
+    const res = await unixSocketStreamingHttpRequest({
+      socketPath: rf.controlSocketPath,
+      token: rf.token,
+      pathname: '/session-control',
+      isControlEndpoint: true,
+      body,
+      onChunk: onResponse,
+      timeoutMs: 30_000,
+    });
+    if (res.status !== 200) {
+      return { ok: false, error: `Local CLI /session-control failed (HTTP ${res.status})`, details: res.body };
+    }
+    return res.body;
+  }
+
+  async sendRawAutomationControl(request: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const rf = this.loadRunFile();
+    const machineId = await this.resolveMachineId(rf);
+    const res = await unixSocketHttpRequest({
+      socketPath: rf.controlSocketPath,
+      token: rf.token,
+      method: 'POST',
+      pathname: '/automation-control',
+      isControlEndpoint: true,
+      body: { machineId, ...request },
+      timeoutMs: 30_000,
+    });
+    if (res.status !== 200) {
+      return { ok: false, error: `Local CLI /automation-control failed (HTTP ${res.status})` };
+    }
+    return res.body;
+  }
+
+  async sendRawMachineRpc(request: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const rf = this.loadRunFile();
+    const machineId = await this.resolveMachineId(rf);
+    const res = await unixSocketHttpRequest({
+      socketPath: rf.controlSocketPath,
+      token: rf.token,
+      method: 'POST',
+      pathname: '/machine-rpc',
+      isControlEndpoint: true,
+      body: { machineId, ...request },
+      timeoutMs: 30_000,
+    });
+    if (res.status !== 200) {
+      return { ok: false, error: `Local CLI /machine-rpc failed (HTTP ${res.status})`, details: res.body };
+    }
+    return res.body;
+  }
+
+  async sendRawLocalProjectControl(request: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const rf = this.loadRunFile();
+    const machineId = await this.resolveMachineId(rf);
+    const res = await unixSocketHttpRequest({
+      socketPath: rf.controlSocketPath,
+      token: rf.token,
+      method: 'POST',
+      pathname: '/local-project-control',
+      isControlEndpoint: true,
+      body: { machineId, ...request },
+      timeoutMs: 30_000,
+    });
+    if (res.status !== 200) {
+      return { ok: false, error: `Local CLI /local-project-control failed (HTTP ${res.status})` };
+    }
+    return res.body;
+  }
 }
 
 export interface HostBridgeDeps {
@@ -406,6 +768,170 @@ export interface HostBridgeDeps {
   getClock: () => DualClockSample;
   getHostPolicy: () => HostLocalPolicy;
   isHostActiveCenter: () => boolean;
+  /** Emits an event frame back to a connected remote peer over MeshFrameLink. */
+  emitPeerTopic?: (remoteDeviceId: string, topic: string, payload: unknown) => boolean;
+}
+
+const DISABLED_REMOTE_RPC_PREFIXES = ['terminal/', 'terminal.', 'publicBrowser.', 'session/preview-'];
+
+function isDisabledRemoteFeatureMethod(method: string): boolean {
+  const lower = method.toLowerCase();
+  return DISABLED_REMOTE_RPC_PREFIXES.some((prefix) => lower.startsWith(prefix.toLowerCase()));
+}
+
+const WRITE_MACHINE_RPC_METHODS = new Set([
+  'code-collab/save-text',
+  'session/history-write',
+  'session/dispatch-turn',
+  'session/chat',
+  'session/cancel',
+  'session/terminate',
+  'session/fork',
+  'session/edit-and-resend',
+  'session/steer',
+  'session/goal',
+  'session/generate-title',
+  'machine/restart',
+  'machine/upgrade',
+  'machine/acp-authenticate',
+  'machine/acp-binary-install',
+]);
+
+const CROSS_ACCOUNT_READ_SESSION_CONTROL_TYPES = new Set(['session/status']);
+const CROSS_ACCOUNT_EXECUTE_SESSION_CONTROL_TYPES = new Set([
+  'session/chat',
+  'session/cancel',
+  'session/respond-permission',
+  'session/answer-question',
+  'session/steer',
+  'session/set-model',
+  'session/set-mode',
+]);
+const CROSS_ACCOUNT_READ_MACHINE_RPC_METHODS = new Set(['session/history-read', 'session/status']);
+const CROSS_ACCOUNT_HOST_FILES_READ_MACHINE_RPC_METHODS = new Set([
+  'file/preview',
+  'file/download',
+  'code-collab/diff',
+  'code-collab/get-diff',
+  'code-collab/list-files',
+  'code-collab/read-file',
+  'code-collab/status',
+  'project/probe-local-member',
+]);
+const READ_ONLY_LOCAL_PROJECT_OPS = new Set([
+  'getGitState',
+  'listBranches',
+  'listDir',
+  'listFiles',
+  'readFile',
+  'stat',
+  'list',
+]);
+
+function extractSessionIdFromDataPlaneRoom(room: unknown): string | null {
+  if (!room || typeof room !== 'object') return null;
+  const rec = room as { scope?: unknown; docId?: unknown; flockDocId?: unknown };
+  if (rec.scope === 'doc' && typeof rec.docId === 'string') {
+    if (rec.docId.startsWith('session:')) return rec.docId.slice('session:'.length) || null;
+    if (rec.docId.startsWith('preview-comment:')) {
+      return rec.docId.slice('preview-comment:'.length) || null;
+    }
+    return null;
+  }
+  if (rec.scope === 'flock-doc' && typeof rec.flockDocId === 'string') {
+    const parts = rec.flockDocId.split(':');
+    if (parts.length >= 3 && parts[2]) return parts[2];
+    return null;
+  }
+  return null;
+}
+
+const SESSION_ID_FIELD_NAMES = [
+  'sessionId',
+  'ownerSessionId',
+  'targetSessionId',
+  'parentSessionId',
+] as const;
+
+function collectSessionIdsFromRecord(rec: Record<string, unknown>, found: Set<string>): void {
+  for (const key of SESSION_ID_FIELD_NAMES) {
+    const val = rec[key];
+    if (typeof val === 'string' && val.trim().length > 0) {
+      found.add(val.trim());
+    }
+  }
+}
+
+/**
+ * Inspects BOTH outer and nested `params`/`message` session ID fields to prevent
+ * parameter-shadowing attacks where outer `sessionId` is a granted session while
+ * inner `params.sessionId` points to a private session.
+ */
+function extractAndVerifySessionId(params: Record<string, unknown>): string | undefined {
+  const found = new Set<string>();
+  collectSessionIdsFromRecord(params, found);
+  for (const nestedKey of ['params', 'message', 'request', 'command'] as const) {
+    const nested = params[nestedKey];
+    if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+      collectSessionIdsFromRecord(nested as Record<string, unknown>, found);
+      const deeper = (nested as Record<string, unknown>).params;
+      if (deeper && typeof deeper === 'object' && !Array.isArray(deeper)) {
+        collectSessionIdsFromRecord(deeper as Record<string, unknown>, found);
+      }
+    }
+  }
+  if (found.size > 1) {
+    const err = new Error('Conflicting sessionId values across outer and nested parameters') as Error & {
+      code: string;
+    };
+    err.code = 'session_id_mismatch';
+    throw err;
+  }
+  return found.size === 1 ? [...found][0] : undefined;
+}
+
+function pinVerifiedSessionId(
+  record: Record<string, unknown>,
+  verifiedSessionId: string
+): Record<string, unknown> {
+  const cloned: Record<string, unknown> = { ...record };
+  for (const key of SESSION_ID_FIELD_NAMES) {
+    if (key in cloned && typeof cloned[key] === 'string') {
+      cloned[key] = verifiedSessionId;
+    }
+  }
+  if (cloned.params && typeof cloned.params === 'object' && !Array.isArray(cloned.params)) {
+    const inner: Record<string, unknown> = { ...(cloned.params as Record<string, unknown>) };
+    for (const key of SESSION_ID_FIELD_NAMES) {
+      if (key in inner && typeof inner[key] === 'string') {
+        inner[key] = verifiedSessionId;
+      }
+    }
+    if (!('sessionId' in inner)) {
+      inner.sessionId = verifiedSessionId;
+    }
+    cloned.params = inner;
+  }
+  return cloned;
+}
+
+function parseOptionalExecutionEpoch(raw: unknown): number | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 0) {
+    const err = new Error('Invalid executionEpoch') as Error & { code: string };
+    err.code = 'invalid_execution_epoch';
+    throw err;
+  }
+  return raw;
+}
+
+interface RemotePeerDataPlaneBinding {
+  remoteDeviceId: string;
+  workspaceId: string;
+  clientPeerId: string;
+  hostPeerId: string;
+  isSameAccount: boolean;
+  grantedSessionIds: Set<string>;
 }
 
 /**
@@ -418,9 +944,127 @@ export interface HostBridgeDeps {
  */
 export class MeshHostCliSidecar {
   private readonly deps: HostBridgeDeps;
+  private localDataPlane: LocalDataPlaneHandle | null = null;
+  // hostPeerId -> binding
+  private readonly dataPlaneBindings = new Map<string, RemotePeerDataPlaneBinding>();
 
   constructor(deps: HostBridgeDeps) {
     this.deps = deps;
+  }
+
+  private ensureLocalDataPlane(): LocalDataPlaneHandle {
+    if (this.localDataPlane) return this.localDataPlane;
+    if (!this.deps.localHostAdapter.openDataPlane) {
+      const err = new Error('Local Data Plane v7 bridge unavailable on this host') as Error & {
+        code: string;
+      };
+      err.code = 'data_plane_unavailable';
+      throw err;
+    }
+    this.localDataPlane = this.deps.localHostAdapter.openDataPlane(
+      (frame) => this.handleLocalDataPlaneFrame(frame),
+      (connected) => {
+        // Notify all bound remote peers of local CLI Data Plane liveness changes
+        const notifiedPeers = new Set<string>();
+        for (const binding of this.dataPlaneBindings.values()) {
+          if (notifiedPeers.has(binding.remoteDeviceId)) continue;
+          notifiedPeers.add(binding.remoteDeviceId);
+          this.deps.emitPeerTopic?.(binding.remoteDeviceId, MESH_DATA_PLANE_FRAME_TOPIC, {
+            kind: 'status',
+            connected,
+            workspaceId: binding.workspaceId,
+          });
+        }
+      }
+    );
+    return this.localDataPlane;
+  }
+
+  private handleLocalDataPlaneFrame(frame: Record<string, unknown>): void {
+    const peerId = typeof frame.peerId === 'string' ? frame.peerId : null;
+    if (peerId) {
+      const binding = this.dataPlaneBindings.get(peerId);
+      if (!binding) return;
+      // Re-validate active authorization on every outbound frame for revoked peers/grants
+      try {
+        const roomSessionId = extractSessionIdFromDataPlaneRoom(frame.room);
+        if (!binding.isSameAccount && !roomSessionId) {
+          // Cross-account peers may NEVER receive raw workspace-wide `meta` or unscoped room frames
+          return;
+        }
+        this.checkAuth({
+          requesterDeviceId: binding.remoteDeviceId,
+          workspaceId: binding.workspaceId,
+          sessionId: roomSessionId ?? undefined,
+          action: 'read',
+        });
+      } catch {
+        this.detachPeerBinding(binding.hostPeerId);
+        return;
+      }
+      this.deps.emitPeerTopic?.(binding.remoteDeviceId, MESH_DATA_PLANE_FRAME_TOPIC, {
+        kind: 'frame',
+        frame: {
+          ...frame,
+          peerId: binding.clientPeerId,
+        },
+      });
+      return;
+    }
+
+    // Workspace-scoped broadcast (e.g. `presence`): fan out ONLY to authorized same-account peers
+    const wsId = typeof frame.workspaceId === 'string' ? frame.workspaceId : null;
+    if (!wsId) return;
+    const sentTo = new Set<string>();
+    for (const binding of this.dataPlaneBindings.values()) {
+      if (binding.workspaceId !== wsId || !binding.isSameAccount) continue;
+      if (sentTo.has(binding.remoteDeviceId)) continue;
+      try {
+        this.checkAuth({
+          requesterDeviceId: binding.remoteDeviceId,
+          workspaceId: wsId,
+          action: 'read',
+        });
+        sentTo.add(binding.remoteDeviceId);
+        this.deps.emitPeerTopic?.(binding.remoteDeviceId, MESH_DATA_PLANE_FRAME_TOPIC, {
+          kind: 'frame',
+          frame,
+        });
+      } catch {
+        this.detachPeerBinding(binding.hostPeerId);
+      }
+    }
+  }
+
+  private detachPeerBinding(hostPeerId: string): void {
+    const binding = this.dataPlaneBindings.get(hostPeerId);
+    if (!binding) return;
+    this.dataPlaneBindings.delete(hostPeerId);
+    if (this.localDataPlane?.isConnected()) {
+      this.localDataPlane.send({
+        protocolVersion: 7,
+        type: 'detach',
+        workspaceId: binding.workspaceId,
+        peerId: binding.hostPeerId,
+      });
+    }
+  }
+
+  /** Synthesizes Data Plane `detach` for all rooms owned by a disconnected or revoked peer. */
+  handlePeerDisconnected(remoteDeviceId: string): void {
+    for (const [hostPeerId, binding] of [...this.dataPlaneBindings.entries()]) {
+      if (binding.remoteDeviceId === remoteDeviceId) {
+        this.detachPeerBinding(hostPeerId);
+      }
+    }
+  }
+
+  close(): void {
+    for (const hostPeerId of [...this.dataPlaneBindings.keys()]) {
+      this.detachPeerBinding(hostPeerId);
+    }
+    this.localDataPlane?.close();
+    this.localDataPlane = null;
   }
 
   private checkAuth(input: {
@@ -556,7 +1200,7 @@ export class MeshHostCliSidecar {
             sessions,
           });
         }
-        return { hostDeviceId, cliOnline: info.cliOnline, workspaces: result };
+        return { hostDeviceId, machineId: info.machineId, cliOnline: info.cliOnline, workspaces: result };
       }
 
       // Cross-account: project ONLY granted workspaces & granted sessions (minimal workspace stub!)
@@ -590,7 +1234,7 @@ export class MeshHostCliSidecar {
           sessions: visibleSessions,
         });
       }
-      return { hostDeviceId, cliOnline: info.cliOnline, workspaces: projected };
+      return { hostDeviceId, machineId: info.machineId, cliOnline: info.cliOnline, workspaces: projected };
     }
 
     if (req.method === 'session/history-read') {
@@ -736,6 +1380,427 @@ export class MeshHostCliSidecar {
         workspaceId,
         sessionId,
         relativePath,
+      });
+    }
+
+    if (isDisabledRemoteFeatureMethod(req.method)) {
+      const err = new Error(`Method ${req.method} is disabled by LodyNest Web/Mesh policy`) as Error & {
+        code: string;
+      };
+      err.code = 'method_disabled_by_policy';
+      throw err;
+    }
+
+    if (req.method === 'cli/data-plane/open') {
+      const workspaceId = String(params.workspaceId ?? '');
+      const clientPeerId = String(params.peerId ?? 'default');
+      const isSameAccount = reqDev.accountId === hostDev.accountId;
+      this.checkAuth({
+        requesterDeviceId: req.remoteDeviceId,
+        workspaceId,
+        action: 'read',
+      });
+      const hostPeerId = `mesh:${req.remoteDeviceId.slice(0, 12)}:${clientPeerId}`;
+      const grantedSessionIds = new Set<string>();
+      if (!isSameAccount) {
+        const grants = listAuthorizedGrantsForAccount({
+          state,
+          hostDeviceId,
+          granteeAccountId: reqDev.accountId,
+          nowWallMs: this.deps.getClock().wallMs,
+        }).filter((g) => g.capabilities.read && g.scope.workspaceId === workspaceId);
+        const allSessions = await this.deps.localHostAdapter.listSessions(workspaceId);
+        for (const s of allSessions) {
+          if (grants.some((g) => grantCoversSession(g, workspaceId, s.sessionId))) {
+            grantedSessionIds.add(s.sessionId);
+          }
+        }
+      }
+      this.dataPlaneBindings.set(hostPeerId, {
+        remoteDeviceId: req.remoteDeviceId,
+        workspaceId,
+        clientPeerId,
+        hostPeerId,
+        isSameAccount,
+        grantedSessionIds,
+      });
+      const dp = this.deps.localHostAdapter.openDataPlane ? this.ensureLocalDataPlane() : null;
+      return {
+        ok: true,
+        connected: dp?.isConnected() ?? false,
+        projectedOnly: !isSameAccount,
+      };
+    }
+
+    if (req.method === 'cli/data-plane/send') {
+      const frame = (params.frame ?? {}) as Record<string, unknown>;
+      const workspaceId = String(frame.workspaceId ?? params.workspaceId ?? '');
+      const clientPeerId = String(frame.peerId ?? params.peerId ?? 'default');
+      const hostPeerId = `mesh:${req.remoteDeviceId.slice(0, 12)}:${clientPeerId}`;
+      const isSameAccount = reqDev.accountId === hostDev.accountId;
+
+      const frameType = String(frame.type ?? '');
+      const room = frame.room as { scope?: string; docId?: string; flockDocId?: string } | undefined;
+
+      // Cross-account zero-leakage projection: NEVER pass raw `meta` room to local CLI!
+      if (!isSameAccount) {
+        if (room?.scope === 'meta') {
+          this.checkAuth({
+            requesterDeviceId: req.remoteDeviceId,
+            workspaceId,
+            action: 'read',
+          });
+          if (frameType === 'join') {
+            const grants = listAuthorizedGrantsForAccount({
+              state,
+              hostDeviceId,
+              granteeAccountId: reqDev.accountId,
+              nowWallMs: this.deps.getClock().wallMs,
+            }).filter((g) => g.capabilities.read && g.scope.workspaceId === workspaceId);
+            const allSessions = await this.deps.localHostAdapter.listSessions(workspaceId);
+            const visibleSessions = allSessions.filter((s) =>
+              grants.some((g) => grantCoversSession(g, workspaceId, s.sessionId))
+            );
+            this.deps.emitPeerTopic?.(req.remoteDeviceId, MESH_DATA_PLANE_FRAME_TOPIC, {
+              kind: 'projected-meta',
+              workspaceId,
+              peerId: clientPeerId,
+              sessions: visibleSessions,
+            });
+            return { ok: true, projected: true, sessionCount: visibleSessions.length };
+          }
+          // Reject cross-account writes to workspace-wide `meta` room
+          const err = new Error('Cross-account peers cannot mutate workspace meta room') as Error & {
+            code: string;
+          };
+          err.code = 'cross_account_meta_forbidden';
+          throw err;
+        }
+
+        const roomSessionId = extractSessionIdFromDataPlaneRoom(room);
+        if (!roomSessionId && frameType !== 'detach' && frameType !== 'ping') {
+          const err = new Error('Cross-account Data Plane access requires a granted session room') as Error & {
+            code: string;
+          };
+          err.code = 'cross_account_room_denied';
+          throw err;
+        }
+        const requiredAction: RequestedMeshAction =
+          frameType === 'update' || frameType === 'doc-update' || frameType === 'flock-json'
+            ? 'propose'
+            : 'read';
+        if (roomSessionId) {
+          this.checkAuth({
+            requesterDeviceId: req.remoteDeviceId,
+            workspaceId,
+            sessionId: roomSessionId,
+            action: requiredAction,
+          });
+        }
+      } else {
+        this.checkAuth({
+          requesterDeviceId: req.remoteDeviceId,
+          workspaceId,
+          action: 'read',
+        });
+      }
+
+      if (!this.dataPlaneBindings.has(hostPeerId)) {
+        this.dataPlaneBindings.set(hostPeerId, {
+          remoteDeviceId: req.remoteDeviceId,
+          workspaceId,
+          clientPeerId,
+          hostPeerId,
+          isSameAccount,
+          grantedSessionIds: new Set(),
+        });
+      }
+      const dp = this.ensureLocalDataPlane();
+      dp.send({
+        ...frame,
+        workspaceId,
+        peerId: hostPeerId,
+      });
+      return { ok: true };
+    }
+
+    if (req.method === 'cli/data-plane/close') {
+      const clientPeerId = String(params.peerId ?? 'default');
+      const hostPeerId = `mesh:${req.remoteDeviceId.slice(0, 12)}:${clientPeerId}`;
+      this.detachPeerBinding(hostPeerId);
+      return { ok: true };
+    }
+
+    if (req.method === 'cli/session-control/send') {
+      const workspaceId = String(params.workspaceId ?? '');
+      const message = (params.message ?? {}) as Record<string, unknown>;
+      const msgType = String(message.type ?? '');
+      if (!msgType || isDisabledRemoteFeatureMethod(msgType)) {
+        const err = new Error(`Session control type ${msgType} is disabled`) as Error & { code: string };
+        err.code = 'method_disabled_by_policy';
+        throw err;
+      }
+      const isSameAccount = reqDev.accountId === hostDev.accountId;
+      const sessionId = extractAndVerifySessionId({ ...params, message });
+      const requestedExecutionEpoch = parseOptionalExecutionEpoch(
+        message.executionEpoch ?? params.executionEpoch
+      );
+
+      let action: RequestedMeshAction;
+      if (isSameAccount) {
+        action = msgType === 'session/status' || msgType === 'session/live-status' ? 'read' : 'execute';
+      } else {
+        if (!sessionId) {
+          const err = new Error('Cross-account session control requires an explicit granted sessionId') as Error & {
+            code: string;
+          };
+          err.code = 'cross_account_session_required';
+          throw err;
+        }
+        if (CROSS_ACCOUNT_READ_SESSION_CONTROL_TYPES.has(msgType)) {
+          action = 'read';
+        } else if (CROSS_ACCOUNT_EXECUTE_SESSION_CONTROL_TYPES.has(msgType)) {
+          action = 'execute';
+        } else {
+          const err = new Error(`Cross-account session control type "${msgType}" is not permitted`) as Error & {
+            code: string;
+          };
+          err.code = 'cross_account_method_denied';
+          throw err;
+        }
+      }
+
+      const auth = this.checkAuth({
+        requesterDeviceId: req.remoteDeviceId,
+        workspaceId,
+        sessionId,
+        requestedExecutionEpoch: action === 'execute' ? requestedExecutionEpoch : undefined,
+        action,
+      });
+      if (!this.deps.localHostAdapter.sendRawSessionControl) {
+        const err = new Error('Raw session control bridge unavailable on this host') as Error & {
+          code: string;
+        };
+        err.code = 'unsupported';
+        throw err;
+      }
+      const sanitizedMsg = sessionId ? pinVerifiedSessionId(message, sessionId) : { ...message };
+      return await this.deps.localHostAdapter.sendRawSessionControl(
+        {
+          ...sanitizedMsg,
+          workspaceId,
+          ...(action === 'execute' && auth.requireOwnerToolApproval
+            ? { requireOwnerToolApproval: true }
+            : {}),
+        },
+        (chunk) => req.emitProgress(chunk)
+      );
+    }
+
+    if (req.method === 'cli/automation-control/send') {
+      const workspaceId = String(params.workspaceId ?? '');
+      const command = (params.command ?? {}) as Record<string, unknown>;
+      const isSameAccount = reqDev.accountId === hostDev.accountId;
+      const sessionId = extractAndVerifySessionId({ ...params, command });
+      const requestedExecutionEpoch = parseOptionalExecutionEpoch(
+        command.executionEpoch ?? params.executionEpoch
+      );
+      const cmdType = String(command.type ?? '');
+      const action: RequestedMeshAction =
+        cmdType === 'list' || cmdType === 'settings' ? 'read' : 'execute';
+      const auth = this.checkAuth({
+        requesterDeviceId: req.remoteDeviceId,
+        workspaceId,
+        sessionId,
+        requestedExecutionEpoch: action === 'execute' ? requestedExecutionEpoch : undefined,
+        action,
+      });
+      if (!isSameAccount && auth.matchedGrant?.scope.kind !== 'workspace') {
+        const err = new Error('Cross-account automation control requires a workspace-scoped grant') as Error & {
+          code: string;
+        };
+        err.code = 'cross_account_workspace_grant_required';
+        throw err;
+      }
+      if (!this.deps.localHostAdapter.sendRawAutomationControl) {
+        const err = new Error('Automation control unavailable on this host') as Error & { code: string };
+        err.code = 'unsupported';
+        throw err;
+      }
+      const sanitizedCmd = sessionId ? pinVerifiedSessionId(command, sessionId) : { ...command };
+      return await this.deps.localHostAdapter.sendRawAutomationControl({
+        workspaceId,
+        command: {
+          ...sanitizedCmd,
+          ...(action === 'execute' && auth.requireOwnerToolApproval
+            ? { requireOwnerToolApproval: true }
+            : {}),
+        },
+      });
+    }
+
+    if (req.method === 'cli/machine-rpc/send') {
+      const rpcRequest = (params.request ?? params) as Record<string, unknown>;
+      const rpcMethod = String(rpcRequest.method ?? '');
+      if (!rpcMethod || isDisabledRemoteFeatureMethod(rpcMethod)) {
+        const err = new Error(`Machine RPC method "${rpcMethod}" is disabled by policy`) as Error & {
+          code: string;
+        };
+        err.code = 'method_disabled_by_policy';
+        throw err;
+      }
+      const workspaceId = String(rpcRequest.workspaceId ?? params.workspaceId ?? '');
+      const isSameAccount = reqDev.accountId === hostDev.accountId;
+      const sessionId = extractAndVerifySessionId(rpcRequest);
+      const requestedExecutionEpoch = parseOptionalExecutionEpoch(
+        rpcRequest.executionEpoch ?? params.executionEpoch
+      );
+
+      let requireOwnerToolApproval = false;
+      if (isSameAccount) {
+        const action: RequestedMeshAction = WRITE_MACHINE_RPC_METHODS.has(rpcMethod) ? 'execute' : 'read';
+        this.checkAuth({
+          requesterDeviceId: req.remoteDeviceId,
+          workspaceId,
+          sessionId,
+          requestedExecutionEpoch: action === 'execute' ? requestedExecutionEpoch : undefined,
+          action,
+        });
+      } else {
+        if (!sessionId) {
+          const err = new Error('Cross-account Machine RPC requires an explicit granted sessionId') as Error & {
+            code: string;
+          };
+          err.code = 'cross_account_session_required';
+          throw err;
+        }
+        // Strict Fail-Closed method classification for cross-account peers
+        if (CROSS_ACCOUNT_READ_MACHINE_RPC_METHODS.has(rpcMethod)) {
+          this.checkAuth({
+            requesterDeviceId: req.remoteDeviceId,
+            workspaceId,
+            sessionId,
+            action: 'read',
+          });
+        } else if (CROSS_ACCOUNT_HOST_FILES_READ_MACHINE_RPC_METHODS.has(rpcMethod)) {
+          this.checkAuth({
+            requesterDeviceId: req.remoteDeviceId,
+            workspaceId,
+            sessionId,
+            action: 'hostFiles',
+          });
+        } else if (WRITE_MACHINE_RPC_METHODS.has(rpcMethod) && !rpcMethod.startsWith('machine/')) {
+          if (rpcMethod.startsWith('file/') || rpcMethod.startsWith('code-collab/')) {
+            this.checkAuth({
+              requesterDeviceId: req.remoteDeviceId,
+              workspaceId,
+              sessionId,
+              action: 'hostFiles',
+            });
+          }
+          const execAuth = this.checkAuth({
+            requesterDeviceId: req.remoteDeviceId,
+            workspaceId,
+            sessionId,
+            requestedExecutionEpoch,
+            action: 'execute',
+          });
+          requireOwnerToolApproval = Boolean(execAuth.requireOwnerToolApproval);
+        } else {
+          const err = new Error(`Cross-account Machine RPC method "${rpcMethod}" is not permitted`) as Error & {
+            code: string;
+          };
+          err.code = 'cross_account_method_denied';
+          throw err;
+        }
+      }
+
+      if (!this.deps.localHostAdapter.sendRawMachineRpc) {
+        const err = new Error('Raw Machine RPC bridge unavailable on this host') as Error & {
+          code: string;
+        };
+        err.code = 'unsupported';
+        throw err;
+      }
+      const sanitizedReq = sessionId ? pinVerifiedSessionId(rpcRequest, sessionId) : { ...rpcRequest };
+      return await this.deps.localHostAdapter.sendRawMachineRpc({
+        ...sanitizedReq,
+        workspaceId,
+        ...(requireOwnerToolApproval ? { requireOwnerToolApproval: true } : {}),
+      });
+    }
+
+    if (req.method === 'cli/local-project/control') {
+      const workspaceId = String(params.workspaceId ?? '');
+      const controlReq = (params.request ?? params) as Record<string, unknown>;
+      const opType = String(controlReq.type ?? '');
+      if (!opType || opType === 'selectDirectory') {
+        const err = new Error('OS directory picker is unavailable remotely') as Error & {
+          code: string;
+        };
+        err.code = 'method_disabled_by_policy';
+        throw err;
+      }
+      const isSameAccount = reqDev.accountId === hostDev.accountId;
+      const sessionId = extractAndVerifySessionId(controlReq);
+      const isReadOnly = READ_ONLY_LOCAL_PROJECT_OPS.has(opType);
+
+      let requireOwnerToolApproval = false;
+      const requestedExecutionEpoch = parseOptionalExecutionEpoch(
+        controlReq.executionEpoch ?? params.executionEpoch
+      );
+      if (isSameAccount) {
+        this.checkAuth({
+          requesterDeviceId: req.remoteDeviceId,
+          workspaceId,
+          sessionId,
+          requestedExecutionEpoch: isReadOnly ? undefined : requestedExecutionEpoch,
+          action: isReadOnly ? 'read' : 'execute',
+        });
+      } else {
+        const hostFilesAuth = this.checkAuth({
+          requesterDeviceId: req.remoteDeviceId,
+          workspaceId,
+          sessionId,
+          action: 'hostFiles',
+        });
+        if (hostFilesAuth.matchedGrant?.scope.kind !== 'workspace') {
+          const err = new Error('Cross-account local project control requires a workspace-scoped grant') as Error & {
+            code: string;
+          };
+          err.code = 'cross_account_workspace_grant_required';
+          throw err;
+        }
+        if (!isReadOnly) {
+          const execAuth = this.checkAuth({
+            requesterDeviceId: req.remoteDeviceId,
+            workspaceId,
+            sessionId,
+            requestedExecutionEpoch,
+            action: 'execute',
+          });
+          if (execAuth.matchedGrant?.scope.kind !== 'workspace') {
+            const err = new Error('Cross-account local project mutation requires a workspace-scoped grant') as Error & {
+              code: string;
+            };
+            err.code = 'cross_account_workspace_grant_required';
+            throw err;
+          }
+          requireOwnerToolApproval = Boolean(execAuth.requireOwnerToolApproval);
+        }
+      }
+      if (!this.deps.localHostAdapter.sendRawLocalProjectControl) {
+        const err = new Error('Local project control unavailable on this host') as Error & {
+          code: string;
+        };
+        err.code = 'unsupported';
+        throw err;
+      }
+      const sanitizedCtrl = sessionId ? pinVerifiedSessionId(controlReq, sessionId) : { ...controlReq };
+      return await this.deps.localHostAdapter.sendRawLocalProjectControl({
+        ...sanitizedCtrl,
+        workspaceId,
+        ...(requireOwnerToolApproval ? { requireOwnerToolApproval: true } : {}),
       });
     }
 

@@ -1309,7 +1309,81 @@ test('DesktopMeshManager lifecycle: default port 8787, personal pairing with LAN
     assert.equal(afterBlock.running, true);
     await manager.unblockPeer(fakePeerId);
 
-    // 6. Stop cleanly
+    // 6. Connection address settings: default LAN-only, update to add Tailscale & Public, verify pairing URI & persistence
+    assert.deepEqual(manager.getSnapshot().connectionAddresses, {
+      allowLan: true,
+      allowTailscale: false,
+      allowPublic: false,
+    });
+    await assert.rejects(
+      () => manager.updateConnectionAddresses({ allowLan: true, allowTailscale: true }),
+      /Tailscale/
+    );
+    await assert.rejects(
+      () =>
+        manager.updateConnectionAddresses({
+          allowLan: true,
+          allowPublic: true,
+          publicAddress: '192.168.1.5',
+        }),
+      /Invalid Public address/
+    );
+    const withRemoteAddrs = await manager.updateConnectionAddresses({
+      allowLan: true,
+      allowTailscale: true,
+      tailscaleAddress: 'desktop-test.tailnet.ts.net',
+      allowPublic: true,
+      publicAddress: 'mesh.example.com:9443',
+    });
+    assert.equal(withRemoteAddrs.connectionAddresses.allowTailscale, true);
+    assert.equal(withRemoteAddrs.connectionAddresses.tailscaleAddress, 'desktop-test.tailnet.ts.net');
+    assert.equal(withRemoteAddrs.connectionAddresses.allowPublic, true);
+    assert.equal(withRemoteAddrs.connectionAddresses.publicAddress, 'mesh.example.com:9443');
+    assert.ok(
+      withRemoteAddrs.resolvedEndpoints.some(
+        (e) => e.kind === 'tailscale' && e.host === 'desktop-test.tailnet.ts.net'
+      )
+    );
+    assert.ok(
+      withRemoteAddrs.resolvedEndpoints.some(
+        (e) => e.kind === 'public' && e.origin === 'https://mesh.example.com:9443'
+      )
+    );
+    assert.equal(
+      readDesktopMeshPreferences(meshDataDir).connectionAddresses.publicAddress,
+      'mesh.example.com:9443'
+    );
+
+    // Medium #6 regression: in-process Desktop remote IPC bridge survives node restart (`updateConnectionAddresses`)!
+    const wsBefore = await manager.invokeRemoteMeshIpc('mesh.listWorkspaces');
+    assert.ok(Array.isArray(wsBefore));
+    await manager.updateConnectionAddresses({
+      allowLan: true,
+      allowTailscale: true,
+      tailscaleAddress: 'desktop-test-2.tailnet.ts.net',
+      allowPublic: true,
+      publicAddress: 'mesh.example.com:9443',
+    });
+    const wsAfterRestart = await manager.invokeRemoteMeshIpc('mesh.listWorkspaces');
+    assert.ok(Array.isArray(wsAfterRestart));
+
+    // 6.5 LodyNest Web controls on DesktopMeshManager (default-closed -> enable -> enroll link -> disable -> reset)
+    assert.equal(manager.getSnapshot().web.enabled, false);
+    const enabledWeb = await manager.enableWeb({
+      password: 'DesktopWebPass2026!',
+      rpId: 'desktop-test.local',
+    });
+    assert.equal(enabledWeb.snapshot.web.enabled, true);
+    assert.equal(enabledWeb.snapshot.web.hasPassword, true);
+    assert.equal(enabledWeb.snapshot.web.passkeyRpId, 'desktop-test.local');
+    const enroll = await manager.createWebPasskeyEnrollLink({ label: 'Desktop Passkey' });
+    assert.ok(enroll.enrollUrl.includes('#enroll='));
+    const disabledWeb = await manager.disableWeb();
+    assert.equal(disabledWeb.web.enabled, false);
+    const resetWeb = await manager.resetWebAuth();
+    assert.equal(resetWeb.web.hasPassword, false);
+
+    // 7. Stop cleanly
     const stopped = await manager.stop();
     assert.equal(stopped.running, false);
     assert.ok(events.length >= 2);

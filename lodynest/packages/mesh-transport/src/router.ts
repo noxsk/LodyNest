@@ -244,6 +244,8 @@ export class MeshPeerRouter {
   private readonly directLinks = new Map<string, MeshFrameLink>();
   private readonly relayLinks = new Map<string, MeshFrameLink>();
   private readonly inflightDials = new Map<string, Promise<MeshFrameLink>>();
+  private readonly topicListeners = new Map<string, Set<(remoteDeviceId: string, payload: unknown) => void>>();
+  private readonly disconnectListeners = new Set<(remoteDeviceId: string) => void>();
   private requestHandler: MeshRpcRequestHandler | null;
 
   constructor(options: MeshPeerRouterOptions) {
@@ -257,10 +259,80 @@ export class MeshPeerRouter {
     for (const link of this.relayLinks.values()) link.setRequestHandler(handler);
   }
 
+  /** Subscribes to a MeshFrameLink event topic across all current and future peer links. */
+  onPeerTopic(
+    topic: string,
+    listener: (remoteDeviceId: string, payload: unknown) => void
+  ): () => void {
+    let set = this.topicListeners.get(topic);
+    if (!set) {
+      set = new Set();
+      this.topicListeners.set(topic, set);
+    }
+    set.add(listener);
+    const unsubs: Array<() => void> = [];
+    const dispatch = (remoteDeviceId: string, payload: unknown) => {
+      if (this.topicListeners.get(topic)?.has(listener)) {
+        listener(remoteDeviceId, payload);
+      }
+    };
+    for (const link of this.directLinks.values()) {
+      unsubs.push(link.onTopic(topic, (payload) => dispatch(link.remoteDeviceId, payload)));
+    }
+    for (const link of this.relayLinks.values()) {
+      unsubs.push(link.onTopic(topic, (payload) => dispatch(link.remoteDeviceId, payload)));
+    }
+    return () => {
+      set?.delete(listener);
+      if (set && set.size === 0) this.topicListeners.delete(topic);
+      for (const u of unsubs) u();
+    };
+  }
+
+  /** Subscribes to peer link disconnection events (fired when no active link remains for a peer). */
+  onPeerDisconnected(listener: (remoteDeviceId: string) => void): () => void {
+    this.disconnectListeners.add(listener);
+    return () => {
+      this.disconnectListeners.delete(listener);
+    };
+  }
+
+  /** Emits a fire-and-forget event frame to an already-connected peer link (direct preferred, else relay). */
+  emitToPeer(targetDeviceId: string, topic: string, payload: unknown): boolean {
+    const direct = this.directLinks.get(targetDeviceId);
+    if (direct?.isOpen) {
+      try {
+        direct.emitTopic(topic, payload);
+        return true;
+      } catch {
+        // Fall through to relay
+      }
+    }
+    const relay = this.relayLinks.get(targetDeviceId);
+    if (relay?.isOpen) {
+      try {
+        relay.emitTopic(topic, payload);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+
   /** Registers an inbound direct or relay link so outbound requests reuse it immediately. */
   registerLink(link: MeshFrameLink): void {
     if (this.requestHandler) {
       link.setRequestHandler(this.requestHandler);
+    }
+    for (const [topic, listeners] of this.topicListeners) {
+      for (const listener of listeners) {
+        link.onTopic(topic, (payload) => {
+          if (this.topicListeners.get(topic)?.has(listener)) {
+            listener(link.remoteDeviceId, payload);
+          }
+        });
+      }
     }
     const map = link.kind === 'direct' ? this.directLinks : this.relayLinks;
     const prev = map.get(link.remoteDeviceId);
@@ -271,6 +343,15 @@ export class MeshPeerRouter {
     link.once('close', () => {
       if (map.get(link.remoteDeviceId) === link) {
         map.delete(link.remoteDeviceId);
+        if (this.getActivePathKind(link.remoteDeviceId) === 'none') {
+          for (const listener of this.disconnectListeners) {
+            try {
+              listener(link.remoteDeviceId);
+            } catch {
+              // Never allow listener errors to disrupt link cleanup
+            }
+          }
+        }
       }
     });
   }

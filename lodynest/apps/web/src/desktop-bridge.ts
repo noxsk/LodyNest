@@ -180,6 +180,67 @@ export interface DesktopMeshActivePairing {
   expiresAt: number;
 }
 
+export interface DesktopMeshConnectionAddressConfig {
+  allowLan: boolean;
+  lanAddress?: string;
+  allowTailscale: boolean;
+  tailscaleAddress?: string;
+  allowPublic: boolean;
+  publicAddress?: string;
+}
+
+export interface DesktopMeshResolvedEndpoint {
+  kind: 'lan' | 'tailscale' | 'public';
+  origin: string;
+  host: string;
+  port: number;
+  source: 'auto' | 'manual';
+}
+
+export type DesktopMeshWebAuthMode = 'password' | 'password-and-passkey' | 'passkey-only';
+
+export interface DesktopMeshWebPasskeySummary {
+  credentialId: string;
+  rpId: string;
+  coseAlg: number;
+  label: string;
+  transports: string[];
+  backedUp: boolean;
+  verifiedAssertion: boolean;
+  createdAt: number;
+  lastUsedAt: number | null;
+}
+
+export interface DesktopMeshWebSessionSummary {
+  sessionId: string;
+  authMethod: 'password' | 'passkey';
+  credentialId: string | null;
+  userAgent: string;
+  remoteIp: string;
+  createdAt: number;
+  lastSeenAt: number;
+  expiresAt: number;
+}
+
+export interface DesktopMeshWebSnapshot {
+  enabled: boolean;
+  authMode: DesktopMeshWebAuthMode;
+  hasPassword: boolean;
+  passkeyRpId: string | null;
+  passkeyRpName: string;
+  sessionMaxAgeSeconds: number;
+  sessionIdleTimeoutSeconds: number;
+  customTlsCertPath: string | null;
+  customTlsKeyPath: string | null;
+  passkeys: DesktopMeshWebPasskeySummary[];
+  activeSessions: DesktopMeshWebSessionSummary[];
+  hasPendingEnrollToken: boolean;
+  urls: string[];
+  bootstrapUrl: string | null;
+  listenPort: number | null;
+  caFingerprint: string | null;
+}
+
 export interface DesktopMeshStateSnapshot {
   running: boolean;
   initialized: boolean;
@@ -194,6 +255,10 @@ export interface DesktopMeshStateSnapshot {
   centerRole: 'primary' | 'standby' | 'recovery-readonly' | null;
   listenPort: number | null;
   centerEndpoints: string[];
+  connectionAddresses: DesktopMeshConnectionAddressConfig;
+  resolvedEndpoints: DesktopMeshResolvedEndpoint[];
+  detectedLanIpv4s: string[];
+  detectedTailscaleIpv4s: string[];
   caFingerprint: string | null;
   controlTerm: number;
   latestSeq: number;
@@ -203,7 +268,13 @@ export interface DesktopMeshStateSnapshot {
   devicesCount: number;
   accountsCount: number;
   grantsCount: number;
-  preferences: { version: 1; enabled: boolean; port: number; deviceName?: string };
+  preferences: {
+    version: 1;
+    enabled: boolean;
+    port: number;
+    deviceName?: string;
+    connectionAddresses: DesktopMeshConnectionAddressConfig;
+  };
   devices: Array<{
     deviceId: string;
     fingerprint: string;
@@ -234,6 +305,13 @@ export interface DesktopMeshStateSnapshot {
     replicaAvailable: boolean;
   }>;
   activePairing: DesktopMeshActivePairing | null;
+  web?: DesktopMeshWebSnapshot;
+  webEnabled?: boolean;
+  webAuthMode?: DesktopMeshWebAuthMode;
+  webPasskeyCount?: number;
+  webActiveSessionCount?: number;
+  webPasskeyRpId?: string | null;
+  webUrls?: string[];
   lastError: string | null;
 }
 
@@ -280,6 +358,7 @@ export interface LodyNestDesktopBridge {
     ownerEmail?: string;
     ownerPassword?: string;
     deviceName?: string;
+    connectionAddresses?: Partial<DesktopMeshConnectionAddressConfig>;
   }) => Promise<DesktopMeshStateSnapshot>;
   startMesh?: () => Promise<DesktopMeshStateSnapshot>;
   stopMesh?: () => Promise<DesktopMeshStateSnapshot>;
@@ -321,6 +400,57 @@ export interface LodyNestDesktopBridge {
   blockMeshPeer?: (deviceId: string, reason?: string) => Promise<DesktopMeshStateSnapshot>;
   unblockMeshPeer?: (deviceId: string) => Promise<DesktopMeshStateSnapshot>;
   refreshMeshWorkspaces?: () => Promise<DesktopMeshStateSnapshot['workspaces']>;
+  updateMeshConnectionAddresses?: (
+    input: Partial<DesktopMeshConnectionAddressConfig>
+  ) => Promise<DesktopMeshStateSnapshot>;
+  enableMeshWeb?: (input?: {
+    password?: string;
+    passkeyOnly?: boolean;
+    rpId?: string;
+    rpName?: string;
+  }) => Promise<{
+    snapshot: DesktopMeshStateSnapshot;
+    enrollUrl?: string;
+    enrollTokenExpiresAt?: number;
+  }>;
+  disableMeshWeb?: () => Promise<DesktopMeshStateSnapshot>;
+  setMeshWebPassword?: (password: string) => Promise<DesktopMeshStateSnapshot>;
+  setMeshWebAuthMode?: (input: {
+    mode: DesktopMeshWebAuthMode;
+    newPassword?: string;
+  }) => Promise<DesktopMeshStateSnapshot>;
+  setMeshWebPasskeyRpConfig?: (input: {
+    rpId?: string | null;
+    rpName?: string | null;
+  }) => Promise<DesktopMeshStateSnapshot>;
+  createMeshWebEnrollLink?: (input?: {
+    rpId?: string | null;
+    label?: string | null;
+    activatePasskeyOnly?: boolean;
+    ttlMs?: number;
+  }) => Promise<{
+    enrollUrl: string;
+    expiresAt: number;
+    rpId: string | null;
+    snapshot: DesktopMeshStateSnapshot;
+  }>;
+  revokeMeshWebPasskey?: (credentialId: string) => Promise<DesktopMeshStateSnapshot>;
+  revokeMeshWebSession?: (sessionId: string) => Promise<DesktopMeshStateSnapshot>;
+  revokeAllMeshWebSessions?: () => Promise<{
+    revokedCount: number;
+    snapshot: DesktopMeshStateSnapshot;
+  }>;
+  setMeshWebCustomTlsCert?: (input: {
+    certPath: string | null;
+    keyPath: string | null;
+  }) => Promise<DesktopMeshStateSnapshot>;
+  resetMeshWebAuth?: (input?: {
+    newPassword?: string;
+    keepEnabled?: boolean;
+  }) => Promise<DesktopMeshStateSnapshot>;
+  meshIpcInvoke?: (channel: string, args?: unknown[]) => Promise<unknown>;
+  meshIpcSend?: (channel: string, payload: unknown) => Promise<{ ok: true }>;
+  onMeshIpcPush?: (listener: (channel: string, payload: unknown) => void) => () => void;
   onMeshStateChange?: (listener: (snapshot: DesktopMeshStateSnapshot) => void) => () => void;
 }
 

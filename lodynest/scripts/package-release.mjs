@@ -91,6 +91,16 @@ const webDistCandidates = [
 ].filter(Boolean);
 const webDistDir = webDistCandidates.find((dir) => fs.existsSync(path.join(dir, 'index.html')));
 
+const explicitWebMeshDist = getArgValue('--web-mesh-dist');
+const webMeshDistCandidates = [
+  explicitWebMeshDist ? path.resolve(explicitWebMeshDist) : undefined,
+  path.join(LODYNEST_ROOT, 'web-mesh-dist'),
+  path.join(LODYNEST_ROOT, 'apps/web-mesh/dist'),
+].filter(Boolean);
+const webMeshDistDir = webMeshDistCandidates.find((dir) =>
+  fs.existsSync(path.join(dir, 'index.html'))
+);
+
 const vendorCloudEntry = path.join(LODYNEST_ROOT, 'packages/cli/vendor-cli/index.js');
 const vendorLocalEntry = path.join(LODYNEST_ROOT, 'packages/cli/vendor-cli/local/index.js');
 
@@ -145,6 +155,10 @@ try {
   if (webDistDir) {
     fs.cpSync(webDistDir, path.join(stageDir, 'web-dist'), { recursive: true });
   }
+  // Copy pre-built Mesh Web SPA into `<bundle>/web-mesh-dist/` (auto-detected by `lodynest mesh start`)
+  if (webMeshDistDir) {
+    fs.cpSync(webMeshDistDir, path.join(stageDir, 'web-mesh-dist'), { recursive: true });
+  }
 
   // Write runtime package.json (ESM) & BUILD_INFO.json
   fs.writeFileSync(
@@ -174,6 +188,7 @@ try {
     builtAt: new Date().toISOString(),
     components: {
       webSpa: Boolean(webDistDir),
+      webMeshSpa: Boolean(webMeshDistDir),
       vendorCloudCli: fs.existsSync(vendorCloudEntry),
       vendorLocalCli: fs.existsSync(vendorLocalEntry),
       convexBackendSchema: fs.existsSync(path.join(stageDir, 'packages/convex-backend/convex/schema.ts')),

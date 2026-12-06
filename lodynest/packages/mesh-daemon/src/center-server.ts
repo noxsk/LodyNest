@@ -4,6 +4,7 @@ import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 import path from 'node:path';
+import tls from 'node:tls';
 import type { Duplex } from 'node:stream';
 import {
   computeDeviceId,
@@ -37,20 +38,55 @@ import {
   type WrappedSessionKeyEnvelope,
 } from '../../mesh-core/src/index.ts';
 import {
+  DEFAULT_MESH_CONNECTION_ADDRESSES,
+  isInboundConnectionAllowed,
   isValidMeshEndpointUrl,
   MeshDirectPeerServer,
   MeshRelayServer,
+  normalizePersistedConnectionAddressConfig,
+  resolveMeshConnectionPlan,
+  type MeshConnectionAddressConfig,
   type MeshFrameLink,
   type PeerEndpointCandidate,
 } from '../../mesh-transport/src/index.ts';
 import {
   computeCertSpkiFingerprint,
+  generateAppleMobileConfig,
   generatePrivateRootCa,
   generateServerLeafCert,
   type CaFingerprint,
 } from '../../pki/src/index.ts';
 import { discoverLocalNetworkEndpoints } from '../../server/src/network.ts';
-import type { MeshSqliteStore } from './storage.ts';
+import type { MeshSqliteStore, WebSessionRow } from './storage.ts';
+import {
+  buildSessionClearCookieHeader,
+  MeshWebAuthError,
+  MeshWebAuthService,
+  validateSameOriginRequest,
+} from './web-auth.ts';
+import {
+  buildMeshWebCspHeader,
+  renderMeshWebBootstrapHtml,
+  renderMeshWebLoginCss,
+  renderMeshWebLoginHtml,
+  renderMeshWebLoginJs,
+} from './web-login-page.ts';
+
+export interface MeshWebBridgeHandler {
+  handleUpgrade(
+    req: http.IncomingMessage,
+    socket: Duplex,
+    head: Buffer,
+    session: WebSessionRow
+  ): void;
+  handleResourceRequest(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    session: WebSessionRow
+  ): Promise<void>;
+  disconnectSessions(sessionIds: readonly string[], reason: string): void;
+  closeAll(): void;
+}
 
 export type CenterServerRole = 'primary' | 'standby' | 'recovery-readonly';
 
@@ -223,8 +259,16 @@ export interface MeshCenterServerOptions {
   listenHost?: string;
   /** True in personal lightweight mode when 8787 conflict may fall back to an ephemeral port; false in team mode. */
   allowPortFallback?: boolean;
-  /** Optional pre-built Web SPA directory served at `/` for Team browser access. */
+  /** Optional pre-built Mesh Web SPA directory served at `/` ONLY when `webAuth.isWebEnabled()` is true. */
   webDistDir?: string;
+  /** Optional LodyNest Web auth/Passkey service (default-closed: Web is disabled unless explicitly enabled). */
+  webAuth?: MeshWebAuthService;
+  /** Optional authenticated WebSocket + resource bridge for LodyNest Web. */
+  webBridge?: MeshWebBridgeHandler;
+  /** Per-device connection address & inbound scope policy (defaults to LAN-only). */
+  connectionAddresses?: MeshConnectionAddressConfig;
+  /** Optional deterministic remote IP extractor for integration testing inbound scope rules. */
+  resolveRemoteAddress?: (req: http.IncomingMessage) => string | undefined;
   /** Optional wall-clock override for deterministic testing. */
   getNowWallMs?: () => number;
   onDirectPeerConnected?: (link: MeshFrameLink) => void;
@@ -264,13 +308,28 @@ export class MeshCenterServer {
   private readonly loginChallenges = new Map<string, { expiresAt: number }>();
   private readonly loginFailures = new Map<string, { count: number; resetAt: number }>();
   private readonly now: () => number;
+  private connectionAddresses: MeshConnectionAddressConfig;
+  private leafCertPem = '';
+  private webBridge: MeshWebBridgeHandler | null = null;
+  private defaultSecureContext: tls.SecureContext | null = null;
+  private customSecureContext: tls.SecureContext | null = null;
+  private customCertDnsPatterns: string[] = [];
 
   constructor(options: MeshCenterServerOptions) {
     this.options = options;
     this.store = options.store;
     this.role = options.role;
     this.now = options.getNowWallMs ?? (() => Date.now());
+    this.webBridge = options.webBridge ?? null;
+    this.connectionAddresses = normalizePersistedConnectionAddressConfig(
+      options.connectionAddresses ?? DEFAULT_MESH_CONNECTION_ADDRESSES,
+      options.port ?? MESH_DEFAULT_PORT
+    );
     this.reloadVerifiedState();
+  }
+
+  setWebBridge(bridge: MeshWebBridgeHandler | null): void {
+    this.webBridge = bridge;
   }
 
   get currentRole(): CenterServerRole {
@@ -295,6 +354,35 @@ export class MeshCenterServer {
 
   get relay(): MeshRelayServer | null {
     return this.relayServer;
+  }
+
+  get currentConnectionAddresses(): MeshConnectionAddressConfig {
+    return this.connectionAddresses;
+  }
+
+  get currentLeafCertPem(): string {
+    return this.leafCertPem;
+  }
+
+  setConnectionAddresses(config: MeshConnectionAddressConfig): void {
+    this.connectionAddresses = normalizePersistedConnectionAddressConfig(config, this.port);
+  }
+
+  private checkInboundAccess(req: http.IncomingMessage): {
+    allowed: boolean;
+    scope: string;
+    reason?: string;
+  } {
+    const remoteAddress = this.options.resolveRemoteAddress
+      ? this.options.resolveRemoteAddress(req)
+      : req.socket.remoteAddress;
+    const rawHost = Array.isArray(req.headers.host) ? req.headers.host[0] : req.headers.host;
+    return isInboundConnectionAllowed({
+      remoteAddress,
+      requestHost: rawHost,
+      config: this.connectionAddresses,
+      defaultPort: this.port,
+    });
   }
 
   reloadVerifiedState(): VerifiedMeshState | null {
@@ -345,6 +433,7 @@ export class MeshCenterServer {
 
   private ensurePki(port: number): {
     caCertPem: string;
+    leafCertPem: string;
     leafKeyPem: string;
     fullchainPem: string;
     caFingerprint: CaFingerprint;
@@ -374,12 +463,21 @@ export class MeshCenterServer {
       port,
       detectTailscale: false,
     });
+    const plan = resolveMeshConnectionPlan({
+      config: this.connectionAddresses,
+      listenPort: port,
+      listenHost: this.options.listenHost ?? '0.0.0.0',
+      discoveredLanIpv4s: discovered.lanIpv4s,
+    });
+    const webCfg = this.options.webAuth?.getConfig();
+    const extraDns = webCfg?.passkeyRpId ? [webCfg.passkeyRpId] : [];
+    const commonName = webCfg?.passkeyRpId ?? plan.endpoints[0]?.host ?? '127.0.0.1';
     const leaf = generateServerLeafCert({
       caCertPem,
       caKeyPem,
-      commonName: discovered.primaryHost,
-      ips: Array.from(new Set(['127.0.0.1', ...discovered.sanIps])),
-      dnsNames: Array.from(new Set(['localhost', ...discovered.sanDns])),
+      commonName,
+      ips: Array.from(new Set(['127.0.0.1', ...plan.sanIps])),
+      dnsNames: Array.from(new Set(['localhost', ...plan.sanDns, ...extraDns])),
     });
     fs.writeFileSync(leafKeyPath, leaf.keyPem, { encoding: 'utf8', mode: 0o600 });
     fs.writeFileSync(fullchainPath, leaf.fullchainPem, 'utf8');
@@ -387,13 +485,102 @@ export class MeshCenterServer {
     const x509 = new crypto.X509Certificate(leaf.certPem);
     const leafCertSha256Hex = crypto.createHash('sha256').update(x509.raw).digest('hex');
 
+    // Load optional custom TLS cert/key strictly for matching Web SNI hostnames
+    // so Mesh peers connecting via Private Root CA / SPKI pin NEVER break!
+    let customCertPem: string | undefined;
+    let customKeyPem: string | undefined;
+    const customDnsPatterns: string[] = [];
+    const customCertPath = webCfg?.customTlsCertPath;
+    const customKeyPath = webCfg?.customTlsKeyPath;
+    if (customCertPath && customKeyPath && fs.existsSync(customCertPath) && fs.existsSync(customKeyPath)) {
+      const cPem = fs.readFileSync(customCertPath, 'utf8');
+      const kPem = fs.readFileSync(customKeyPath, 'utf8');
+      const customX509 = new crypto.X509Certificate(cPem);
+      // Extract DNS SANs (and CN fallback) for SNI matching
+      if (customX509.subjectAltName) {
+        for (const entry of customX509.subjectAltName.split(',')) {
+          const trimmed = entry.trim();
+          if (trimmed.startsWith('DNS:')) {
+            const dnsVal = trimmed.slice(4).trim().toLowerCase();
+            if (dnsVal) customDnsPatterns.push(dnsVal);
+          }
+        }
+      }
+      if (customDnsPatterns.length === 0 && customX509.subject) {
+        const cnMatch = customX509.subject.match(/CN=([^\n,]+)/);
+        if (cnMatch?.[1]) {
+          customDnsPatterns.push(cnMatch[1].trim().toLowerCase());
+        }
+      }
+      if (webCfg?.passkeyRpId && !customDnsPatterns.includes(webCfg.passkeyRpId.toLowerCase())) {
+        // Also allow configured passkeyRpId if custom cert matches it via wildcard or direct SAN
+      }
+      customCertPem = cPem;
+      customKeyPem = kPem;
+    }
+
     return {
       caCertPem,
+      leafCertPem: leaf.certPem,
       leafKeyPem: leaf.keyPem,
       fullchainPem: leaf.fullchainPem,
       caFingerprint: computeCertSpkiFingerprint(caCertPem),
       leafCertSha256Hex,
+      customCertPem,
+      customKeyPem,
+      customDnsPatterns,
     };
+  }
+
+  private matchesCustomCertSni(servername: string): boolean {
+    if (!this.customSecureContext || this.customCertDnsPatterns.length === 0) return false;
+    const host = servername.trim().toLowerCase();
+    if (!host) return false;
+    for (const pattern of this.customCertDnsPatterns) {
+      if (pattern === host) return true;
+      if (pattern.startsWith('*.')) {
+        const suffix = pattern.slice(1); // `.example.com`
+        if (host.endsWith(suffix) && host.indexOf('.') === host.length - suffix.length) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private applyPkiSecureContexts(pki: ReturnType<MeshCenterServer['ensurePki']>): void {
+    this.caCertPem = pki.caCertPem;
+    this.leafCertPem = pki.leafCertPem;
+    this.caFingerprint = pki.caFingerprint;
+    this.leafCertSha256Hex = pki.leafCertSha256Hex;
+    this.defaultSecureContext = tls.createSecureContext({
+      key: pki.leafKeyPem,
+      cert: pki.fullchainPem,
+      minVersion: 'TLSv1.2',
+    });
+    if (pki.customCertPem && pki.customKeyPem) {
+      this.customSecureContext = tls.createSecureContext({
+        key: pki.customKeyPem,
+        cert: pki.customCertPem,
+        minVersion: 'TLSv1.2',
+      });
+      this.customCertDnsPatterns = pki.customDnsPatterns;
+    } else {
+      this.customSecureContext = null;
+      this.customCertDnsPatterns = [];
+    }
+  }
+
+  /** Hot-reloads TLS cert/key (e.g. after updating custom cert paths or Passkey RP ID) without dropping the socket. */
+  reloadTlsContext(): void {
+    const pki = this.ensurePki(this.port);
+    this.applyPkiSecureContexts(pki);
+    if (this.server && typeof this.server.setSecureContext === 'function') {
+      this.server.setSecureContext({
+        key: pki.leafKeyPem,
+        cert: pki.fullchainPem,
+      });
+    }
   }
 
   async start(): Promise<{ port: number; origin: string; caFingerprint: CaFingerprint }> {
@@ -408,15 +595,20 @@ export class MeshCenterServer {
     const desiredPort = this.options.port ?? MESH_DEFAULT_PORT;
     const listenHost = this.options.listenHost ?? '0.0.0.0';
     const pki = this.ensurePki(desiredPort);
-    this.caCertPem = pki.caCertPem;
-    this.caFingerprint = pki.caFingerprint;
-    this.leafCertSha256Hex = pki.leafCertSha256Hex;
+    this.applyPkiSecureContexts(pki);
 
     const server = https.createServer(
       {
         key: pki.leafKeyPem,
         cert: pki.fullchainPem,
         minVersion: 'TLSv1.2',
+        SNICallback: (servername, cb) => {
+          if (this.customSecureContext && this.matchesCustomCertSni(servername)) {
+            cb(null, this.customSecureContext);
+            return;
+          }
+          cb(null, this.defaultSecureContext ?? undefined);
+        },
       },
       (req, res) => {
         void this.handleHttp(req, res).catch((err) => {
@@ -436,6 +628,12 @@ export class MeshCenterServer {
     });
 
     server.on('upgrade', (req, socket, head) => {
+      const access = this.checkInboundAccess(req);
+      if (!access.allowed) {
+        socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
       const pathname = new URL(req.url ?? '/', 'https://localhost').pathname;
       if (pathname === '/mesh/v1/relay' && this.relayServer) {
         this.relayServer.handleUpgrade(req, socket, head);
@@ -443,6 +641,28 @@ export class MeshCenterServer {
       }
       if (pathname === '/mesh/v1/peer' && this.directPeerServer) {
         this.directPeerServer.handleUpgrade(req, socket, head);
+        return;
+      }
+      if (pathname === '/web/v1/bridge') {
+        const webAuth = this.options.webAuth;
+        if (!webAuth?.isWebEnabled() || !this.webBridge) {
+          socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+        const originCheck = validateSameOriginRequest(req);
+        if (!originCheck.ok) {
+          socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+        const session = webAuth.authenticateCookie(req.headers.cookie);
+        if (!session) {
+          socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+        this.webBridge.handleUpgrade(req, socket, head, session);
         return;
       }
       socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
@@ -480,6 +700,7 @@ export class MeshCenterServer {
   }
 
   async stop(): Promise<void> {
+    this.webBridge?.closeAll();
     this.relayServer?.closeAll();
     this.lanShortCodeSessions.clear();
     this.pairSlots.clear();
@@ -593,6 +814,16 @@ export class MeshCenterServer {
   }
 
   private async handleHttp(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    const access = this.checkInboundAccess(req);
+    if (!access.allowed) {
+      writeJson(res, 403, {
+        error: 'inbound_scope_denied',
+        scope: access.scope,
+        message: access.reason ?? 'Inbound connection rejected by device Mesh address policy',
+      });
+      return;
+    }
+
     const method = (req.method ?? 'GET').toUpperCase();
     const url = new URL(req.url ?? '/', 'https://localhost');
     const pathname = url.pathname;
@@ -612,6 +843,15 @@ export class MeshCenterServer {
         latestSeq: this.verifiedState?.latestSeq ?? -1,
         caFingerprint: this.caFingerprint?.base32 ?? null,
         peerDeviceId: this.options.peerSecret?.deviceId ?? this.options.centerSecret.deviceId,
+        allowedInboundScopes: {
+          lan: this.connectionAddresses.allowLan,
+          tailscale:
+            this.connectionAddresses.allowTailscale &&
+            Boolean(this.connectionAddresses.tailscaleAddress),
+          public:
+            this.connectionAddresses.allowPublic &&
+            Boolean(this.connectionAddresses.publicAddress),
+        },
       });
       return;
     }
@@ -1038,12 +1278,415 @@ export class MeshCenterServer {
       return;
     }
 
-    // 9. Optional Team Browser HTTPS Gateway (Web SPA at `/`) with symlink & sibling-prefix traversal protection
-    if (method === 'GET' && this.options.webDistDir) {
+    // 9. LodyNest Web (STRICTLY opt-in: default-closed -> 404 unless webAuth.isWebEnabled() === true)
+    if (this.options.webAuth?.isWebEnabled()) {
+      const handled = await this.handleWebRoute(req, res, method, pathname, rawBody);
+      if (handled) return;
+    }
+
+    writeJson(res, 404, { error: 'not_found' });
+  }
+
+  private writeWebError(res: http.ServerResponse, err: unknown): void {
+    if (err instanceof MeshWebAuthError) {
+      const headers: Record<string, string | number> = {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      };
+      if (err.retryAfterSeconds !== undefined) {
+        headers['Retry-After'] = String(err.retryAfterSeconds);
+      }
+      const body = JSON.stringify({ error: err.code, message: err.message });
+      headers['Content-Length'] = Buffer.byteLength(body);
+      res.writeHead(err.status, headers);
+      res.end(body);
+      return;
+    }
+    writeJson(res, 500, {
+      error: 'web_internal_error',
+      message: err instanceof Error ? err.message : String(err),
+    });
+  }
+
+  private writeWebJson(
+    res: http.ServerResponse,
+    status: number,
+    payload: unknown,
+    extraHeaders?: Record<string, string>
+  ): void {
+    const text = JSON.stringify(payload);
+    res.writeHead(status, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Length': Buffer.byteLength(text),
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      ...extraHeaders,
+    });
+    res.end(text);
+  }
+
+  private async handleWebRoute(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    method: string,
+    pathname: string,
+    rawBody: Buffer
+  ): Promise<boolean> {
+    const webAuth = this.options.webAuth;
+    if (!webAuth || !webAuth.isWebEnabled()) return false;
+
+    const rawHost = Array.isArray(req.headers.host) ? req.headers.host[0] : req.headers.host;
+    const remoteIp =
+      (this.options.resolveRemoteAddress ? this.options.resolveRemoteAddress(req) : req.socket.remoteAddress) ??
+      '';
+    const userAgent = String(req.headers['user-agent'] ?? '');
+
+    // 9a. Login Gate static assets (tiny CSS/JS, zero business code)
+    if (method === 'GET' && pathname === '/web/v1/assets/login.css') {
+      const css = renderMeshWebLoginCss();
+      res.writeHead(200, {
+        'Content-Type': 'text/css; charset=utf-8',
+        'Content-Length': Buffer.byteLength(css),
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      res.end(css);
+      return true;
+    }
+    if (method === 'GET' && pathname === '/web/v1/assets/login.js') {
+      const js = renderMeshWebLoginJs();
+      res.writeHead(200, {
+        'Content-Type': 'application/javascript; charset=utf-8',
+        'Content-Length': Buffer.byteLength(js),
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      res.end(js);
+      return true;
+    }
+
+    // 9b. Controlled Private Root CA Trust Bootstrap (only active when Web is enabled)
+    if (method === 'GET' && (pathname === '/bootstrap' || pathname === '/bootstrap/')) {
+      if (!this.caFingerprint) {
+        writeJson(res, 503, { error: 'pki_unavailable' });
+        return true;
+      }
+      const html = renderMeshWebBootstrapHtml({
+        origin: `https://${rawHost || `127.0.0.1:${this.port}`}`,
+        caFingerprint: this.caFingerprint,
+        passkeyRpId: webAuth.getConfig().passkeyRpId,
+      });
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Content-Length': Buffer.byteLength(html),
+        'Cache-Control': 'no-store',
+        'Content-Security-Policy': buildMeshWebCspHeader(),
+        'Referrer-Policy': 'no-referrer',
+        'X-Content-Type-Options': 'nosniff',
+        'X-Frame-Options': 'DENY',
+      });
+      res.end(html);
+      return true;
+    }
+    if (method === 'GET' && pathname === '/bootstrap/ca.crt') {
+      res.writeHead(200, {
+        'Content-Type': 'application/x-x509-ca-cert',
+        'Content-Disposition': 'attachment; filename="lodynest-mesh-ca.crt"',
+        'Content-Length': Buffer.byteLength(this.caCertPem),
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      res.end(this.caCertPem);
+      return true;
+    }
+    if (method === 'GET' && pathname === '/bootstrap/lodynest.mobileconfig') {
+      const xml = generateAppleMobileConfig({
+        caCertPem: this.caCertPem,
+        serverLabel: webAuth.getConfig().passkeyRpId ?? rawHost ?? 'LodyNest Mesh',
+      });
+      res.writeHead(200, {
+        'Content-Type': 'application/x-apple-aspen-config; charset=utf-8',
+        'Content-Disposition': 'attachment; filename="lodynest-mesh-ca.mobileconfig"',
+        'Content-Length': Buffer.byteLength(xml),
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      res.end(xml);
+      return true;
+    }
+
+    // 9c. Web Auth & Passkey APIs
+    if (pathname.startsWith('/web/v1/')) {
+      try {
+        if (method === 'GET' && pathname === '/web/v1/auth/status') {
+          const session = webAuth.authenticateCookie(req.headers.cookie);
+          this.writeWebJson(res, 200, {
+            ...webAuth.getPublicStatus(rawHost ?? null),
+            authenticated: Boolean(session),
+          });
+          return true;
+        }
+
+        // Enforce strict same-origin + custom header CSRF protection on all state-changing Web endpoints
+        if (method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE') {
+          const csrf = validateSameOriginRequest(req, { requireCsrfHeader: true });
+          if (!csrf.ok) {
+            writeJson(res, 403, { error: csrf.reason, message: 'Cross-origin or missing CSRF header rejected.' });
+            return true;
+          }
+        }
+
+        if (method === 'POST' && pathname === '/web/v1/auth/login/password') {
+          const body = parseJsonBuffer<{ password?: string }>(rawBody);
+          const issued = webAuth.authenticateWithPassword({
+            password: typeof body.password === 'string' ? body.password : '',
+            remoteIp,
+            userAgent,
+          });
+          this.writeWebJson(
+            res,
+            200,
+            { ok: true, sessionId: issued.session.sessionId, authMethod: 'password' },
+            { 'Set-Cookie': issued.setCookieHeader }
+          );
+          return true;
+        }
+
+        if (method === 'POST' && pathname === '/web/v1/auth/passkey/login/options') {
+          const opts = webAuth.beginPasskeyLogin({ requestHost: rawHost ?? null, remoteIp });
+          this.writeWebJson(res, 200, opts);
+          return true;
+        }
+
+        if (method === 'POST' && pathname === '/web/v1/auth/passkey/login/verify') {
+          const body = parseJsonBuffer<{
+            challenge?: string;
+            credentialId?: string;
+            clientDataJSON?: string;
+            authenticatorData?: string;
+            signature?: string;
+          }>(rawBody);
+          if (
+            typeof body.challenge !== 'string' ||
+            typeof body.credentialId !== 'string' ||
+            typeof body.clientDataJSON !== 'string' ||
+            typeof body.authenticatorData !== 'string' ||
+            typeof body.signature !== 'string'
+          ) {
+            throw new MeshWebAuthError('malformed_passkey_assertion', 'Missing Passkey assertion fields.', 400);
+          }
+          const issued = webAuth.finishPasskeyLogin({
+            challenge: body.challenge,
+            credentialId: body.credentialId,
+            clientDataJSON: body.clientDataJSON,
+            authenticatorData: body.authenticatorData,
+            signature: body.signature,
+            remoteIp,
+            userAgent,
+          });
+          this.writeWebJson(
+            res,
+            200,
+            {
+              ok: true,
+              sessionId: issued.session.sessionId,
+              authMethod: 'passkey',
+              passkeyOnlyActivated: issued.passkeyOnlyActivated,
+            },
+            { 'Set-Cookie': issued.setCookieHeader }
+          );
+          return true;
+        }
+
+        if (method === 'POST' && pathname === '/web/v1/auth/passkey/enroll/options') {
+          const session = webAuth.authenticateCookie(req.headers.cookie);
+          const body = parseJsonBuffer<{ enrollToken?: string; label?: string }>(rawBody);
+          const opts = webAuth.beginPasskeyEnrollment({
+            requestHost: rawHost ?? null,
+            session,
+            enrollToken: typeof body.enrollToken === 'string' ? body.enrollToken : null,
+            label: typeof body.label === 'string' ? body.label : null,
+            remoteIp,
+          });
+          this.writeWebJson(res, 200, opts);
+          return true;
+        }
+
+        if (method === 'POST' && pathname === '/web/v1/auth/passkey/enroll/verify') {
+          const body = parseJsonBuffer<{
+            challenge?: string;
+            clientDataJSON?: string;
+            attestationObject?: string;
+            transports?: string[];
+            label?: string;
+          }>(rawBody);
+          if (
+            typeof body.challenge !== 'string' ||
+            typeof body.clientDataJSON !== 'string' ||
+            typeof body.attestationObject !== 'string'
+          ) {
+            throw new MeshWebAuthError('malformed_passkey_attestation', 'Missing Passkey registration fields.', 400);
+          }
+          const result = webAuth.finishPasskeyEnrollment({
+            challenge: body.challenge,
+            clientDataJSON: body.clientDataJSON,
+            attestationObject: body.attestationObject,
+            transports: body.transports,
+            label: body.label,
+            remoteIp,
+            userAgent,
+          });
+          this.writeWebJson(
+            res,
+            200,
+            {
+              ok: true,
+              passkey: result.passkey,
+              requiresAssertionVerification: result.requiresAssertionVerification,
+              verifyAssertionOptions: result.verifyAssertionOptions,
+            },
+            result.session ? { 'Set-Cookie': result.session.setCookieHeader } : undefined
+          );
+          return true;
+        }
+
+        // Everything below under `/web/v1/*` requires an authenticated Web session cookie!
+        const session = webAuth.authenticateCookie(req.headers.cookie);
+        if (!session) {
+          writeJson(res, 401, { error: 'unauthorized' });
+          return true;
+        }
+
+        if (method === 'POST' && pathname === '/web/v1/auth/logout') {
+          webAuth.revokeSession(session.sessionId);
+          this.writeWebJson(res, 200, { ok: true }, { 'Set-Cookie': buildSessionClearCookieHeader() });
+          return true;
+        }
+
+        if (method === 'GET' && pathname === '/web/v1/auth/sessions') {
+          const snap = webAuth.getAdminSnapshot();
+          this.writeWebJson(res, 200, {
+            authMode: snap.authMode,
+            hasPassword: snap.hasPassword,
+            passkeyRpId: snap.passkeyRpId,
+            passkeys: snap.passkeys,
+            sessions: snap.activeSessions.map((s) => ({
+              ...s,
+              current: s.sessionId === session.sessionId,
+            })),
+          });
+          return true;
+        }
+
+        if (method === 'POST' && pathname === '/web/v1/auth/sessions/revoke-all') {
+          const count = webAuth.revokeAllSessions();
+          this.writeWebJson(
+            res,
+            200,
+            { ok: true, revokedCount: count },
+            { 'Set-Cookie': buildSessionClearCookieHeader() }
+          );
+          return true;
+        }
+
+        if (method === 'DELETE' && pathname.startsWith('/web/v1/auth/sessions/')) {
+          const targetId = decodeURIComponent(pathname.slice('/web/v1/auth/sessions/'.length));
+          const revoked = webAuth.revokeSession(targetId);
+          const extra =
+            targetId === session.sessionId ? { 'Set-Cookie': buildSessionClearCookieHeader() } : undefined;
+          this.writeWebJson(res, revoked ? 200 : 404, { ok: revoked }, extra);
+          return true;
+        }
+
+        if (method === 'GET' && pathname === '/web/v1/passkeys') {
+          this.writeWebJson(res, 200, { passkeys: webAuth.getAdminSnapshot().passkeys });
+          return true;
+        }
+
+        if (method === 'DELETE' && pathname.startsWith('/web/v1/passkeys/')) {
+          const credId = decodeURIComponent(pathname.slice('/web/v1/passkeys/'.length));
+          webAuth.revokePasskey(credId);
+          this.writeWebJson(res, 200, { ok: true });
+          return true;
+        }
+
+        if (method === 'PATCH' && pathname === '/web/v1/auth/settings') {
+          const body = parseJsonBuffer<{
+            newPassword?: string;
+            authMode?: 'password' | 'password-and-passkey' | 'passkey-only';
+            passkeyRpId?: string | null;
+          }>(rawBody);
+          if (body.passkeyRpId !== undefined) {
+            webAuth.setPasskeyRpConfig({ rpId: body.passkeyRpId });
+            this.reloadTlsContext();
+          }
+          if (body.authMode !== undefined) {
+            webAuth.setAuthMode(body.authMode, { newPassword: body.newPassword });
+          } else if (body.newPassword !== undefined) {
+            webAuth.setPassword(body.newPassword);
+          }
+          this.writeWebJson(res, 200, { ok: true, status: webAuth.getPublicStatus(rawHost ?? null) });
+          return true;
+        }
+
+        if (method === 'GET' && pathname.startsWith('/web/v1/resource/')) {
+          if (!this.webBridge) {
+            writeJson(res, 503, { error: 'web_bridge_unavailable' });
+            return true;
+          }
+          await this.webBridge.handleResourceRequest(req, res, session);
+          return true;
+        }
+
+        writeJson(res, 404, { error: 'web_route_not_found' });
+        return true;
+      } catch (err) {
+        this.writeWebError(res, err);
+        return true;
+      }
+    }
+
+    // 9d. Two-Stage Static SPA Gating: unauthenticated browsers NEVER receive the main app bundle!
+    if (method !== 'GET' && method !== 'HEAD') {
+      return false;
+    }
+
+    const session = webAuth.authenticateCookie(req.headers.cookie);
+    const hasFileExt = /\.[a-z0-9]{1,8}$/i.test(pathname);
+    const isPublicIcon =
+      pathname === '/favicon.ico' ||
+      pathname === '/favicon.svg' ||
+      pathname === '/apple-touch-icon.png';
+
+    if (!session) {
+      if (hasFileExt && !isPublicIcon && !pathname.endsWith('.html')) {
+        writeJson(res, 401, { error: 'unauthorized' });
+        return true;
+      }
+      if (!isPublicIcon) {
+        const html = renderMeshWebLoginHtml();
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Content-Length': Buffer.byteLength(html),
+          'Cache-Control': 'no-store',
+          'Content-Security-Policy': buildMeshWebCspHeader(),
+          'Referrer-Policy': 'no-referrer',
+          'X-Content-Type-Options': 'nosniff',
+          'X-Frame-Options': 'DENY',
+        });
+        res.end(method === 'HEAD' ? undefined : html);
+        return true;
+      }
+    }
+
+    // Authenticated browser (or public favicon): serve from `webDistDir` with symlink/traversal guard + SPA fallback
+    if (this.options.webDistDir) {
       try {
         const realRoot = fs.realpathSync(this.options.webDistDir);
         const safeRel = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
         const candidate = path.resolve(realRoot, safeRel);
+        let targetFile: string | null = null;
         if (fs.existsSync(candidate)) {
           const realCandidate = fs.realpathSync(candidate);
           const rel = path.relative(realRoot, realCandidate);
@@ -1053,25 +1696,57 @@ export class MeshCenterServer {
             !path.isAbsolute(rel) &&
             fs.statSync(realCandidate).isFile()
           ) {
-            const data = fs.readFileSync(realCandidate);
-            const ext = path.extname(realCandidate).toLowerCase();
-            const contentType = STATIC_MIME_TYPES[ext] ?? 'application/octet-stream';
-            res.writeHead(200, {
-              'Content-Type': contentType,
-              'Content-Length': data.length,
-              'Cache-Control': 'no-store',
-              'X-Content-Type-Options': 'nosniff',
-            });
-            res.end(data);
-            return;
+            targetFile = realCandidate;
           }
         }
+        // SPA client-side route fallback to index.html (never for missing asset files)
+        if (!targetFile && session && !hasFileExt) {
+          const indexCandidate = path.resolve(realRoot, 'index.html');
+          if (fs.existsSync(indexCandidate)) {
+            targetFile = fs.realpathSync(indexCandidate);
+          }
+        }
+        if (targetFile) {
+          const data = fs.readFileSync(targetFile);
+          const ext = path.extname(targetFile).toLowerCase();
+          const contentType = STATIC_MIME_TYPES[ext] ?? 'application/octet-stream';
+          const isHtml = ext === '.html';
+          const isImmutableAsset = safeRel.startsWith('assets/');
+          res.writeHead(200, {
+            'Content-Type': contentType,
+            'Content-Length': data.length,
+            'Cache-Control': isImmutableAsset ? 'private, max-age=31536000, immutable' : 'no-store',
+            'X-Content-Type-Options': 'nosniff',
+            ...(isHtml
+              ? {
+                  'Content-Security-Policy': buildMeshWebCspHeader(),
+                  'Referrer-Policy': 'no-referrer',
+                  'X-Frame-Options': 'DENY',
+                }
+              : {}),
+          });
+          res.end(method === 'HEAD' ? undefined : data);
+          return true;
+        }
       } catch {
-        // Invalid path or broken symlink -> 404
+        // Invalid path or broken symlink -> fall through
       }
     }
 
-    writeJson(res, 404, { error: 'not_found' });
+    if (session && !hasFileExt) {
+      const fallback = `<!doctype html><html><body style="font-family:system-ui;padding:32px"><h1>LodyNest Web</h1><p>Authenticated, but the Web UI bundle (<code>web-mesh-dist/</code>) is not installed on this node.</p></body></html>`;
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Content-Length': Buffer.byteLength(fallback),
+        'Cache-Control': 'no-store',
+        'Content-Security-Policy': buildMeshWebCspHeader(),
+        'X-Content-Type-Options': 'nosniff',
+      });
+      res.end(method === 'HEAD' ? undefined : fallback);
+      return true;
+    }
+
+    return false;
   }
 
   private checkLoginRateLimit(key: string): boolean {

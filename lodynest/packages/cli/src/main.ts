@@ -137,6 +137,37 @@ export function resolveDefaultWebDistDir(options: {
   return undefined;
 }
 
+export function resolveDefaultWebMeshDistDir(options: {
+  explicitDir?: string;
+  env?: NodeJS.ProcessEnv;
+  cliSourceDir?: string;
+  execDir?: string;
+} = {}): string | undefined {
+  const explicit = options.explicitDir?.trim();
+  if (explicit) return path.resolve(explicit);
+
+  const env = options.env ?? process.env;
+  const fromEnv = env.LODYNEST_WEB_MESH_DIST?.trim() || env.LODYNEST_WEB_MESH_DIST_DIR?.trim();
+  if (fromEnv) return path.resolve(fromEnv);
+
+  const cliDir = options.cliSourceDir ?? CLI_SOURCE_DIR;
+  const execDir = options.execDir ?? path.dirname(process.execPath);
+  const candidates = [
+    path.resolve(execDir, 'web-mesh-dist'),
+    path.resolve(execDir, '../web-mesh-dist'),
+    path.resolve(cliDir, '../../../web-mesh-dist'),
+    path.resolve(cliDir, '../../../apps/web-mesh/dist'),
+    path.resolve(cliDir, '../web-mesh-dist'),
+  ];
+
+  for (const dir of candidates) {
+    if (fs.existsSync(path.join(dir, 'index.html'))) {
+      return dir;
+    }
+  }
+  return undefined;
+}
+
 export function resolveVendorCliEntry(options: {
   isCloud: boolean;
   env?: NodeJS.ProcessEnv;

@@ -80,6 +80,30 @@ function resolveDesktopIconPath(filename: 'icon.png' | 'icon-mac.padded.png'): s
   return undefined;
 }
 
+function resolveLocalWebMeshDistDir(): string | undefined {
+  const envDir = process.env.LODYNEST_WEB_MESH_DIST_DIR?.trim();
+  const resourcesPath =
+    typeof process.resourcesPath === 'string' && process.resourcesPath.length > 0
+      ? process.resourcesPath
+      : undefined;
+  const candidates = [
+    envDir ? path.resolve(envDir) : undefined,
+    resourcesPath ? path.join(resourcesPath, 'web-mesh-dist') : undefined,
+    path.resolve(currentDir, 'web-mesh-dist'),
+    path.resolve(currentDir, '../web-mesh-dist'),
+    path.resolve(currentDir, '../../web-mesh-dist'),
+    path.resolve(currentDir, '../../../web-mesh-dist'),
+    path.resolve(currentDir, '../../web-mesh/dist'),
+  ].filter((dir): dir is string => Boolean(dir));
+
+  for (const dir of candidates) {
+    if (fs.existsSync(path.join(dir, 'index.html'))) {
+      return dir;
+    }
+  }
+  return undefined;
+}
+
 function resolveLocalWebDistDir(): string | undefined {
   const resourcesPath =
     typeof process.resourcesPath === 'string' && process.resourcesPath.length > 0
@@ -256,7 +280,7 @@ function getDesktopMesh(): DesktopMeshManager {
   if (!desktopMeshInstance) {
     desktopMeshInstance = new DesktopMeshManager({
       localLodyDataDir: launchContext.runtimeEnv.LODY_DATA_DIR || resolveLocalModePaths().dataDir,
-      resolveWebDistDir: resolveLocalWebDistDir,
+      resolveWebDistDir: resolveLocalWebMeshDistDir,
       onStateChange: (snapshot) => {
         const safeSnapshot = toRendererMeshSnapshot(snapshot);
         for (const win of BrowserWindow.getAllWindows()) {
@@ -273,6 +297,13 @@ function getDesktopMesh(): DesktopMeshManager {
         else if (level === 'warn') console.warn(message);
         else console.info(message);
       },
+    });
+    desktopMeshInstance.onRemoteIpcPush((channel, payload) => {
+      for (const win of BrowserWindow.getAllWindows()) {
+        if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+          win.webContents.send('lodynest:mesh:ipc-push', { channel, payload });
+        }
+      }
     });
   }
   return desktopMeshInstance;
@@ -988,6 +1019,127 @@ function registerIpcHandlers(): void {
   ipcMain.handle('lodynest:mesh:refresh-workspaces', async (evt) => {
     assertTrustedIpcSender(evt);
     return getDesktopMesh().refreshWorkspaces();
+  });
+  ipcMain.handle('lodynest:mesh:update-connection-addresses', async (evt, input) => {
+    assertTrustedIpcSender(evt);
+    const obj = requirePlainObject(input, 'mesh:update-connection-addresses');
+    return toRendererMeshSnapshot(
+      await getDesktopMesh().updateConnectionAddresses(
+        obj as Parameters<DesktopMeshManager['updateConnectionAddresses']>[0]
+      )
+    );
+  });
+
+  // LodyNest Web Admin IPCs
+  ipcMain.handle('lodynest:mesh:web:enable', async (evt, input) => {
+    assertTrustedIpcSender(evt);
+    const obj = input !== undefined && input !== null ? requirePlainObject(input, 'mesh:web:enable') : {};
+    const res = await getDesktopMesh().enableWeb(
+      obj as Parameters<DesktopMeshManager['enableWeb']>[0]
+    );
+    return {
+      ...res,
+      snapshot: toRendererMeshSnapshot(res.snapshot),
+    };
+  });
+  ipcMain.handle('lodynest:mesh:web:disable', async (evt) => {
+    assertTrustedIpcSender(evt);
+    return toRendererMeshSnapshot(await getDesktopMesh().disableWeb());
+  });
+  ipcMain.handle('lodynest:mesh:web:set-password', async (evt, input) => {
+    assertTrustedIpcSender(evt);
+    const obj = requirePlainObject(input, 'mesh:web:set-password');
+    const password = requireNonEmptyString(obj['password'], 'password');
+    return toRendererMeshSnapshot(await getDesktopMesh().setWebPassword(password));
+  });
+  ipcMain.handle('lodynest:mesh:web:set-auth-mode', async (evt, input) => {
+    assertTrustedIpcSender(evt);
+    const obj = requirePlainObject(input, 'mesh:web:set-auth-mode');
+    const mode = obj['mode'];
+    if (mode !== 'password' && mode !== 'password-and-passkey' && mode !== 'passkey-only') {
+      throw new Error('Invalid Web auth mode');
+    }
+    const newPassword = typeof obj['newPassword'] === 'string' ? obj['newPassword'] : undefined;
+    return toRendererMeshSnapshot(
+      await getDesktopMesh().setWebAuthMode(mode, newPassword ? { newPassword } : undefined)
+    );
+  });
+  ipcMain.handle('lodynest:mesh:web:set-rp-config', async (evt, input) => {
+    assertTrustedIpcSender(evt);
+    const obj = requirePlainObject(input, 'mesh:web:set-rp-config');
+    return toRendererMeshSnapshot(
+      await getDesktopMesh().setWebPasskeyRpConfig({
+        rpId: obj['rpId'] === null ? null : typeof obj['rpId'] === 'string' ? obj['rpId'] : undefined,
+        rpName: obj['rpName'] === null ? null : typeof obj['rpName'] === 'string' ? obj['rpName'] : undefined,
+      })
+    );
+  });
+  ipcMain.handle('lodynest:mesh:web:create-enroll-link', async (evt, input) => {
+    assertTrustedIpcSender(evt);
+    const obj = input !== undefined && input !== null ? requirePlainObject(input, 'mesh:web:create-enroll-link') : {};
+    const res = await getDesktopMesh().createWebPasskeyEnrollLink(
+      obj as Parameters<DesktopMeshManager['createWebPasskeyEnrollLink']>[0]
+    );
+    return {
+      ...res,
+      snapshot: toRendererMeshSnapshot(res.snapshot),
+    };
+  });
+  ipcMain.handle('lodynest:mesh:web:revoke-passkey', async (evt, input) => {
+    assertTrustedIpcSender(evt);
+    const obj = requirePlainObject(input, 'mesh:web:revoke-passkey');
+    const credentialId = requireNonEmptyString(obj['credentialId'], 'credentialId');
+    return toRendererMeshSnapshot(await getDesktopMesh().revokeWebPasskey(credentialId));
+  });
+  ipcMain.handle('lodynest:mesh:web:revoke-session', async (evt, input) => {
+    assertTrustedIpcSender(evt);
+    const obj = requirePlainObject(input, 'mesh:web:revoke-session');
+    const sessionId = requireNonEmptyString(obj['sessionId'], 'sessionId');
+    return toRendererMeshSnapshot(await getDesktopMesh().revokeWebSession(sessionId));
+  });
+  ipcMain.handle('lodynest:mesh:web:revoke-all-sessions', async (evt) => {
+    assertTrustedIpcSender(evt);
+    const res = await getDesktopMesh().revokeAllWebSessions();
+    return {
+      revokedCount: res.revokedCount,
+      snapshot: toRendererMeshSnapshot(res.snapshot),
+    };
+  });
+  ipcMain.handle('lodynest:mesh:web:set-tls-cert', async (evt, input) => {
+    assertTrustedIpcSender(evt);
+    const obj = requirePlainObject(input, 'mesh:web:set-tls-cert');
+    return toRendererMeshSnapshot(
+      await getDesktopMesh().setWebCustomTlsCert({
+        certPath: typeof obj['certPath'] === 'string' && obj['certPath'].trim() ? obj['certPath'].trim() : null,
+        keyPath: typeof obj['keyPath'] === 'string' && obj['keyPath'].trim() ? obj['keyPath'].trim() : null,
+      })
+    );
+  });
+  ipcMain.handle('lodynest:mesh:web:reset-auth', async (evt, input) => {
+    assertTrustedIpcSender(evt);
+    const obj = input !== undefined && input !== null ? requirePlainObject(input, 'mesh:web:reset-auth') : {};
+    return toRendererMeshSnapshot(
+      await getDesktopMesh().resetWebAuth({
+        ...(typeof obj['newPassword'] === 'string' && obj['newPassword'] ? { newPassword: obj['newPassword'] } : {}),
+        keepEnabled: obj['keepEnabled'] === true,
+      })
+    );
+  });
+
+  // Desktop Renderer Remote Mesh Data Plane v7 & RPC IPC Bridge
+  ipcMain.handle('lodynest:mesh:ipc-invoke', async (evt, input) => {
+    assertTrustedIpcSender(evt);
+    const obj = requirePlainObject(input, 'mesh:ipc-invoke');
+    const channel = requireNonEmptyString(obj['channel'], 'channel');
+    const args = Array.isArray(obj['args']) ? obj['args'] : [];
+    return await getDesktopMesh().invokeRemoteMeshIpc(channel, args);
+  });
+  ipcMain.handle('lodynest:mesh:ipc-send', async (evt, input) => {
+    assertTrustedIpcSender(evt);
+    const obj = requirePlainObject(input, 'mesh:ipc-send');
+    const channel = requireNonEmptyString(obj['channel'], 'channel');
+    await getDesktopMesh().sendRemoteMeshIpc(channel, obj['payload']);
+    return { ok: true };
   });
 }
 

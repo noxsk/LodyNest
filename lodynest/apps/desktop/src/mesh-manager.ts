@@ -16,14 +16,26 @@ import {
   resolveDefaultMeshDataDir,
   UpstreamLocalCliIpcAdapter,
   type LoopbackWorkspaceEntry,
+  type MeshConnectionAddressConfig,
+  type MeshInProcessClientHandle,
   type MeshNodeSnapshot,
+  type MeshWebAdminSnapshot,
+  type MeshWebBridge,
+  type WebAuthMode,
 } from '../../../packages/mesh-daemon/src/index.ts';
+import {
+  DEFAULT_MESH_CONNECTION_ADDRESSES,
+  normalizePersistedConnectionAddressConfig,
+  resolveMeshConnectionPlan,
+  validateMeshConnectionAddressConfig,
+} from '../../../packages/mesh-transport/src/index.ts';
 
 export interface DesktopMeshPreferences {
   version: 1;
   enabled: boolean;
   port: number;
   deviceName?: string;
+  connectionAddresses: MeshConnectionAddressConfig;
 }
 
 export interface DesktopMeshDeviceSummary {
@@ -57,6 +69,13 @@ interface InternalActivePairing extends DesktopMeshPublicActivePairing {
   pairSecret: string;
 }
 
+export interface DesktopMeshWebSnapshot extends MeshWebAdminSnapshot {
+  urls: string[];
+  bootstrapUrl: string | null;
+  listenPort: number | null;
+  caFingerprint: string | null;
+}
+
 export interface DesktopMeshStateSnapshot extends MeshNodeSnapshot {
   preferences: DesktopMeshPreferences;
   devices: DesktopMeshDeviceSummary[];
@@ -64,6 +83,7 @@ export interface DesktopMeshStateSnapshot extends MeshNodeSnapshot {
   grants: MeshGrant[];
   workspaces: LoopbackWorkspaceEntry[];
   activePairing: DesktopMeshPublicActivePairing | null;
+  web: DesktopMeshWebSnapshot;
   lastError: string | null;
 }
 
@@ -77,6 +97,7 @@ export function readDesktopMeshPreferences(dataDir?: string): DesktopMeshPrefere
     version: 1,
     enabled: false,
     port: MESH_DEFAULT_PORT,
+    connectionAddresses: { ...DEFAULT_MESH_CONNECTION_ADDRESSES },
   };
   if (!fs.existsSync(filePath)) return defaults;
   try {
@@ -88,6 +109,10 @@ export function readDesktopMeshPreferences(dataDir?: string): DesktopMeshPrefere
       parsed.port <= 65535
         ? parsed.port
         : MESH_DEFAULT_PORT;
+    const connectionAddresses = normalizePersistedConnectionAddressConfig(
+      parsed.connectionAddresses,
+      port
+    );
     return {
       version: 1,
       enabled: parsed.enabled === true,
@@ -95,6 +120,7 @@ export function readDesktopMeshPreferences(dataDir?: string): DesktopMeshPrefere
       ...(typeof parsed.deviceName === 'string' && parsed.deviceName.trim()
         ? { deviceName: parsed.deviceName.trim() }
         : {}),
+      connectionAddresses,
     };
   } catch {
     return defaults;
@@ -102,16 +128,25 @@ export function readDesktopMeshPreferences(dataDir?: string): DesktopMeshPrefere
 }
 
 export function writeDesktopMeshPreferences(
-  prefs: DesktopMeshPreferences,
+  prefs: Omit<DesktopMeshPreferences, 'connectionAddresses'> & {
+    connectionAddresses?: Partial<MeshConnectionAddressConfig>;
+  },
   dataDir?: string
 ): DesktopMeshPreferences {
+  const normalized: DesktopMeshPreferences = {
+    ...prefs,
+    connectionAddresses: normalizePersistedConnectionAddressConfig(
+      prefs.connectionAddresses,
+      prefs.port || MESH_DEFAULT_PORT
+    ),
+  };
   const filePath = resolveDesktopMeshPrefsPath(dataDir);
   fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(filePath, `${JSON.stringify(prefs, null, 2)}\n`, {
+  fs.writeFileSync(filePath, `${JSON.stringify(normalized, null, 2)}\n`, {
     encoding: 'utf8',
     mode: 0o600,
   });
-  return prefs;
+  return normalized;
 }
 
 export interface DesktopMeshManagerOptions {
@@ -137,6 +172,9 @@ export class DesktopMeshManager {
   private pendingJoinTimer: ReturnType<typeof setInterval> | null = null;
   private cachedWorkspaces: LoopbackWorkspaceEntry[] = [];
   private lastError: string | null = null;
+  private remoteIpcClient: MeshInProcessClientHandle | null = null;
+  private remoteIpcBridge: MeshWebBridge | null = null;
+  private remoteIpcPushListeners = new Set<(channel: string, payload: unknown) => void>();
 
   constructor(options: DesktopMeshManagerOptions) {
     this.dataDir = resolveDefaultMeshDataDir(options.dataDir);
@@ -212,15 +250,32 @@ export class DesktopMeshManager {
       : [];
 
     const grants = state ? [...state.grants.values()] : [];
+    const prefs = this.getPreferences();
+
+    let effectiveConnectionAddresses = base.connectionAddresses;
+    let effectiveResolvedEndpoints = base.resolvedEndpoints;
+    if (!base.initialized) {
+      effectiveConnectionAddresses = prefs.connectionAddresses;
+      const plan = resolveMeshConnectionPlan({
+        config: prefs.connectionAddresses,
+        listenPort: prefs.port,
+        listenHost: '0.0.0.0',
+        discoveredLanIpv4s: base.detectedLanIpv4s,
+      });
+      effectiveResolvedEndpoints = plan.endpoints;
+    }
 
     return {
       ...base,
-      preferences: this.getPreferences(),
+      connectionAddresses: effectiveConnectionAddresses,
+      resolvedEndpoints: effectiveResolvedEndpoints,
+      preferences: prefs,
       devices,
       members,
       grants,
       workspaces: this.cachedWorkspaces,
       activePairing: this.toPublicActivePairing(this.activePairing),
+      web: this.node.getWebAdminSnapshot(),
       lastError: this.lastError,
     };
   }
@@ -243,10 +298,13 @@ export class DesktopMeshManager {
     ownerEmail?: string;
     ownerPassword?: string;
     deviceName?: string;
+    connectionAddresses?: Partial<MeshConnectionAddressConfig>;
   }): Promise<DesktopMeshStateSnapshot> {
     this.lastError = null;
     try {
-      const port = input.port ?? this.getPreferences().port ?? MESH_DEFAULT_PORT;
+      const prefs = this.getPreferences();
+      const port = input.port ?? prefs.port ?? MESH_DEFAULT_PORT;
+      const connectionAddresses = input.connectionAddresses ?? prefs.connectionAddresses;
       await this.node.createNetwork({
         mode: input.mode,
         networkName: input.networkName,
@@ -257,17 +315,59 @@ export class DesktopMeshManager {
         ownerEmail: input.ownerEmail,
         ownerPassword: input.ownerPassword,
         deviceName: input.deviceName,
+        connectionAddresses,
       });
+      const nodeSnap = this.node.getSnapshot();
       writeDesktopMeshPreferences(
         {
           version: 1,
           enabled: true,
-          port: this.node.getSnapshot().listenPort ?? port,
-          deviceName: input.deviceName ?? this.getPreferences().deviceName,
+          port: nodeSnap.listenPort ?? port,
+          deviceName: input.deviceName ?? prefs.deviceName,
+          connectionAddresses: nodeSnap.connectionAddresses,
         },
         this.dataDir
       );
       await this.refreshWorkspaces();
+      return this.getSnapshot();
+    } catch (err) {
+      this.lastError = err instanceof Error ? err.message : String(err);
+      this.emit();
+      throw err;
+    }
+  }
+
+  async updateConnectionAddresses(
+    input: Partial<MeshConnectionAddressConfig>
+  ): Promise<DesktopMeshStateSnapshot> {
+    this.lastError = null;
+    try {
+      const prefs = this.getPreferences();
+      if (this.node.getSnapshot().initialized) {
+        const updated = await this.node.updateConnectionAddresses(input);
+        writeDesktopMeshPreferences(
+          {
+            ...prefs,
+            connectionAddresses: updated.connectionAddresses,
+          },
+          this.dataDir
+        );
+        if (updated.running) {
+          await this.refreshWorkspaces();
+        } else {
+          this.emit();
+        }
+        return this.getSnapshot();
+      }
+      const validated = validateMeshConnectionAddressConfig(input, prefs.port);
+      writeDesktopMeshPreferences(
+        {
+          ...prefs,
+          connectionAddresses: validated,
+        },
+        this.dataDir
+      );
+      this.emit();
       return this.getSnapshot();
     } catch (err) {
       this.lastError = err instanceof Error ? err.message : String(err);
@@ -296,6 +396,9 @@ export class DesktopMeshManager {
   async stop(options?: { persistDisabled?: boolean }): Promise<DesktopMeshStateSnapshot> {
     this.activePairing = null;
     this.clearPendingJoinPoller();
+    this.remoteIpcClient?.dispose();
+    this.remoteIpcClient = null;
+    this.remoteIpcBridge = null;
     await this.node.stop();
     if (options?.persistDisabled) {
       writeDesktopMeshPreferences({ ...this.getPreferences(), enabled: false }, this.dataDir);
@@ -546,5 +649,168 @@ export class DesktopMeshManager {
     this.node.unblockPeerLocally(deviceId);
     this.emit();
     return this.getSnapshot();
+  }
+
+  // --- LodyNest Web Admin Controls (Default-Closed, Password + Passkey + HTTPS) ---
+
+  async enableWeb(input?: {
+    password?: string;
+    passkeyOnly?: boolean;
+    rpId?: string;
+    rpName?: string;
+  }): Promise<{
+    snapshot: DesktopMeshStateSnapshot;
+    enrollUrl?: string;
+    enrollTokenExpiresAt?: number;
+  }> {
+    this.lastError = null;
+    const res = await this.node.enableWeb(input);
+    this.emit();
+    return {
+      snapshot: this.getSnapshot(),
+      ...(res.enrollUrl ? { enrollUrl: res.enrollUrl, enrollTokenExpiresAt: res.enrollTokenExpiresAt } : {}),
+    };
+  }
+
+  async disableWeb(): Promise<DesktopMeshStateSnapshot> {
+    this.lastError = null;
+    this.node.disableWeb();
+    this.emit();
+    return this.getSnapshot();
+  }
+
+  async setWebPassword(password: string): Promise<DesktopMeshStateSnapshot> {
+    this.lastError = null;
+    this.node.setWebPassword(password);
+    this.emit();
+    return this.getSnapshot();
+  }
+
+  async setWebAuthMode(
+    mode: WebAuthMode,
+    options?: { newPassword?: string }
+  ): Promise<DesktopMeshStateSnapshot> {
+    this.lastError = null;
+    this.node.setWebAuthMode(mode, options);
+    this.emit();
+    return this.getSnapshot();
+  }
+
+  async setWebPasskeyRpConfig(input: {
+    rpId?: string | null;
+    rpName?: string | null;
+  }): Promise<DesktopMeshStateSnapshot> {
+    this.lastError = null;
+    this.node.setWebPasskeyRpConfig(input);
+    this.emit();
+    return this.getSnapshot();
+  }
+
+  async createWebPasskeyEnrollLink(input?: {
+    rpId?: string | null;
+    label?: string | null;
+    activatePasskeyOnly?: boolean;
+    ttlMs?: number;
+  }): Promise<{
+    enrollUrl: string;
+    expiresAt: number;
+    rpId: string | null;
+    snapshot: DesktopMeshStateSnapshot;
+  }> {
+    this.lastError = null;
+    const res = this.node.createWebPasskeyEnrollLink(input);
+    this.emit();
+    return {
+      enrollUrl: res.enrollUrl,
+      expiresAt: res.expiresAt,
+      rpId: res.rpId,
+      snapshot: this.getSnapshot(),
+    };
+  }
+
+  async revokeWebPasskey(credentialId: string): Promise<DesktopMeshStateSnapshot> {
+    this.lastError = null;
+    this.node.revokeWebPasskey(credentialId);
+    this.emit();
+    return this.getSnapshot();
+  }
+
+  async revokeWebSession(sessionId: string): Promise<DesktopMeshStateSnapshot> {
+    this.lastError = null;
+    this.node.revokeWebSession(sessionId);
+    this.emit();
+    return this.getSnapshot();
+  }
+
+  async revokeAllWebSessions(): Promise<{
+    revokedCount: number;
+    snapshot: DesktopMeshStateSnapshot;
+  }> {
+    this.lastError = null;
+    const res = this.node.revokeAllWebSessions();
+    this.emit();
+    return { revokedCount: res.revokedCount, snapshot: this.getSnapshot() };
+  }
+
+  async setWebCustomTlsCert(input: {
+    certPath: string | null;
+    keyPath: string | null;
+  }): Promise<DesktopMeshStateSnapshot> {
+    this.lastError = null;
+    this.node.setWebCustomTlsCert(input);
+    this.emit();
+    return this.getSnapshot();
+  }
+
+  async resetWebAuth(options?: {
+    newPassword?: string;
+    keepEnabled?: boolean;
+  }): Promise<DesktopMeshStateSnapshot> {
+    this.lastError = null;
+    this.node.resetWebAuth(options);
+    this.emit();
+    return this.getSnapshot();
+  }
+
+  // --- Desktop Renderer Unified Remote Mesh Data Plane v7 & RPC Bridge ---
+
+  private ensureRemoteIpcClient(): MeshInProcessClientHandle {
+    const bridge = this.node.webBridgeServer;
+    if (!bridge) {
+      this.remoteIpcClient?.dispose();
+      this.remoteIpcClient = null;
+      this.remoteIpcBridge = null;
+      throw new Error('Mesh node is not running');
+    }
+    if (this.remoteIpcClient && this.remoteIpcBridge === bridge) {
+      return this.remoteIpcClient;
+    }
+    this.remoteIpcClient?.dispose();
+    this.remoteIpcBridge = bridge;
+    this.remoteIpcClient = bridge.attachInProcessClient((channel, payload) => {
+      for (const listener of this.remoteIpcPushListeners) {
+        try {
+          listener(channel, payload);
+        } catch {
+          // Ignore listener errors
+        }
+      }
+    });
+    return this.remoteIpcClient;
+  }
+
+  onRemoteIpcPush(listener: (channel: string, payload: unknown) => void): () => void {
+    this.remoteIpcPushListeners.add(listener);
+    return () => {
+      this.remoteIpcPushListeners.delete(listener);
+    };
+  }
+
+  async invokeRemoteMeshIpc(channel: string, args: unknown[] = []): Promise<unknown> {
+    return await this.ensureRemoteIpcClient().invoke(channel, args);
+  }
+
+  async sendRemoteMeshIpc(channel: string, payload: unknown): Promise<void> {
+    await this.ensureRemoteIpcClient().send(channel, payload);
   }
 }

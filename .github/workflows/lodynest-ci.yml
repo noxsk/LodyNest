@@ -103,9 +103,13 @@ jobs:
         working-directory: lodynest
         run: node scripts/build-web.mjs --out-dir web-dist --version "${{ steps.meta.outputs.version }}"
 
+      - name: Build LodyNest Web Mesh SPA (8787 Native Web)
+        working-directory: lodynest
+        run: node scripts/build-web-mesh.mjs --out-dir web-mesh-dist --version "${{ steps.meta.outputs.version }}"
+
       - name: Verify unified LodyNest Desktop staging (Local + Cloud)
         working-directory: lodynest
-        run: node apps/desktop/scripts/build-desktop.mjs --stage-only --version "${{ steps.meta.outputs.version }}" --web-dist web-dist --local-cli-dist packages/cli/vendor-cli/local
+        run: node apps/desktop/scripts/build-desktop.mjs --stage-only --version "${{ steps.meta.outputs.version }}" --web-dist web-dist --web-mesh-dist web-mesh-dist --local-cli-dist packages/cli/vendor-cli/local
 
       - name: Package runnable Server + CLI + Web SPA bundle (with smoke test)
         working-directory: lodynest
@@ -114,6 +118,7 @@ jobs:
             --out-dir dist-release \
             --version "${{ steps.meta.outputs.version }}" \
             --web-dist web-dist \
+            --web-mesh-dist web-mesh-dist \
             --include-web-archive
 
       - name: Verify upstream tree remains clean after out-of-tree build
@@ -143,6 +148,14 @@ jobs:
         with:
           name: lodynest-ci-web-dist
           path: lodynest/web-dist
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload shared web-mesh-dist for SEA job
+        uses: actions/upload-artifact@v4
+        with:
+          name: lodynest-ci-web-mesh-dist
+          path: lodynest/web-mesh-dist
           if-no-files-found: error
           retention-days: 1
 
@@ -176,6 +189,12 @@ jobs:
           name: lodynest-ci-web-dist
           path: lodynest/web-dist
 
+      - name: Download built Web Mesh SPA
+        uses: actions/download-artifact@v4
+        with:
+          name: lodynest-ci-web-mesh-dist
+          path: lodynest/web-mesh-dist
+
       - name: Download pre-compiled Convex deploy bundle
         uses: actions/download-artifact@v4
         with:
@@ -196,6 +215,7 @@ jobs:
             --out-dir dist-release/sea \
             --version "${base_ver}-ci.${{ github.run_number }}" \
             --web-dist web-dist \
+            --web-mesh-dist web-mesh-dist \
             --archive
 
       - name: Upload standalone Linux x64 binary archive

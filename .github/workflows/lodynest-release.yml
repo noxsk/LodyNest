@@ -153,6 +153,10 @@ jobs:
         working-directory: lodynest
         run: node scripts/build-web.mjs --out-dir web-dist --version "${{ needs.prepare.outputs.version }}"
 
+      - name: Build LodyNest Web Mesh SPA (8787 Native Web)
+        working-directory: lodynest
+        run: node scripts/build-web-mesh.mjs --out-dir web-mesh-dist --version "${{ needs.prepare.outputs.version }}"
+
       - name: Package portable Server + CLI + Web SPA bundles
         working-directory: lodynest
         run: |
@@ -160,6 +164,7 @@ jobs:
             --out-dir dist-release \
             --version "${{ needs.prepare.outputs.version }}" \
             --web-dist web-dist \
+            --web-mesh-dist web-mesh-dist \
             --include-web-archive
 
       - name: Upload Server + CLI + Web SPA release archives
@@ -178,6 +183,14 @@ jobs:
         with:
           name: shared-web-dist
           path: lodynest/web-dist
+          if-no-files-found: error
+          retention-days: 2
+
+      - name: Upload shared web-mesh-dist for SEA, Desktop & Docker jobs
+        uses: actions/upload-artifact@v4
+        with:
+          name: shared-web-mesh-dist
+          path: lodynest/web-mesh-dist
           if-no-files-found: error
           retention-days: 2
 
@@ -237,6 +250,12 @@ jobs:
           name: shared-web-dist
           path: lodynest/web-dist
 
+      - name: Download shared Web Mesh SPA
+        uses: actions/download-artifact@v4
+        with:
+          name: shared-web-mesh-dist
+          path: lodynest/web-mesh-dist
+
       - name: Download shared Convex deploy bundle
         uses: actions/download-artifact@v4
         with:
@@ -255,6 +274,7 @@ jobs:
             --out-dir dist-release/sea \
             --version "${{ needs.prepare.outputs.version }}" \
             --web-dist web-dist \
+            --web-mesh-dist web-mesh-dist \
             --archive
 
       - name: Upload standalone SEA archive (${{ matrix.platform }})
@@ -321,6 +341,12 @@ jobs:
           name: shared-web-dist
           path: lodynest/web-dist
 
+      - name: Download shared Web Mesh SPA
+        uses: actions/download-artifact@v4
+        with:
+          name: shared-web-mesh-dist
+          path: lodynest/web-mesh-dist
+
       - name: Download shared vendor-cli
         uses: actions/download-artifact@v4
         with:
@@ -339,6 +365,7 @@ jobs:
           node apps/desktop/scripts/build-desktop.mjs \
             --version "${{ needs.prepare.outputs.version }}" \
             --web-dist web-dist \
+            --web-mesh-dist web-mesh-dist \
             --local-cli-dist packages/cli/vendor-cli/local \
             --out-dir apps/desktop/dist-packages \
             ${{ matrix.args }}
@@ -380,6 +407,12 @@ jobs:
         with:
           name: shared-web-dist
           path: lodynest/web-dist
+
+      - name: Download shared Web Mesh SPA
+        uses: actions/download-artifact@v4
+        with:
+          name: shared-web-mesh-dist
+          path: lodynest/web-mesh-dist
 
       - name: Download shared vendor-cli
         uses: actions/download-artifact@v4
