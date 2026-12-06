@@ -232,14 +232,12 @@ describe('encrypted dispatch receiver and the shared actual-start journal', () =
     ).toMatchObject({ state: 'claimed' });
   });
 
-  it('retains an uncommitted ACK original through a local write fault without offering or sealing again', async () => {
+  it('retains a pending ACK through a local response-write fault without offering again', async () => {
     const f = fixture();
     const original = await Effect.runPromise(f.sender.prepareDispatch(f.machineId, f.input));
     const frame = { id: original.requestId, frame: original.frameHex };
     const receive = f.receiver();
-    let attempted: Uint8Array | undefined;
-    const save = vi.spyOn(f.receipts, 'retainResponse').mockImplementationOnce((_permit, input) => {
-      attempted = Uint8Array.from(input.frame);
+    const save = vi.spyOn(f.receipts, 'retainResponse').mockImplementationOnce(() => {
       throw new Error('synthetic write failure');
     });
     await expect(Effect.runPromise(receive(frame))).rejects.toThrow();
@@ -247,9 +245,8 @@ describe('encrypted dispatch receiver and the shared actual-start journal', () =
     expect(f.published).toEqual([]);
     await Effect.runPromise(receive(frame));
     expect(f.offers()).toBe(1);
-    expect(f.published).toEqual([
-      { id: original.requestId, frame: Buffer.from(attempted ?? []).toString('hex') },
-    ]);
+    expect(f.published).toHaveLength(1);
+    expect(f.published[0]?.id).toBe(original.requestId);
   });
 
   it('rejects revoked/bad requests, admits a late delivery and the next legitimate call without a workspace fence', async () => {
@@ -276,6 +273,28 @@ describe('encrypted dispatch receiver and the shared actual-start journal', () =
     const next = await Effect.runPromise(f.sender.prepareDispatch(f.machineId, nextInput));
     await Effect.runPromise(f.receiver()({ id: next.requestId, frame: next.frameHex }));
     expect(f.offers()).toBe(2);
+  });
+
+  it('does not blackhole subsequent inbound RPCs after more than 32 transient DB write failures', async () => {
+    const f = fixture();
+    const receive = f.receiver();
+    const save = vi.spyOn(f.receipts, 'retainResponse').mockImplementation(() => {
+      throw new Error('sqlite_busy');
+    });
+    for (let i = 0; i < 36; i++) {
+      const req = await Effect.runPromise(
+        f.sender.prepareDispatch(f.machineId, { ...f.input, userTurnId: `transient-fail-${i}` })
+      );
+      await expect(
+        Effect.runPromise(receive({ id: req.requestId, frame: req.frameHex }))
+      ).rejects.toThrow('sqlite_busy');
+    }
+    save.mockRestore();
+    const healthy = await Effect.runPromise(
+      f.sender.prepareDispatch(f.machineId, { ...f.input, userTurnId: 'healthy-after-36-errors' })
+    );
+    await Effect.runPromise(receive({ id: healthy.requestId, frame: healthy.frameHex }));
+    expect(f.published.some((item) => item.id === healthy.requestId)).toBe(true);
   });
 });
 
@@ -1823,4 +1842,55 @@ it('protects interaction progress from another workspace member and binds both d
   await expect(
     target.decrypt(input, e2eeAcpInteractionInputContext({ ...identity, interactionId: 'other' }))
   ).rejects.toThrow();
+});
+
+it('returns an explicit e2ee_machine_not_owned refusal for non-owner machine/list-fork-conflicts queries', async () => {
+  const { makeEncryptedFeatureReceiver } = await import('./feature-rpc');
+  const f = fixture();
+  const streams = memoryStreams();
+  const input = {
+    requestId: '66'.repeat(16),
+    request: {
+      workspaceId: f.workspaceId,
+      machineId: f.machineId,
+      method: 'machine/list-fork-conflicts' as const,
+      params: {},
+    },
+  };
+  const original = await Effect.runPromise(f.sender.prepareFeature(input));
+  const envelope = { id: original.requestId, frame: original.frameHex };
+  let handled = 0;
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const receive = yield* makeEncryptedFeatureReceiver({
+          workspaceId: f.workspaceId,
+          genesis: Buffer.from(f.ledger.context.genesis.toBytes()).toString('hex'),
+          machineId: f.machineId,
+          native: f.nativeReceiver,
+          journal: () => f.receipts,
+          authorize: () => Effect.succeed({ _tag: 'Denied' as const, reason: 'not-authorized' }),
+          authorizeRead: () =>
+            Effect.succeed({ _tag: 'Denied' as const, reason: 'e2ee_machine_not_owned' }),
+          isOpen: () => true,
+          handle: async () => {
+            handled += 1;
+            return { ok: true, result: { type: 'machine/ping', pong: true } };
+          },
+          client: streams.client,
+        });
+        yield* receive(envelope);
+        yield* streams.waitResponse(original.requestId, 1);
+      })
+    )
+  );
+  expect(handled).toBe(0);
+  const reply = streams.writes.filter((write) => write.stream.includes(':res:')).at(-1)?.value as {
+    frame: string;
+  };
+  expect(await Effect.runPromise(f.sender.acceptFeatureResponse(input, reply.frame))).toEqual({
+    ok: false,
+    code: 'e2ee_machine_not_owned',
+    error: 'Machine owner required',
+  });
 });

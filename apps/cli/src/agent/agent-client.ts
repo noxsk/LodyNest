@@ -1982,19 +1982,61 @@ export class AgentClient {
     }
   }
 
+  private parseLegacyCodexBracketedModelId(
+    rawModelId: string
+  ): { readonly modelId: string; readonly effort: string } | null {
+    if (
+      this.options.agentConfig?.cliType !== 'builtin' ||
+      this.options.agentConfig.agentType !== 'codex'
+    ) {
+      return null;
+    }
+    const match = /^([^\[]+)\[([^\]]+)\]$/.exec(rawModelId);
+    const base = match?.[1]?.trim();
+    const effort = match?.[2]?.trim();
+    return base && effort ? { modelId: base, effort } : null;
+  }
+
   private buildInitialConfigValues(protocolVersion: AgentProtocolVersion): {
     readonly modelId?: string;
     readonly initialConfigValues: Readonly<Record<string, string | boolean>>;
   } {
-    const modelId = this.currentModel?.modelId ?? this.options.modelId;
-    const initialConfigValues: Record<string, string | boolean> =
-      protocolVersion === 2
-        ? {
-            ...this.configOptionValues,
-            ...(modelId && this.configOptionValues.model === undefined ? { model: modelId } : {}),
-          }
-        : { ...this.configOptionValues };
-    return { modelId, initialConfigValues };
+    const rawModelId = (this.currentModel?.modelId ?? this.options.modelId)?.trim() || undefined;
+    if (protocolVersion !== 2) {
+      return { modelId: rawModelId, initialConfigValues: { ...this.configOptionValues } };
+    }
+
+    const parsedLegacyCodex = rawModelId ? this.parseLegacyCodexBracketedModelId(rawModelId) : null;
+    const rawConfigModel =
+      typeof this.configOptionValues.model === 'string'
+        ? this.configOptionValues.model.trim() || undefined
+        : undefined;
+    const parsedConfigCodex = rawConfigModel
+      ? this.parseLegacyCodexBracketedModelId(rawConfigModel)
+      : null;
+    const effectiveModel =
+      parsedConfigCodex?.modelId ?? rawConfigModel ?? parsedLegacyCodex?.modelId ?? rawModelId;
+    const derivedEffort = parsedConfigCodex?.effort ?? parsedLegacyCodex?.effort;
+
+    // ACP v2 adapters apply initial `configOptions` sequentially, and changing
+    // `mode` or `model` can reset or revalidate model-dependent options such as
+    // `reasoning_effort`, `effort`, and `fast-mode`. Emit `mode` and `model` first.
+    const ordered: Record<string, string | boolean> = {};
+    if (this.configOptionValues.mode !== undefined) {
+      ordered.mode = this.configOptionValues.mode;
+    }
+    if (effectiveModel !== undefined) {
+      ordered.model = effectiveModel;
+    }
+    for (const [key, value] of Object.entries(this.configOptionValues)) {
+      if (key === 'mode' || key === 'model') continue;
+      if (typeof value === 'string' && !value.trim()) continue;
+      ordered[key] = value;
+    }
+    if (derivedEffort !== undefined && ordered.reasoning_effort === undefined) {
+      ordered.reasoning_effort = derivedEffort;
+    }
+    return { modelId: rawModelId, initialConfigValues: ordered };
   }
 
   async startSession(
@@ -2370,6 +2412,7 @@ export class AgentClient {
         ...(probeCommands !== undefined
           ? ({ availableCommands: probeCommands } as Record<string, unknown>)
           : {}),
+        ...(optionsRes.rawMeta ? { _meta: optionsRes.rawMeta } : {}),
       };
       this.applySessionResponseState(probeSynthesized);
       this.acpSessionId = null;
@@ -2574,10 +2617,15 @@ export class AgentClient {
     }
     this.applySessionResponseState(sessionResponse);
 
+    const modeConfigOption = established.configOptions?.find(
+      (option) => option.category === 'mode' && option.type === 'select'
+    );
+    const modeConfigOptionCount =
+      modeConfigOption?.type === 'select' ? modeConfigOption.options.length : 0;
     captureAcpSessionEstablished({
       ...startupAnalyticsProps,
       sessionPath,
-      availableModesCount: established.legacyModes?.availableModes.length ?? 0,
+      availableModesCount: established.legacyModes?.availableModes.length ?? modeConfigOptionCount,
       establishDurationMs: newSessionDurationMs,
     });
     captureAcpStartupCompleted({
@@ -3472,9 +3520,11 @@ export class AgentClient {
   /**
    * Whether permission/sandbox mode changes should call protocol
    * session/set_mode directly instead of the generic config option API.
+   * ACP v2 removed `session/set_mode` and represents modes exclusively as
+   * `category: 'mode'` config options, so this quirk applies only on V1.
    */
   private shouldUseProtocolSetModeRouting(): boolean {
-    return usesLegacyV1ProtocolSetMode(this.options.agentConfig);
+    return this.transport.kind === 'v1' && usesLegacyV1ProtocolSetMode(this.options.agentConfig);
   }
 
   async setSessionMode(sessionId: ACPSessionId, modeId: string) {
@@ -3488,6 +3538,13 @@ export class AgentClient {
       this.logger.debug(
         `[${this.options.sessionId}] Using setSessionConfigOption for mode (configId=${modeConfigOption.id} value=${modeId})`
       );
+      if (this.transport.kind !== 'v1') {
+        await this.setSessionConfigOption(sessionId, modeConfigOption.id, modeId);
+        this.logger.debug(
+          `[${this.options.sessionId}] ACP session mode set via configOption: ${modeId}`
+        );
+        return;
+      }
       try {
         await this.setSessionConfigOption(sessionId, modeConfigOption.id, modeId);
         this.logger.debug(
@@ -3501,12 +3558,19 @@ export class AgentClient {
       }
     }
 
-    this.logger.debug(
-      `[${this.options.sessionId}] Calling connection.setSessionMode (modeId=${modeId})`
-    );
+    if (this.transport.kind === 'v2') {
+      throw new Error(
+        `[ACP_MODE_SWITCH_UNSUPPORTED] Agent did not advertise a mode config option on ACP v2`
+      );
+    }
+
     if (this.transport.kind !== 'v1') {
       return;
     }
+
+    this.logger.debug(
+      `[${this.options.sessionId}] Calling connection.setSessionMode (modeId=${modeId})`
+    );
     const v1Conn = this.transport.connection;
     await this.sessionRuntime.runTransportRetry(
       () =>
@@ -3527,19 +3591,38 @@ export class AgentClient {
 
     const modelConfigOption = this.findConfigOptionByCategory('model');
     if (modelConfigOption) {
+      const legacyCodex =
+        modelConfigOption.type === 'select' &&
+        !this.findSelectOptionName(modelConfigOption.options, modelId)
+          ? this.parseLegacyCodexBracketedModelId(modelId)
+          : null;
+      const effectiveModelId =
+        legacyCodex &&
+        modelConfigOption.type === 'select' &&
+        this.findSelectOptionName(modelConfigOption.options, legacyCodex.modelId)
+          ? legacyCodex.modelId
+          : modelId;
       this.logger.debug(
-        `[${this.options.sessionId}] Using setSessionConfigOption for model (configId=${modelConfigOption.id} value=${modelId})`
+        `[${this.options.sessionId}] Using setSessionConfigOption for model (configId=${modelConfigOption.id} value=${effectiveModelId})`
       );
       try {
         const updatedConfigOptions = await this.setSessionConfigOption(
           sessionId,
           modelConfigOption.id,
-          modelId
+          effectiveModelId
         );
         if (!updatedConfigOptions) return;
-        this.currentModel = this.resolveModelInfo(modelId);
+        if (legacyCodex && effectiveModelId === legacyCodex.modelId) {
+          const effortOption = this.configOptions.find(
+            (opt) => opt.category === 'thought_level' || opt.id === 'reasoning_effort'
+          );
+          if (effortOption) {
+            await this.setSessionConfigOption(sessionId, effortOption.id, legacyCodex.effort);
+          }
+        }
+        this.currentModel = this.resolveModelInfo(effectiveModelId);
         this.logger.debug(
-          `[${this.options.sessionId}] ACP session model set via configOption: ${modelId}`
+          `[${this.options.sessionId}] ACP session model set via configOption: ${effectiveModelId}`
         );
         return;
       } catch (error) {
