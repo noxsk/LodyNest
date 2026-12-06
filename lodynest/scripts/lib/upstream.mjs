@@ -33,6 +33,18 @@ export function resolveUpstreamLodyRoot() {
   );
 }
 
+export function readUpstreamDefaultRuntimeBaseUrl(lodyRoot = resolveUpstreamLodyRoot()) {
+  const sourcePath = path.join(lodyRoot, 'packages/platform/src/runtime-artifacts.ts');
+  const content = fs.readFileSync(sourcePath, 'utf8');
+  const match = /DEFAULT_RUNTIME_ARTIFACTS_BASE_URL\s*=\s*['"]([^'"]+)['"]/u.exec(content);
+  if (!match?.[1]) {
+    throw new Error(
+      `Could not locate DEFAULT_RUNTIME_ARTIFACTS_BASE_URL in ${sourcePath}.`
+    );
+  }
+  return match[1].replace(/\/+$/u, '');
+}
+
 export function getGitCommitShort(repoRoot) {
   try {
     return execFileSync('git', ['-C', repoRoot, 'rev-parse', '--short', 'HEAD'], {

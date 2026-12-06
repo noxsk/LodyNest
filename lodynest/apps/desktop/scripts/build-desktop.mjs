@@ -16,6 +16,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { readUpstreamDefaultRuntimeBaseUrl } from '../../../scripts/lib/upstream.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const desktopDir = path.resolve(__dirname, '..');
@@ -446,6 +447,11 @@ esbuild.buildSync({
   format: 'cjs',
   target: 'node22',
   external: ['electron', 'node:*'],
+  define: {
+    __LODYNEST_DEFAULT_UPSTREAM_RUNTIME_BASE_URL__: JSON.stringify(
+      readUpstreamDefaultRuntimeBaseUrl(lodyRoot)
+    ),
+  },
   logLevel: 'info',
 });
 

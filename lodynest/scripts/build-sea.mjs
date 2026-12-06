@@ -12,7 +12,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { LODYNEST_ROOT, resolveUpstreamLodyRoot } from './lib/upstream.mjs';
+import {
+  LODYNEST_ROOT,
+  readUpstreamDefaultRuntimeBaseUrl,
+  resolveUpstreamLodyRoot,
+} from './lib/upstream.mjs';
 
 function getArgValue(flag) {
   const idx = process.argv.indexOf(flag);
@@ -167,6 +171,9 @@ runCli(process.argv.slice(2)).catch((error) => {
     define: {
       __LODYNEST_VERSION__: JSON.stringify(version),
       __LODYNEST_GIT_SHA__: JSON.stringify(gitSha),
+      __LODYNEST_DEFAULT_UPSTREAM_RUNTIME_BASE_URL__: JSON.stringify(
+        readUpstreamDefaultRuntimeBaseUrl(lodyRoot)
+      ),
     },
     logLevel: 'info',
   });

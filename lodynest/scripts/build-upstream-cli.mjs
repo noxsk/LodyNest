@@ -8,7 +8,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { LODYNEST_ROOT, resolveUpstreamLodyRoot } from './lib/upstream.mjs';
+import {
+  LODYNEST_ROOT,
+  readUpstreamDefaultRuntimeBaseUrl,
+  resolveUpstreamLodyRoot,
+} from './lib/upstream.mjs';
 
 const modeArgIdx = process.argv.indexOf('--mode');
 const requestedMode = modeArgIdx !== -1 ? process.argv[modeArgIdx + 1] : 'cloud';
@@ -76,6 +80,12 @@ if (requestedMode === 'cloud' || requestedMode === 'both') {
 if (requestedMode === 'local' || requestedMode === 'both') {
   buildAndCopy('local', localOutDir);
 }
+
+fs.mkdirSync(cloudOutDir, { recursive: true });
+fs.writeFileSync(
+  path.join(cloudOutDir, 'runtime-origin.json'),
+  `${JSON.stringify({ defaultUpstreamBaseUrl: readUpstreamDefaultRuntimeBaseUrl(lodyRoot) }, null, 2)}\n`
+);
 
 if (!hadExistingDist) {
   fs.rmSync(upstreamDistDir, { recursive: true, force: true });

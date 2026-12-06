@@ -7,7 +7,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { LODYNEST_ROOT, resolveUpstreamLodyRoot } from './lib/upstream.mjs';
+import {
+  LODYNEST_ROOT,
+  readUpstreamDefaultRuntimeBaseUrl,
+  resolveUpstreamLodyRoot,
+} from './lib/upstream.mjs';
 
 function getArgValue(flag) {
   const idx = process.argv.indexOf(flag);
@@ -119,6 +123,11 @@ try {
       copyFiltered(srcDir, path.join(stageDir, 'packages', pkgName));
     }
   }
+
+  fs.writeFileSync(
+    path.join(stageDir, 'packages/cli/runtime-origin.json'),
+    `${JSON.stringify({ defaultUpstreamBaseUrl: readUpstreamDefaultRuntimeBaseUrl(lodyRoot) }, null, 2)}\n`
+  );
 
   // Copy deploy templates (systemd, launchd, Dockerfile, docker-compose.yml)
   const deploySrc = path.join(LODYNEST_ROOT, 'deploy');

@@ -4,6 +4,7 @@ import http from 'node:http';
 import net from 'node:net';
 import test from 'node:test';
 import {
+  DEFAULT_UPSTREAM_RUNTIME_BASE_URL,
   ensureLoopbackNoProxy,
   parseSingleByteRange,
   resolveEnvProxyForUrl,
@@ -42,8 +43,10 @@ test('parseSingleByteRange, resolveEnvProxyForUrl, and ensureLoopbackNoProxy han
   assert.equal(parseSingleByteRange('bytes=500-400', 1000), 'unsatisfiable');
   assert.equal(parseSingleByteRange('bytes=0-10, 20-30', 1000), 'unsatisfiable');
 
+  assert.match(DEFAULT_UPSTREAM_RUNTIME_BASE_URL, /^https:\/\/[a-z0-9.-]+$/u);
+
   assert.equal(
-    resolveEnvProxyForUrl('https://api.lody.ai/api/runtimes/pi', {
+    resolveEnvProxyForUrl('https://runtime.example.test/api/runtimes/pi', {
       HTTPS_PROXY: 'http://127.0.0.1:6152',
     }),
     'http://127.0.0.1:6152'
@@ -55,9 +58,9 @@ test('parseSingleByteRange, resolveEnvProxyForUrl, and ensureLoopbackNoProxy han
     undefined
   );
   assert.equal(
-    resolveEnvProxyForUrl('https://api.lody.ai/api/runtimes/pi', {
+    resolveEnvProxyForUrl('https://runtime.example.test/api/runtimes/pi', {
       HTTPS_PROXY: 'http://127.0.0.1:6152',
-      NO_PROXY: '.lody.ai',
+      NO_PROXY: '.example.test',
     }),
     undefined
   );
@@ -415,7 +418,7 @@ test('runtime relay supports HTTPS CONNECT proxy tunneling', async () => {
 
   const proxyInfo = await listenServer(rejectProxy);
   const relay = await startRuntimeArtifactsRelay({
-    upstreamBaseUrl: 'https://api.lody.ai',
+    upstreamBaseUrl: 'https://runtime.example.test',
     getProxyUrl: () => proxyInfo.origin,
     maxAttempts: 1,
     headTimeoutMs: 2_000,

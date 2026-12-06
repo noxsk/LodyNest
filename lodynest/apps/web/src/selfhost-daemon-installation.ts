@@ -3,7 +3,7 @@
  *
  * Ensures remote machine pairing & CLI onboarding commands in LodyNest always
  * reference `lodynest` and the user's own self-hosted LodyNest hub rather than
- * hardcoding official `https://api.lody.ai/install.sh`.
+ * hardcoding the upstream hosted install script URL.
  */
 
 const shQuote = (value: string) => "'" + value.replaceAll("'", "'\"'\"'") + "'";

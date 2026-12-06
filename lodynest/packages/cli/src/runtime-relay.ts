@@ -1,9 +1,83 @@
+import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
+import path from 'node:path';
 import tls from 'node:tls';
+import { fileURLToPath } from 'node:url';
 
-export const DEFAULT_UPSTREAM_RUNTIME_BASE_URL = 'https://api.lody.ai';
+declare const __LODYNEST_DEFAULT_UPSTREAM_RUNTIME_BASE_URL__: string | undefined;
+
+function resolveRelayModuleDir(): string {
+  if (typeof __dirname === 'string' && __dirname.length > 0) {
+    return __dirname;
+  }
+  try {
+    const metaUrl = import.meta?.url;
+    if (typeof metaUrl === 'string' && metaUrl.startsWith('file:')) {
+      return path.dirname(fileURLToPath(metaUrl));
+    }
+  } catch {
+    // Fall through to executable directory.
+  }
+  return path.dirname(process.execPath);
+}
+
+function resolveDefaultUpstreamRuntimeBaseUrl(): string {
+  if (
+    typeof __LODYNEST_DEFAULT_UPSTREAM_RUNTIME_BASE_URL__ === 'string' &&
+    __LODYNEST_DEFAULT_UPSTREAM_RUNTIME_BASE_URL__.trim().length > 0
+  ) {
+    return __LODYNEST_DEFAULT_UPSTREAM_RUNTIME_BASE_URL__.trim().replace(/\/+$/u, '');
+  }
+
+  const moduleDir = resolveRelayModuleDir();
+  const manifestCandidates = [
+    path.resolve(moduleDir, '../runtime-origin.json'),
+    path.resolve(moduleDir, '../vendor-cli/runtime-origin.json'),
+  ];
+  for (const manifestPath of manifestCandidates) {
+    try {
+      if (!fs.existsSync(manifestPath)) continue;
+      const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+        defaultUpstreamBaseUrl?: unknown;
+      };
+      if (
+        typeof parsed.defaultUpstreamBaseUrl === 'string' &&
+        parsed.defaultUpstreamBaseUrl.trim().length > 0
+      ) {
+        return parsed.defaultUpstreamBaseUrl.trim().replace(/\/+$/u, '');
+      }
+    } catch {
+      // Ignore malformed manifest and try remaining sources.
+    }
+  }
+
+  const upstreamSourceCandidates = [
+    process.env.LODY_UPSTREAM_DIR?.trim()
+      ? path.resolve(process.env.LODY_UPSTREAM_DIR.trim(), 'packages/platform/src/runtime-artifacts.ts')
+      : undefined,
+    path.resolve(moduleDir, '../../../../packages/platform/src/runtime-artifacts.ts'),
+    path.resolve(moduleDir, '../../../../Lody/packages/platform/src/runtime-artifacts.ts'),
+  ].filter((candidate): candidate is string => Boolean(candidate));
+
+  for (const sourcePath of upstreamSourceCandidates) {
+    try {
+      if (!fs.existsSync(sourcePath)) continue;
+      const content = fs.readFileSync(sourcePath, 'utf8');
+      const match = /DEFAULT_RUNTIME_ARTIFACTS_BASE_URL\s*=\s*['"]([^'"]+)['"]/u.exec(content);
+      if (match?.[1]) {
+        return match[1].trim().replace(/\/+$/u, '');
+      }
+    } catch {
+      // Ignore unreadable source candidate and try next.
+    }
+  }
+
+  return '';
+}
+
+export const DEFAULT_UPSTREAM_RUNTIME_BASE_URL = resolveDefaultUpstreamRuntimeBaseUrl();
 export const DEFAULT_RUNTIME_RELAY_CHUNK_SIZE = 2 * 1024 * 1024; // 2 MiB
 export const DEFAULT_RUNTIME_RELAY_CONCURRENCY = 3;
 export const DEFAULT_RUNTIME_RELAY_MAX_ATTEMPTS = 8;
@@ -32,7 +106,7 @@ export type RelayFetchImpl = (
 ) => Promise<RelayFetchResponse>;
 
 export interface RuntimeArtifactsRelayOptions {
-  /** Upstream runtime artifacts origin (default: `https://api.lody.ai`). */
+  /** Upstream runtime artifacts origin (defaults to upstream `packages/platform/src/runtime-artifacts.ts`). */
   upstreamBaseUrl?: string;
   /** Optional dynamic upstream getter (overrides `upstreamBaseUrl` when set). */
   getUpstreamBaseUrl?: () => string;
@@ -73,8 +147,12 @@ export interface ParsedByteRange {
 }
 
 export function normalizeRelayUpstreamBaseUrl(value?: string | null): string {
-  const trimmed = value?.trim();
-  if (!trimmed) return DEFAULT_UPSTREAM_RUNTIME_BASE_URL;
+  const trimmed = value?.trim() || DEFAULT_UPSTREAM_RUNTIME_BASE_URL;
+  if (!trimmed) {
+    throw new Error(
+      'Missing default upstream runtime base URL. Set LODY_RUNTIME_BASE_URL or rebuild with upstream runtime metadata.'
+    );
+  }
   const normalized = trimmed.replace(/\/+$/u, '');
   const parsed = new URL(normalized);
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
