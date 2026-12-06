@@ -7,15 +7,18 @@ import {
   ChevronLeft,
   ChevronRight,
   Copy,
+  Link2,
   Maximize2,
   MessageSquarePlus,
   MoreHorizontal,
   PictureInPicture2,
   Pin,
+  RefreshCw,
   Square,
   SquareCheck,
   Trash2,
   Type,
+  Unlink,
 } from 'lucide-react';
 import { formatKeyBinding, isMac } from '@/lib/commands';
 import { useAtom, useAtomValue, useSetAtom, useStore } from 'jotai';
@@ -87,7 +90,10 @@ import {
 } from '@/lib/session-mention-drag';
 import { useTodayEditor } from './editor/today-editor-context';
 import { TodayEditorContext } from './editor/today-editor-context';
-import { TodayEditorController } from './editor/today-editor-controller';
+import {
+  TodayEditorController,
+  type TodayBindSessionRequest,
+} from './editor/today-editor-controller';
 import { TodayLiveSessionPicker } from './today-mention-picker';
 import { TodayMembersContext } from './today-members';
 import { TodayDaySection } from './today-day-section';
@@ -97,6 +103,10 @@ import {
   todayOutline,
   todaySurfaceMarker,
 } from './outline.stylex';
+import {
+  TodayBindSessionDialog,
+  type TodayBindSessionDialogProps,
+} from './today-bind-session-dialog';
 import { TodayConvertDialog } from './today-convert-dialog';
 import { TodaySelectionBar } from './today-selection-bar';
 import { TodayMentionStatusMenuHost } from './today-mention-status-menu';
@@ -110,7 +120,11 @@ import {
   TodayMobileNodeMenuSheet,
   useMobileVisualViewportInset,
 } from './today-mobile-chrome';
-import { buildConvertPrompt, todayMentionMarkdown } from './editor/block-selection';
+import {
+  buildConvertPrompt,
+  canConvertTodayNode,
+  todayMentionMarkdown,
+} from './editor/block-selection';
 import type { TodayPageStore } from '@/lib/today/today-page-store';
 import type { TodayNodeId } from '@lody/shared';
 import { buildDayStream, localTodayDate, todayDateToLocalDate } from './today-stream';
@@ -369,6 +383,8 @@ export function TodayView(props: {
               ? latest.current.membersById.get(mention.id)?.name
               : null,
       });
+    created.sessionTitle = (sessionId) =>
+      jotai.get(sessionMetaAtomFamily(getSessionRoomId(sessionId as SessionId)))?.title ?? null;
     created.onOpenMember = (memberId) => {
       const { target, onNavigate, self: me } = latest.current;
       onNavigate({ date: target.date, member: memberId === me ? undefined : memberId });
@@ -880,7 +896,8 @@ function TodayNodeMenu(props: {
     [anchor]
   );
   if (!node) return null;
-  const canConvert = node.text.replaceAll(TODAY_MENTION_CHAR, '').trim().length > 0;
+  const canConvert = canConvertTodayNode(store.outline, nodeId);
+  const sessionMentions = node.mentions.filter((mention) => mention.kind === 'session');
   const todo =
     node.todo === undefined
       ? { icon: <Square size={16} />, label: t('today.todo.make', 'Turn into to-do') }
@@ -921,6 +938,46 @@ function TodayNodeMenu(props: {
         >
           {t('today.convertToTask', 'Convert to task')}
         </Menu.Item>
+        {sessionMentions.length === 0 && controller.onRequestBindSession ? (
+          <Menu.Item
+            icon={<Link2 size={16} />}
+            onClick={() => {
+              props.onClose(true);
+              controller.onRequestBindSession?.({ mode: 'bind', store, nodeId });
+            }}
+          >
+            {t('today.bindSession', 'Bind to conversation…')}
+          </Menu.Item>
+        ) : null}
+        {sessionMentions.length === 1 && controller.onRequestBindSession ? (
+          <Menu.Item
+            icon={<RefreshCw size={16} />}
+            onClick={() => {
+              const target = sessionMentions[0]!;
+              props.onClose(true);
+              controller.onRequestBindSession?.({
+                mode: 'rebind',
+                store,
+                nodeId,
+                sessionId: target.id,
+                start: target.start,
+              });
+            }}
+          >
+            {t('today.rebindSession', 'Rebind conversation…')}
+          </Menu.Item>
+        ) : null}
+        {sessionMentions.length > 0 ? (
+          <Menu.Item
+            icon={<Unlink size={16} />}
+            onClick={() => {
+              props.onClose(false);
+              controller.unbindNodesSessions(store, [nodeId]);
+            }}
+          >
+            {t('today.unbindSession', 'Unbind conversation')}
+          </Menu.Item>
+        ) : null}
         {controller.canMoveToToday(store) && controller.zoomRoot(store) !== nodeId ? (
           <Menu.Item
             icon={<CalendarArrowUp size={16} />}
@@ -1310,21 +1367,26 @@ export type TodayConvertDialogComponent = ComponentType<{
   onPresented?: () => void;
 }>;
 
+export type TodayBindSessionDialogComponent = ComponentType<TodayBindSessionDialogProps>;
+
 /**
- * The selection bar and "Convert to task". Only an accepted conversation changes
- * the node: unchanged since the dialog opened, the line becomes the mention
- * (children stay, folded); edited meanwhile, the mention is prefixed; a node
- * deleted meanwhile gets a mention node appended to the page instead. The dialog is replaceable so Storybook
- * can stand in for the full new-conversation surface.
+ * The selection bar, "Convert to task", and conversation binding / unbinding.
+ * Only an accepted conversation changes the node: unchanged since the dialog
+ * opened, the line becomes the mention (children stay, folded, and the
+ * original text is saved for unbinding); edited meanwhile, the mention is
+ * prefixed; a node deleted meanwhile gets a mention node appended to the page
+ * instead. Dialogs are replaceable so Storybook and tests can supply fixtures.
  */
 export function TodayNodeActions(props: {
   pinned: boolean;
   ConvertDialog?: TodayConvertDialogComponent;
+  BindSessionDialog?: TodayBindSessionDialogComponent;
 }) {
   const { t } = useTranslation();
   const controller = useTodayEditor();
   const mobile = useContext(TodayMobileContext);
   const ConvertDialog = props.ConvertDialog ?? TodayConvertDialog;
+  const BindSessionDialog = props.BindSessionDialog ?? TodayBindSessionDialog;
   const [converting, setConverting] = useState<{
     store: TodayPageStore;
     nodeId: TodayNodeId;
@@ -1333,6 +1395,11 @@ export function TodayNodeActions(props: {
     /** The node's text when the dialog opened: unchanged, the line becomes the mention. */
     snapshot: TodayRichText;
   } | null>(null);
+  const [binding, setBinding] = useState<
+    | Extract<TodayBindSessionRequest, { mode: 'rebind' }>
+    | (Extract<TodayBindSessionRequest, { mode: 'bind' }> & { snapshot: TodayRichText })
+    | null
+  >(null);
   const [nodeMenu, setNodeMenu] = useState<{
     store: TodayPageStore;
     nodeId: TodayNodeId;
@@ -1344,8 +1411,19 @@ export function TodayNodeActions(props: {
       controller.selectBlocks(store, [nodeId]);
       setNodeMenu({ store, nodeId, anchor });
     };
+    controller.onRequestBindSession = (request) => {
+      controller.deactivate();
+      if (request.mode === 'rebind') {
+        setBinding(request);
+        return;
+      }
+      const text = request.store.outline.getText(request.nodeId);
+      if (!text) return;
+      setBinding({ ...request, snapshot: readTodayText(text) });
+    };
     return () => {
       controller.onNodeMenu = null;
+      controller.onRequestBindSession = null;
     };
   }, [controller]);
   const convert = (store: TodayPageStore, nodeId: TodayNodeId) => {
@@ -1377,20 +1455,24 @@ export function TodayNodeActions(props: {
     <>
       {mobile ? (
         <>
-          <TodayMobileKeyboardBar
-            onConvert={convert}
-            onOpenNodeMenu={(store, nodeId, anchor) => {
-              controller?.selectBlocks(store, [nodeId]);
-              setNodeMenu({ store, nodeId, anchor });
-            }}
-            onOpenMentionSheet={(sessionId) => {
-              const anchor = controller?.getEditorRoot();
-              if (anchor) controller?.onMentionMenu?.(sessionId, anchor);
-            }}
-          />
-          {converting || nodeMenu ? null : <TodayMobileBatchBar onConvert={convert} />}
+          {converting || binding || nodeMenu ? null : (
+            <>
+              <TodayMobileKeyboardBar
+                onConvert={convert}
+                onOpenNodeMenu={(store, nodeId, anchor) => {
+                  controller?.selectBlocks(store, [nodeId]);
+                  setNodeMenu({ store, nodeId, anchor });
+                }}
+                onOpenMentionSheet={(sessionId, start) => {
+                  const anchor = controller?.getEditorRoot();
+                  if (anchor) controller?.onMentionMenu?.(sessionId, anchor, start);
+                }}
+              />
+              <TodayMobileBatchBar onConvert={convert} />
+            </>
+          )}
         </>
-      ) : converting || nodeMenu ? null : (
+      ) : converting || binding || nodeMenu ? null : (
         <TodaySelectionBar onConvert={convert} />
       )}
       {nodeMenu && controller ? (
@@ -1433,9 +1515,11 @@ export function TodayNodeActions(props: {
           if (!target) return;
           const { store, nodeId, snapshot } = target;
           const mention = { kind: 'session', id: sessionId };
-          const converted = store.undo.structural(() =>
-            store.outline.convertToMention(nodeId, mention, snapshot)
-          );
+          const converted = controller
+            ? controller.bindNodeSession(store, nodeId, sessionId, snapshot)
+            : store.undo.structural(() =>
+                store.outline.convertToMention(nodeId, mention, snapshot)
+              );
           if (!converted) {
             store.undo.structural(() =>
               store.outline.insertMentionNode(
@@ -1452,6 +1536,49 @@ export function TodayNodeActions(props: {
                 onClick: () => controller?.onOpenSession?.(sessionId),
               },
             });
+          }
+        }}
+      />
+      <BindSessionDialog
+        open={binding !== null}
+        mode={binding?.mode ?? 'bind'}
+        excludeSessionId={binding?.mode === 'rebind' ? binding.sessionId : null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setBinding(null);
+            controller?.clearBlockSelection();
+          }
+        }}
+        onSelectSession={(sessionId) => {
+          const target = binding;
+          if (!target) return;
+          if (target.mode === 'rebind') {
+            if (controller) {
+              controller.rebindSessionMention(
+                target.store,
+                target.nodeId,
+                { sessionId: target.sessionId, start: target.start },
+                sessionId
+              );
+            } else {
+              target.store.undo.structural(() =>
+                target.store.outline.replaceSessionMention(
+                  target.nodeId,
+                  { sessionId: target.sessionId, start: target.start },
+                  sessionId
+                )
+              );
+            }
+          } else if (controller) {
+            controller.bindNodeSession(target.store, target.nodeId, sessionId, target.snapshot);
+          } else {
+            target.store.undo.structural(() =>
+              target.store.outline.convertToMention(
+                target.nodeId,
+                { kind: 'session', id: sessionId },
+                target.snapshot
+              )
+            );
           }
         }}
       />

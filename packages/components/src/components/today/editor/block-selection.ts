@@ -2,11 +2,13 @@ import {
   TODAY_MENTION_CHAR,
   isTodayTodoState,
   parseTodayPasteText,
+  readTodayConvertedOrigin,
   type TodayFragment,
   type TodayMention,
   type TodayMentionTarget,
   type TodayNodeId,
   type TodayNodeView,
+  type TodayOutline,
   type TodayRichText,
 } from '@lody/shared';
 import { buildSessionLink } from '@lody/shared/session-link';
@@ -204,11 +206,14 @@ function readFragment(value: unknown): TodayFragment | null {
   if (mentions !== undefined && (!Array.isArray(mentions) || !mentions.every(isMention))) {
     return null;
   }
+  const convertedFrom =
+    fragment.convertedFrom !== undefined ? readTodayConvertedOrigin(fragment.convertedFrom) : null;
   return {
     text: fragment.text,
     ...(mentions && mentions.length > 0 ? { mentions: mentions as TodayMention[] } : {}),
     ...collapsed,
     ...(isTodayTodoState(fragment.todo) ? { todo: fragment.todo } : {}),
+    ...(convertedFrom ? { convertedFrom } : {}),
     children,
   };
 }
@@ -291,6 +296,31 @@ export function parseTodayClipboard(data: {
   return fragments.length > 0 ? fragments : null;
 }
 
+/** True when a node carries at least one conversation mention. */
+export const nodeHasSessionMention = (node: TodayNodeView | undefined): boolean =>
+  !!node && node.mentions.some((mention) => mention.kind === 'session');
+
+/**
+ * Whether a node can be converted to a task: its own text has non-mention
+ * characters, or (when it holds no session mention of its own, e.g. after
+ * unbinding a legacy deleted session) any descendant in its subtree does.
+ */
+export function canConvertTodayNode(outline: TodayOutline, nodeId: TodayNodeId): boolean {
+  const node = outline.getNode(nodeId);
+  if (!node) return false;
+  if (node.text.replaceAll(TODAY_MENTION_CHAR, '').trim().length > 0) return true;
+  if (nodeHasSessionMention(node)) return false;
+  const stack = [...outline.childIds(nodeId)];
+  while (stack.length > 0) {
+    const childId = stack.pop()!;
+    const child = outline.getNode(childId);
+    if (!child) continue;
+    if (child.text.replaceAll(TODAY_MENTION_CHAR, '').trim().length > 0) return true;
+    for (const grandChild of outline.childIds(childId)) stack.push(grandChild);
+  }
+  return false;
+}
+
 /**
  * "Convert to task" prompt: the node's text, then its subtree as an indented
  * list. With `ancestors` (outermost first) the whole path is one indented
@@ -311,7 +341,8 @@ export function buildConvertPrompt(
   // Mentions reach the agent as conversation links.
   const head = todayRichToPlain(fragment, mentionText);
   const children = serializeTodayFragments(fragment.children, mentionText);
-  return children ? `${head}\n${children}` : head;
+  if (!children) return head;
+  return head.trim() ? `${head}\n${children}` : children;
 }
 
 /**

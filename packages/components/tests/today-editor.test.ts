@@ -2780,3 +2780,447 @@ describe('Today links and embeds', () => {
     ctx.done();
   });
 });
+
+describe('Today session unbind and rebind', () => {
+  async function setup(options: { mobile?: boolean } = {}) {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    const { createStore, Provider } = await import('jotai');
+    const { docMetaCacheReadyAtom, sessionMetaCacheAtom } = await import('../src/atoms/doc-meta');
+    const { TestCloudPlatformProvider } = await import('./test-platform');
+    const { TodayMobileContext } = await import('../src/components/today/outline.stylex');
+    const { TodayEditorContext } =
+      await import('../src/components/today/editor/today-editor-context');
+    const { TodayEditorController } =
+      await import('../src/components/today/editor/today-editor-controller');
+    const { TodayBindSessionDialog } =
+      await import('../src/components/today/today-bind-session-dialog');
+    const { TodayMentionStatusMenu } =
+      await import('../src/components/today/today-mention-status-menu');
+    const { TodayNodeActions, TodayOutlineSurface } =
+      await import('../src/components/today/today-view');
+    const { createTodayPageStoreCache } = await import('../src/providers/today-page-store-cache');
+    const { getSessionRoomId, getTodayDocId, parseTodayPasteText, readTodayText } =
+      await import('@lody/shared');
+
+    const cache = createTodayPageStoreCache({
+      releaseDelayMs: 1000,
+      idleCap: 2,
+      setTimer: () => () => {},
+      retryDelayMs: () => 1000,
+      repo: {
+        openDoc: async () => ({ doc: new LoroDoc(), joinRoom: async () => null }),
+        isRegistered: async () => true,
+        upsertDocMeta: async () => {},
+        unloadDoc: async () => {},
+        observeDocs: () => ({ docIds: [], unsubscribe: () => {} }),
+      },
+    });
+    const date = '2026-12-07' as never;
+    const store = await cache.acquire(getTodayDocId('u1', date));
+    store.outline.paste(
+      { kind: 'page-start' },
+      parseTodayPasteText('- [ ] Ship login\n  - [ ] OAuth\n- [ ] Plain todo')
+    );
+    const firstId = store.getSnapshot().visible[0]!.id;
+    const firstSnapshot = readTodayText(store.outline.getText(firstId)!);
+    store.undo.structural(() =>
+      store.outline.convertToMention(firstId, { kind: 'session', id: 's-deleted' }, firstSnapshot)
+    );
+
+    const controller = new TodayEditorController(cache);
+    controller.mobile = options.mobile ?? false;
+    controller.workspaceId = 'ws-1';
+    const jotai = createStore();
+    jotai.set(sessionMetaCacheAtom, {
+      [getSessionRoomId('s-new')]: { title: 'Replacement chat' } as never,
+      [getSessionRoomId('s-existing')]: { title: 'Existing chat' } as never,
+    });
+    jotai.set(docMetaCacheReadyAtom, true);
+    controller.sessionTitle = (sessionId) =>
+      jotai.get(sessionMetaCacheAtom)[getSessionRoomId(sessionId as never)]?.title ?? null;
+
+    const sessionItems = [
+      {
+        slug: 'replacement-chat',
+        sessionId: 's-new' as never,
+        title: 'Replacement chat',
+        activityAt: 200,
+        projectKey: 'chat' as const,
+      },
+      {
+        slug: 'existing-chat',
+        sessionId: 's-existing' as never,
+        title: 'Existing chat',
+        activityAt: 100,
+        projectKey: 'chat' as const,
+      },
+    ];
+    const BindDialog = (dialogProps: Parameters<typeof TodayBindSessionDialog>[0]) =>
+      createElement(TodayBindSessionDialog, { ...dialogProps, items: sessionItems });
+    const actions = {
+      markRead: () => {},
+      markUnread: () => {},
+      snooze: () => {},
+      settle: () => {},
+      moveToFocus: () => {},
+    };
+
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+    await act(async () =>
+      root.render(
+        withTestI18n(
+          createElement(
+            TestCloudPlatformProvider,
+            null,
+            createElement(
+              Provider,
+              { store: jotai },
+              createElement(
+                TodayMobileContext.Provider,
+                { value: options.mobile ?? false },
+                createElement(
+                  TodayEditorContext.Provider,
+                  { value: controller },
+                  createElement(TodayOutlineSurface, {
+                    controller,
+                    children: createElement(TodayDaySection, {
+                      cache,
+                      userId: 'u1',
+                      date,
+                      today: date,
+                      isTop: true,
+                      onEmptyChange: () => {},
+                    }),
+                  }),
+                  createElement(TodayNodeActions, {
+                    pinned: false,
+                    BindSessionDialog: BindDialog,
+                  }),
+                  createElement(TodayMentionStatusMenu, { actions })
+                )
+              )
+            )
+          ),
+          createTestI18n()
+        )
+      )
+    );
+
+    const click = (el: Element) =>
+      act(async () => {
+        el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+      });
+    const menuItem = (label: string) =>
+      [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((el) =>
+        el.textContent?.includes(label)
+      );
+    const barButton = (label: string) =>
+      [...container.querySelectorAll<HTMLButtonElement>('[role="toolbar"] button')].find(
+        (button) =>
+          button.getAttribute('aria-label') === label || button.textContent?.includes(label)
+      );
+    const done = () => {
+      act(() => root.unmount());
+      container.remove();
+      controller.dispose();
+    };
+    return { container, store, controller, firstId, click, menuItem, barButton, done };
+  }
+
+  it('clicking a deleted session mention lets the user unbind and restore the original todo with unfolded children', async () => {
+    const ctx = await setup();
+    const missing = ctx.container.querySelector('[data-today-session="s-deleted"]')!;
+    expect(missing.textContent).toBe('Session deleted / No access');
+    await ctx.click(missing);
+
+    const unbindItem = ctx.menuItem('Unbind conversation');
+    expect(unbindItem).toBeDefined();
+    expect(ctx.menuItem('Rebind conversation…')).toBeDefined();
+    await ctx.click(unbindItem!);
+
+    expect(ctx.store.outline.getNode(ctx.firstId)).toMatchObject({
+      text: 'Ship login',
+      mentions: [],
+      collapsed: false,
+      todo: 'todo',
+    });
+    expect(ctx.store.getSnapshot().visible.map((node) => node.text)).toEqual([
+      'Ship login',
+      'OAuth',
+      'Plain todo',
+    ]);
+    ctx.done();
+  });
+
+  it('rebinds a deleted session mention to another conversation and keeps original text recoverable on later unbind', async () => {
+    const ctx = await setup();
+    const missing = ctx.container.querySelector('[data-today-session="s-deleted"]')!;
+    await ctx.click(missing);
+    await ctx.click(ctx.menuItem('Rebind conversation…')!);
+
+    const option = document.querySelector<HTMLButtonElement>('[data-today-bind-option="s-new"]')!;
+    expect(option).not.toBeNull();
+    await ctx.click(option);
+
+    expect(ctx.store.outline.getNode(ctx.firstId)).toMatchObject({
+      text: M,
+      mentions: [{ start: 0, kind: 'session', id: 's-new' }],
+      collapsed: true,
+    });
+
+    // Selection bar offers Unbind conversation and restores the original text + re-enables Convert to task.
+    await act(async () => ctx.controller.selectBlocks(ctx.store, [ctx.firstId]));
+    expect(ctx.barButton('Convert to task')?.disabled).toBe(true);
+    const unbindBtn = ctx.barButton('Unbind conversation');
+    expect(unbindBtn).toBeDefined();
+    await ctx.click(unbindBtn!);
+
+    expect(ctx.store.outline.getNode(ctx.firstId)).toMatchObject({
+      text: 'Ship login',
+      mentions: [],
+      collapsed: false,
+    });
+    expect(ctx.barButton('Convert to task')?.disabled).toBe(false);
+    ctx.done();
+  });
+
+  it('node menu binds an unbound todo to an existing conversation and unbinds it back cleanly', async () => {
+    const ctx = await setup();
+    const plainTodoId = ctx.store.getSnapshot().visible[1]!.id;
+    const moreBtn = ctx.container.querySelectorAll<HTMLButtonElement>('[data-today-more]')[1]!;
+    await ctx.click(moreBtn);
+
+    const bindItem = ctx.menuItem('Bind to conversation…');
+    expect(bindItem).toBeDefined();
+    await ctx.click(bindItem!);
+
+    const option = document.querySelector<HTMLButtonElement>(
+      '[data-today-bind-option="s-existing"]'
+    )!;
+    await ctx.click(option);
+
+    expect(ctx.store.outline.getNode(plainTodoId)).toMatchObject({
+      text: M,
+      mentions: [{ start: 0, kind: 'session', id: 's-existing' }],
+      todo: 'todo',
+    });
+
+    await ctx.click(ctx.container.querySelectorAll<HTMLButtonElement>('[data-today-more]')[1]!);
+    const unbindItem = ctx.menuItem('Unbind conversation');
+    expect(unbindItem).toBeDefined();
+    await ctx.click(unbindItem!);
+
+    expect(ctx.store.outline.getNode(plainTodoId)).toMatchObject({
+      text: 'Plain todo',
+      mentions: [],
+      todo: 'todo',
+    });
+    ctx.done();
+  });
+
+  it('on mobile, tapping a deleted session mention opens the sheet with Unbind and Rebind actions', async () => {
+    const ctx = await setup({ mobile: true });
+    const missing = ctx.container.querySelector('[data-today-session="s-deleted"]')!;
+    await ctx.click(missing);
+
+    const unbindBtn = document.querySelector<HTMLButtonElement>(
+      '[data-testid="today-mobile-session-unbind"]'
+    );
+    expect(unbindBtn).not.toBeNull();
+    expect(document.querySelector('[data-testid="today-mobile-session-rebind"]')).not.toBeNull();
+    await ctx.click(unbindBtn!);
+
+    expect(ctx.store.outline.getNode(ctx.firstId)).toMatchObject({
+      text: 'Ship login',
+      mentions: [],
+      collapsed: false,
+      todo: 'todo',
+    });
+    ctx.done();
+  });
+
+  it('pins the page on mention-menu unbind so Cmd/Ctrl+Z undoes immediately without prior focus', async () => {
+    const ctx = await setup();
+    const missing = ctx.container.querySelector('[data-today-session="s-deleted"]')!;
+    await ctx.click(missing);
+    await ctx.click(ctx.menuItem('Unbind conversation')!);
+    expect(ctx.store.outline.getNode(ctx.firstId)?.text).toBe('Ship login');
+
+    await act(async () => {
+      expect(ctx.controller.undo()).toBe(true);
+      await Promise.resolve();
+    });
+    expect(ctx.store.outline.getNode(ctx.firstId)).toMatchObject({
+      text: M,
+      mentions: [{ start: 0, kind: 'session', id: 's-deleted' }],
+      collapsed: true,
+    });
+    ctx.done();
+  });
+
+  it('unbinds all visually covered bound children when selecting a parent block, and supports binding an empty unbound todo', async () => {
+    const ctx = await setup();
+    const parentFocus = ctx.store.outline.insertFirst('Sprint group') as { nodeId: never };
+    const childA = ctx.store.outline.insertFirst('Task A', parentFocus.nodeId) as { nodeId: never };
+    const childB = ctx.store.outline.insertFirst('Task B', parentFocus.nodeId) as { nodeId: never };
+    const { readTodayText } = await import('@lody/shared');
+    ctx.store.outline.convertToMention(
+      childA.nodeId,
+      { kind: 'session', id: 's-new' },
+      readTodayText(ctx.store.outline.getText(childA.nodeId)!)
+    );
+    ctx.store.outline.convertToMention(
+      childB.nodeId,
+      { kind: 'session', id: 's-existing' },
+      readTodayText(ctx.store.outline.getText(childB.nodeId)!)
+    );
+
+    await act(async () => ctx.controller.selectBlocks(ctx.store, [parentFocus.nodeId]));
+    const unbindBtn = ctx.barButton('Unbind conversation');
+    expect(unbindBtn).toBeDefined();
+    await ctx.click(unbindBtn!);
+    expect(ctx.store.outline.getNode(childA.nodeId)?.text).toBe('Task A');
+    expect(ctx.store.outline.getNode(childB.nodeId)?.text).toBe('Task B');
+
+    let emptyTodo!: { nodeId: never };
+    await act(async () => {
+      emptyTodo = ctx.store.outline.insertFirst('') as { nodeId: never };
+      ctx.store.outline.setTodo([emptyTodo.nodeId], 'todo');
+    });
+    const emptyMore = ctx.container.querySelector<HTMLButtonElement>(
+      `[data-today-node="${emptyTodo.nodeId}"] [data-today-more]`
+    )!;
+    await ctx.click(emptyMore);
+    const bindItem = ctx.menuItem('Bind to conversation…');
+    expect(bindItem).toBeDefined();
+    expect(bindItem?.getAttribute('aria-disabled')).not.toBe('true');
+    await ctx.click(bindItem!);
+    await ctx.click(document.querySelector<HTMLButtonElement>('[data-today-bind-option="s-new"]')!);
+    expect(ctx.store.outline.getNode(emptyTodo.nodeId)).toMatchObject({
+      text: M,
+      mentions: [{ start: 0, kind: 'session', id: 's-new' }],
+      todo: 'todo',
+    });
+    ctx.done();
+  });
+
+  it('in Focus view of a collapsed converted parent, selecting a child row enables Convert to task', async () => {
+    const ctx = await setup();
+    const childId = ctx.store.outline.childIds(ctx.firstId)[0]!;
+    await act(async () => {
+      ctx.controller.setFocus({ date: '2026-12-07' as never, rootId: ctx.firstId });
+      ctx.controller.selectBlocks(ctx.store, [childId]);
+    });
+    expect(ctx.barButton('Convert to task')?.disabled).toBe(false);
+    ctx.done();
+  });
+
+  it('on mobile edit mode, selecting a deleted mention hides Open, offers Rebind/Unbind, and hides keyboard bar when bind sheet opens', async () => {
+    const ctx = await setup({ mobile: true });
+    await act(async () => {
+      ctx.controller.activate(ctx.store, ctx.firstId, 0);
+    });
+    await act(async () => {
+      expect(ctx.controller.selectMentionInEditor('s-deleted', 0)).toBe(true);
+    });
+    expect(ctx.container.querySelector('[data-testid="today-mobile-mention-open"]')).toBeNull();
+    const rebindBtn = ctx.container.querySelector<HTMLButtonElement>(
+      '[data-testid="today-mobile-mention-rebind"]'
+    );
+    expect(rebindBtn).not.toBeNull();
+    expect(
+      ctx.container.querySelector('[data-testid="today-mobile-mention-unbind"]')
+    ).not.toBeNull();
+
+    await ctx.click(rebindBtn!);
+    expect(ctx.controller.getActive()).toBeNull();
+    expect(ctx.container.querySelector('[data-testid="today-mobile-keyboard-bar"]')).toBeNull();
+    expect(document.querySelector('[data-testid="today-bind-session-dialog"]')).not.toBeNull();
+    ctx.done();
+  });
+
+  it('TodayBindSessionDialog filters, excludes current session, navigates by keyboard, and respects IME composition', async () => {
+    const { TodayBindSessionDialog } =
+      await import('../src/components/today/today-bind-session-dialog');
+    const items = [
+      {
+        slug: 'alpha',
+        sessionId: 's1' as never,
+        title: 'Alpha chat',
+        activityAt: 300,
+        projectKey: 'chat' as const,
+      },
+      {
+        slug: 'beta',
+        sessionId: 's2' as never,
+        title: 'Beta chat',
+        activityAt: 200,
+        projectKey: 'github:org/repo' as const,
+      },
+      {
+        slug: 'gamma',
+        sessionId: 's3' as never,
+        title: 'Gamma chat',
+        activityAt: 100,
+        projectKey: 'chat' as const,
+      },
+    ];
+    const picked: string[] = [];
+    let open = true;
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+    const renderDialog = (currentItems = items) =>
+      act(async () =>
+        root.render(
+          withTestI18n(
+            createElement(TodayBindSessionDialog, {
+              open,
+              mode: 'rebind',
+              excludeSessionId: 's1',
+              items: currentItems,
+              onSelectSession: (id) => picked.push(id),
+              onOpenChange: (next) => {
+                open = next;
+              },
+            }),
+            createTestI18n()
+          )
+        )
+      );
+    await renderDialog();
+
+    expect(document.querySelector('[data-today-bind-option="s1"]')).toBeNull();
+    const input = document.querySelector<HTMLInputElement>(
+      '[data-testid="today-bind-session-search"]'
+    )!;
+    expect(input.getAttribute('role')).toBe('combobox');
+
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+    });
+    expect(
+      document.querySelector('[data-today-bind-option="s3"]')?.getAttribute('aria-selected')
+    ).toBe('true');
+    await renderDialog([items[0]!, items[1]!]);
+    expect(
+      document.querySelector('[data-today-bind-option="s2"]')?.getAttribute('aria-selected')
+    ).toBe('true');
+
+    await act(async () => {
+      input.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true })
+      );
+    });
+    expect(picked).toEqual([]);
+
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    });
+    expect(picked).toEqual(['s2']);
+    act(() => root.unmount());
+    container.remove();
+  });
+});

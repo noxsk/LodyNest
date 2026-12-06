@@ -280,13 +280,213 @@ describe('Today outline structure', () => {
     expect(render(outline)).toBe('@s9 [x]\n  detail');
   });
 
-  it('converting a prompt edited meanwhile prefixes the mention and keeps the edit', () => {
+  it('unbinding a converted node restores original rich text, unfolds auto-folded children, and undoes in one step', () => {
+    const doc = new LoroDoc();
+    const outline = openTodayOutline(doc);
+    const undo = createTodayPageUndo(doc, { setTimer: () => () => {} });
+    outline.paste(
+      { kind: 'page-start' },
+      parseTodayPasteText('- [ ] Ship login\n  - [ ] OAuth\n  - [ ] Cookie')
+    );
+    const parentId = outline.getAllNodes()[0]!.id;
+    outline.insertMention(parentId, 0, 0, { kind: 'member', id: 'alice' });
+    outline.getText(parentId)!.insert(1, ' ');
+    doc.commit({ origin: 'today:edit' });
+    const snapshot = readTodayText(outline.getText(parentId)!);
+
+    undo.structural(() => outline.convertToMention(parentId, session('s9'), snapshot));
+    expect(outline.getNode(parentId)).toMatchObject({
+      text: TODAY_MENTION_CHAR,
+      mentions: [{ start: 0, kind: 'session', id: 's9' }],
+      collapsed: true,
+      todo: 'todo',
+    });
+
+    const result = undo.structural(() =>
+      outline.unbindSessionMention(parentId, { sessionId: 's9', start: 0 })
+    );
+    expect(result).toEqual({ changed: true, focus: null });
+    expect(outline.getNode(parentId)).toMatchObject({
+      text: `${TODAY_MENTION_CHAR} Ship login`,
+      mentions: [{ start: 0, kind: 'member', id: 'alice' }],
+      collapsed: false,
+      todo: 'todo',
+    });
+
+    expect(undo.undo()).toBe(true);
+    expect(outline.getNode(parentId)).toMatchObject({
+      text: TODAY_MENTION_CHAR,
+      mentions: [{ start: 0, kind: 'session', id: 's9' }],
+      collapsed: true,
+      todo: 'todo',
+    });
+    expect(undo.redo()).toBe(true);
+    expect(outline.getNode(parentId)).toMatchObject({
+      text: `${TODAY_MENTION_CHAR} Ship login`,
+      mentions: [{ start: 0, kind: 'member', id: 'alice' }],
+      collapsed: false,
+      todo: 'todo',
+    });
+    undo.dispose();
+  });
+
+  it('preserves conversion origin across cross-day moves and session rebinding', () => {
+    const srcDoc = new LoroDoc();
+    const dstDoc = new LoroDoc();
+    const src = {
+      outline: openTodayOutline(srcDoc),
+      undo: createTodayPageUndo(srcDoc, { setTimer: () => () => {} }),
+    };
+    const dst = {
+      outline: openTodayOutline(dstDoc),
+      undo: createTodayPageUndo(dstDoc, { setTimer: () => () => {} }),
+    };
+    src.outline.paste(
+      { kind: 'page-start' },
+      parseTodayPasteText('- [ ] Build cache\n  - [ ] LRU')
+    );
+    const origId = src.outline.getAllNodes()[0]!.id;
+    const snapshot = readTodayText(src.outline.getText(origId)!);
+    src.undo.structural(() => src.outline.convertToMention(origId, session('s1'), snapshot));
+
+    const [movedId] = moveTodayNodesBetweenPages(src, [origId], dst, { parentId: null, index: 0 });
+    expect(movedId).toBeDefined();
+    expect(
+      dst.undo.structural(() =>
+        dst.outline.replaceSessionMention(movedId!, { sessionId: 's1', start: 0 }, 's2')
+      )
+    ).toBe(true);
+    expect(dst.outline.getNode(movedId!)).toMatchObject({
+      text: TODAY_MENTION_CHAR,
+      mentions: [{ start: 0, kind: 'session', id: 's2' }],
+      collapsed: true,
+    });
+
+    dst.undo.structural(() => dst.outline.unbindSessions([movedId!]));
+    expect(dst.outline.getNode(movedId!)).toMatchObject({
+      text: 'Build cache',
+      mentions: [],
+      collapsed: false,
+      todo: 'todo',
+    });
+    src.undo.dispose();
+    dst.undo.dispose();
+  });
+
+  it('unbinding legacy mention-only nodes falls back to live title or clears cleanly when deleted', () => {
+    const { outline, ids } = build('root\n  child');
+    const rootId = idOf(ids, 'root');
+    // Simulate a legacy converted node (no convertedFrom stored in node.data).
+    const text = outline.getText(rootId)!;
+    text.delete(0, text.length);
+    outline.insertMention(rootId, 0, 0, session('legacy-alive'));
+    outline.setCollapsed(rootId, true);
+
+    const aliveResult = outline.unbindSessions([rootId], {
+      fallbackTitle: (id) => (id === 'legacy-alive' ? 'Recovered title' : null),
+    });
+    expect(aliveResult).toEqual({ changed: true, focus: null });
+    expect(outline.getNode(rootId)).toMatchObject({
+      text: 'Recovered title',
+      mentions: [],
+      collapsed: false,
+    });
+
+    // Simulate a legacy converted node whose session was deleted (no fallback title).
+    const text2 = outline.getText(rootId)!;
+    text2.delete(0, text2.length);
+    outline.insertMention(rootId, 0, 0, session('legacy-deleted'));
+    outline.setCollapsed(rootId, true);
+
+    const deletedResult = outline.unbindSessions([rootId], { fallbackTitle: () => null });
+    expect(deletedResult).toEqual({ changed: true, focus: { nodeId: rootId, offset: 0 } });
+    expect(outline.getNode(rootId)).toMatchObject({
+      text: '',
+      mentions: [],
+      collapsed: false,
+    });
+    expect(outline.childIds(rootId)).toHaveLength(1);
+  });
+
+  it('unbinding inline mentions removes only the target session mention with clean spacing', () => {
+    const { outline, ids } = build('check  now');
+    const id = idOf(ids, 'check  now');
+    outline.insertMention(id, 6, 0, session('s1'));
+    outline.insertMention(id, 0, 0, { kind: 'member', id: 'ava' });
+    outline.getText(id)!.insert(1, ' ');
+    outline.unbindSessionMention(id, { sessionId: 's1' });
+    expect(outline.getNode(id)).toMatchObject({
+      text: `${TODAY_MENTION_CHAR} check now`,
+      mentions: [{ start: 0, kind: 'member', id: 'ava' }],
+    });
+  });
+
+  it('converting a prompt edited meanwhile prefixes the mention and keeps the edit, and unbinding strips only the prefix', () => {
     const { outline, ids } = build('prompt');
     const id = idOf(ids, 'prompt');
     const snapshot = readTodayText(outline.getText(id)!);
     outline.getText(id)!.insert(6, '!');
     expect(outline.convertToMention(id, session('s9'), snapshot)).toBe(true);
     expect(render(outline)).toBe('@s9 prompt!');
+    expect(outline.unbindSessions([id])).toEqual({ changed: true, focus: null });
+    expect(render(outline)).toBe('prompt!');
+    // Calling unbind again on an unbound node is a no-op.
+    expect(outline.unbindSessions([id])).toEqual({ changed: false, focus: null });
+  });
+
+  it('prunes stale convertedFrom after manual mention deletion and preserves spacing on merged lines', () => {
+    const { doc, outline, ids } = build('Ship login\nworld');
+    const firstId = idOf(ids, 'Ship login');
+    const snapshot = readTodayText(outline.getText(firstId)!);
+    outline.convertToMention(firstId, session('s1'), snapshot);
+
+    // Merging with next produces `\uFFFCworld`; unbinding inserts a word space between restored text and `world`.
+    outline.mergeWithNext(firstId);
+    expect(outline.unbindSessionMention(firstId, { sessionId: 's1' })).toEqual({
+      changed: true,
+      focus: null,
+    });
+    expect(outline.getNode(firstId)?.text).toBe('Ship login world');
+
+    // Manual deletion + pruneStaleConvertedOrigin prevents resurrecting stale text when s1 is mentioned later.
+    const snap2 = readTodayText(outline.getText(firstId)!);
+    outline.convertToMention(firstId, session('s1'), snap2);
+    outline.getText(firstId)!.delete(0, 1);
+    outline.pruneStaleConvertedOrigin(firstId);
+    doc.commit({ origin: 'today:edit' });
+    outline.getText(firstId)!.insert(0, 'Note ');
+    outline.insertMention(firstId, 5, 0, session('s1'));
+    outline.unbindSessionMention(firstId, { sessionId: 's1' });
+    expect(outline.getNode(firstId)?.text).toBe('Note');
+  });
+
+  it('handles duplicate mentions of the converted session and syncs cleanly across peers', () => {
+    const docA = new LoroDoc();
+    const docB = new LoroDoc();
+    const a = openTodayOutline(docA);
+    a.paste({ kind: 'page-start' }, parseTodayPasteText('Task A\n  sub'));
+    const id = a.getAllNodes()[0]!.id;
+    const snap = readTodayText(a.getText(id)!);
+    a.convertToMention(id, session('s1'), snap);
+    a.getText(id)!.insert(1, ' and ');
+    a.insertMention(id, 6, 0, session('s1'));
+
+    // Unbinding only the second occurrence leaves the first + convertedFrom intact.
+    a.unbindSessionMention(id, { sessionId: 's1', start: 6 });
+    expect(a.getNode(id)).toMatchObject({
+      text: `${TODAY_MENTION_CHAR} and`,
+      mentions: [{ start: 0, kind: 'session', id: 's1' }],
+    });
+
+    // Sync to peer B, rebind to s2, unbind on B, then sync back to A.
+    docB.import(docA.export({ mode: 'snapshot' }));
+    const b = openTodayOutline(docB);
+    expect(b.replaceSessionMention(id, { sessionId: 's1', start: 0 }, 's2')).toBe(true);
+    expect(b.unbindSessions([id])).toEqual({ changed: true, focus: null });
+    docA.import(docB.export({ mode: 'update' }));
+
+    expect(a.getNode(id)).toMatchObject({ text: 'Task A and', mentions: [] });
+    expect(b.getNode(id)).toMatchObject({ text: 'Task A and', mentions: [] });
   });
 
   it('pastes multiple lines at the caret, joining the head and the tail', () => {
@@ -761,12 +961,10 @@ describe('Today move between days', () => {
   it('lands as the first child of a node, and moves several roots in order', () => {
     const yesterday = page('a\nb\nc');
     const today = page('parent');
-    moveTodayNodesBetweenPages(
-      yesterday,
-      [yesterday.id('a'), yesterday.id('c')],
-      today,
-      { parentId: today.id('parent'), index: 0 }
-    );
+    moveTodayNodesBetweenPages(yesterday, [yesterday.id('a'), yesterday.id('c')], today, {
+      parentId: today.id('parent'),
+      index: 0,
+    });
     expect(render(yesterday.outline)).toBe('b');
     expect(render(today.outline)).toBe('parent\n  a\n  c');
   });

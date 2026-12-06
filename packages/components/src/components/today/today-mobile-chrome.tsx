@@ -29,22 +29,18 @@ import {
   MessageSquarePlus,
   MoreHorizontal,
   Redo2,
+  RefreshCw,
   Square,
   SquareCheck,
   Trash2,
   Type,
   Undo2,
+  Unlink,
   X,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
-import {
-  TODAY_MENTION_CHAR,
-  getServerNow,
-  type SessionId,
-  type TodayDate,
-  type TodayNodeId,
-} from '@lody/shared';
+import { getServerNow, type SessionId, type TodayDate, type TodayNodeId } from '@lody/shared';
 import { buildSessionLink } from '@lody/shared/session-link';
 import { Button } from '@lody/ui/button';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
@@ -65,7 +61,12 @@ import { UserAvatar } from '../user-avatar';
 import type { TodayPageStore } from '@/lib/today/today-page-store';
 import { useTodayEditor } from './editor/today-editor-context';
 import type { TodayEditorController } from './editor/today-editor-controller';
-import { topLevelSelection } from './editor/block-selection';
+import {
+  canConvertTodayNode,
+  nodeHasSessionMention,
+  selectionCovers,
+  topLevelSelection,
+} from './editor/block-selection';
 import { localTodayDate, todayDateToLocalDate } from './today-stream';
 import {
   TodayStatusGlyph,
@@ -519,11 +520,19 @@ const styles = stylex.create({
   },
   mentionPrimaryActions: {
     display: 'flex',
+    flexWrap: 'wrap',
+    gap: space[2],
+  },
+  mentionBindingActions: {
+    display: 'flex',
+    flexWrap: 'wrap',
     gap: space[2],
   },
   primaryOpenBtn: {
-    flex: 1,
-    height: 48,
+    flex: '1 1 160px',
+    minHeight: 48,
+    paddingBlock: space[2],
+    paddingInline: space[4],
     borderRadius: radius.large,
     borderWidth: 0,
     backgroundColor: colors.accent,
@@ -539,7 +548,9 @@ const styles = stylex.create({
     WebkitTapHighlightColor: 'transparent',
   },
   secondaryCopyBtn: {
-    height: 48,
+    flex: '1 1 140px',
+    minHeight: 48,
+    paddingBlock: space[2],
     paddingInline: space[4],
     borderRadius: radius.large,
     borderWidth: 0,
@@ -547,6 +558,24 @@ const styles = stylex.create({
     color: colors.label,
     fontSize: '16px',
     fontWeight: 600,
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: space[1.5],
+    cursor: 'pointer',
+    WebkitTapHighlightColor: 'transparent',
+  },
+  bindingActionBtn: {
+    flex: '1 1 150px',
+    minHeight: 44,
+    paddingBlock: space[2],
+    paddingInline: space[3],
+    borderRadius: radius.large,
+    borderWidth: 0,
+    backgroundColor: { default: colors.hoverFill, ':active': colors.selectedFill },
+    color: colors.label,
+    fontSize: '15px',
+    fontWeight: 500,
     display: 'inline-flex',
     alignItems: 'center',
     justifyContent: 'center',
@@ -771,13 +800,17 @@ export function TodayMobileHeader(props: {
 export function TodayMobileKeyboardBar(props: {
   onConvert: (store: TodayPageStore, nodeId: TodayNodeId) => void;
   onOpenNodeMenu: (store: TodayPageStore, nodeId: TodayNodeId, anchor: HTMLElement) => void;
-  onOpenMentionSheet: (sessionId: SessionId) => void;
+  onOpenMentionSheet: (sessionId: SessionId, start?: number) => void;
 }) {
   const { t } = useTranslation();
   const controller = useTodayEditor();
   const vvInset = useMobileVisualViewportInset();
   const active = controller?.getActive() ?? null;
   const selectedMention = controller?.getSelectedMention() ?? null;
+  useSyncExternalStore(
+    active?.store.subscribe ?? noopSubscribe,
+    active?.store.getSnapshot ?? noSnapshot
+  );
   const [edges, setEdges] = useState({ start: false, end: false });
   const measureEdges = (element: HTMLElement | null) => {
     if (!element) return;
@@ -790,7 +823,7 @@ export function TodayMobileKeyboardBar(props: {
   if (!controller || !active) return null;
 
   const node = active.store.outline.getNode(active.nodeId);
-  const canConvert = !!node && node.text.replaceAll(TODAY_MENTION_CHAR, '').trim().length > 0;
+  const canConvert = canConvertTodayNode(active.store.outline, active.nodeId);
   const isAndroid = isAndroidRuntimeEnvironment();
   const keepFocus = (event: React.PointerEvent | React.MouseEvent) => {
     event.preventDefault();
@@ -820,28 +853,15 @@ export function TodayMobileKeyboardBar(props: {
         )}
       >
         {selectedMention?.kind === 'session' ? (
-          <>
-            <button
-              type="button"
-              {...stylex.props(styles.toolBtn, styles.toolBtnLabelled, styles.toolBtnAccent)}
-              data-testid="today-mobile-mention-open"
-              onMouseDown={keepFocus}
-              onClick={() => controller.onOpenSession?.(selectedMention.id)}
-            >
-              <ExternalLink size={14} strokeWidth={2} aria-hidden />
-              <span>{t('today.mobile.openMention', 'Open')}</span>
-            </button>
-            <button
-              type="button"
-              {...stylex.props(styles.toolBtn, styles.toolBtnLabelled, styles.toolBtnAccent)}
-              data-testid="today-mobile-mention-status"
-              onMouseDown={keepFocus}
-              onClick={() => props.onOpenMentionSheet(selectedMention.id as SessionId)}
-            >
-              <span>{t('today.mobile.mentionStatus', 'Status')}</span>
-            </button>
-            <span {...stylex.props(styles.toolDivider)} />
-          </>
+          <TodayMobileKeyboardMentionActions
+            sessionId={selectedMention.id as SessionId}
+            start={selectedMention.start}
+            controller={controller}
+            store={active.store}
+            nodeId={active.nodeId}
+            keepFocus={keepFocus}
+            onOpenMentionSheet={props.onOpenMentionSheet}
+          />
         ) : null}
 
         <button
@@ -1001,16 +1021,20 @@ export function TodayMobileBatchBar(props: {
   const { t } = useTranslation();
   const controller = useTodayEditor();
   const selection = controller?.isMultiSelecting() ? controller.getBlockSelection() : null;
-  const snapshot = useSyncExternalStore(
+  useSyncExternalStore(
     selection?.store.subscribe ?? noopSubscribe,
     selection?.store.getSnapshot ?? noSnapshot
   );
   if (!controller || !selection) return null;
   const { store } = selection;
-  const visible = snapshot?.visible ?? [];
+  const visible = controller.rowsOf(store);
   const roots = topLevelSelection(visible, selection.ids);
   const root = roots.length === 1 ? store.outline.getNode(roots[0]!) : undefined;
-  const canConvert = !!root && root.text.replaceAll(TODAY_MENTION_CHAR, '').trim().length > 0;
+  const canConvert = !!root && canConvertTodayNode(store.outline, root.id);
+  const coveredIds = selectionCovers(visible, selection.ids);
+  const hasBoundSession = [...coveredIds].some((id) =>
+    nodeHasSessionMention(store.outline.getNode(id))
+  );
 
   return (
     <div
@@ -1069,6 +1093,17 @@ export function TodayMobileBatchBar(props: {
           <MessageSquarePlus size={18} strokeWidth={1.75} />
           <span>{t('today.mobile.convertShort', 'Task')}</span>
         </button>
+        {hasBoundSession ? (
+          <button
+            type="button"
+            aria-label={t('today.unbindSession', 'Unbind conversation')}
+            {...stylex.props(styles.batchBtn)}
+            onClick={() => controller.unbindSelectionSessions()}
+          >
+            <Unlink size={18} strokeWidth={1.75} />
+            <span>{t('today.mobile.unbindShort', 'Unbind')}</span>
+          </button>
+        ) : null}
         {controller.canMoveToToday(store) ? (
           <button
             type="button"
@@ -1296,7 +1331,8 @@ export function TodayMobileNodeMenuSheet(props: {
   };
   const node = store.outline.getNode(nodeId);
   if (!node) return null;
-  const canConvert = node.text.replaceAll(TODAY_MENTION_CHAR, '').trim().length > 0;
+  const canConvert = canConvertTodayNode(store.outline, nodeId);
+  const sessionMentions = node.mentions.filter((mention) => mention.kind === 'session');
   const isZoomRoot = controller.zoomRoot(store) === nodeId;
   const todo =
     node.todo === undefined
@@ -1338,6 +1374,52 @@ export function TodayMobileNodeMenuSheet(props: {
         props.onConvert();
       },
     },
+    ...(sessionMentions.length === 0 && controller.onRequestBindSession
+      ? [
+          {
+            id: 'bind',
+            icon: <Link2 size={16} />,
+            label: t('today.bindSession', 'Bind to conversation…'),
+            onClick: () => {
+              close(true);
+              controller.onRequestBindSession?.({ mode: 'bind', store, nodeId });
+            },
+          },
+        ]
+      : []),
+    ...(sessionMentions.length === 1 && controller.onRequestBindSession
+      ? [
+          {
+            id: 'rebind',
+            icon: <RefreshCw size={16} />,
+            label: t('today.rebindSession', 'Rebind conversation…'),
+            onClick: () => {
+              const target = sessionMentions[0]!;
+              close(true);
+              controller.onRequestBindSession?.({
+                mode: 'rebind',
+                store,
+                nodeId,
+                sessionId: target.id,
+                start: target.start,
+              });
+            },
+          },
+        ]
+      : []),
+    ...(sessionMentions.length > 0
+      ? [
+          {
+            id: 'unbind',
+            icon: <Unlink size={16} />,
+            label: t('today.unbindSession', 'Unbind conversation'),
+            onClick: () => {
+              close(false);
+              controller.unbindNodesSessions(store, [nodeId]);
+            },
+          },
+        ]
+      : []),
     ...(!isZoomRoot && controller.canMoveToToday(store)
       ? [
           {
@@ -1413,6 +1495,8 @@ export function TodayMobileSessionMentionSheet(props: {
   actions: TodayMentionStatusActions;
   canManage: boolean;
   onOpenSession: (sessionId: SessionId) => void;
+  onUnbind?: () => void;
+  onRebind?: () => void;
   onClose: () => void;
 }) {
   const { t } = useTranslation();
@@ -1420,7 +1504,14 @@ export function TodayMobileSessionMentionSheet(props: {
   const maxHeight = useFoldAwareSheetHeight(75, false);
   const sessionId = props.sessionId;
   const display = useTodaySessionDisplay((sessionId ?? '') as SessionId);
-  const open = sessionId !== null && display.state === 'ok';
+  const hasBindingActions = !!props.onUnbind || !!props.onRebind;
+  const open =
+    sessionId !== null &&
+    (display.state === 'ok' || (display.state === 'missing' && hasBindingActions));
+
+  useEffect(() => {
+    if (sessionId !== null && !open) props.onClose();
+  }, [sessionId, open, props.onClose]);
 
   const runAction = (result: Promise<void> | void) => {
     void Promise.resolve(result).catch((error: unknown) => {
@@ -1432,7 +1523,9 @@ export function TodayMobileSessionMentionSheet(props: {
   const title =
     display.state === 'ok'
       ? display.title || t('today.untitledSession', 'Untitled session')
-      : t('today.untitledSession', 'Untitled session');
+      : display.state === 'missing'
+        ? t('today.sessionMissing', 'Session deleted / No access')
+        : t('today.untitledSession', 'Untitled session');
 
   return (
     <>
@@ -1564,6 +1657,74 @@ export function TodayMobileSessionMentionSheet(props: {
                   </button>
                 ) : null}
               </div>
+              {hasBindingActions ? (
+                <div {...stylex.props(styles.mentionBindingActions)}>
+                  {props.onRebind ? (
+                    <button
+                      type="button"
+                      {...stylex.props(styles.bindingActionBtn)}
+                      data-testid="today-mobile-session-rebind"
+                      onClick={() => {
+                        props.onClose();
+                        props.onRebind?.();
+                      }}
+                    >
+                      <RefreshCw size={16} strokeWidth={1.75} />
+                      <span>{t('today.rebindSession', 'Rebind conversation…')}</span>
+                    </button>
+                  ) : null}
+                  {props.onUnbind ? (
+                    <button
+                      type="button"
+                      {...stylex.props(styles.bindingActionBtn)}
+                      data-testid="today-mobile-session-unbind"
+                      onClick={() => {
+                        props.onClose();
+                        props.onUnbind?.();
+                      }}
+                    >
+                      <Unlink size={16} strokeWidth={1.75} />
+                      <span>{t('today.unbindSession', 'Unbind conversation')}</span>
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+          ) : display.state === 'missing' && hasBindingActions ? (
+            <div {...stylex.props(styles.sheetBody)} style={{ paddingTop: 8, gap: 16 }}>
+              <div {...stylex.props(styles.mentionHead)}>
+                <div {...stylex.props(styles.mentionTitle)}>{title}</div>
+              </div>
+              <div {...stylex.props(styles.mentionPrimaryActions)}>
+                {props.onRebind ? (
+                  <button
+                    type="button"
+                    {...stylex.props(styles.primaryOpenBtn)}
+                    data-testid="today-mobile-session-rebind"
+                    onClick={() => {
+                      props.onClose();
+                      props.onRebind?.();
+                    }}
+                  >
+                    <RefreshCw size={18} strokeWidth={2} />
+                    <span>{t('today.rebindSession', 'Rebind conversation…')}</span>
+                  </button>
+                ) : null}
+                {props.onUnbind ? (
+                  <button
+                    type="button"
+                    {...stylex.props(styles.secondaryCopyBtn)}
+                    data-testid="today-mobile-session-unbind"
+                    onClick={() => {
+                      props.onClose();
+                      props.onUnbind?.();
+                    }}
+                  >
+                    <Unlink size={18} strokeWidth={1.75} />
+                    <span>{t('today.unbindSession', 'Unbind conversation')}</span>
+                  </button>
+                ) : null}
+              </div>
             </div>
           ) : null}
         </DrawerContent>
@@ -1634,6 +1795,84 @@ function buildMonthCells(month: Date): Date[] {
   return Array.from(
     { length: 42 },
     (_, index) => new Date(first.getFullYear(), first.getMonth(), 1 - offset + index)
+  );
+}
+
+function TodayMobileKeyboardMentionActions(props: {
+  sessionId: SessionId;
+  start: number;
+  controller: TodayEditorController;
+  store: TodayPageStore;
+  nodeId: TodayNodeId;
+  keepFocus: (event: React.PointerEvent | React.MouseEvent) => void;
+  onOpenMentionSheet: (sessionId: SessionId, start?: number) => void;
+}) {
+  const { t } = useTranslation();
+  const display = useTodaySessionDisplay(props.sessionId);
+  const missing = display.state === 'missing';
+  return (
+    <>
+      {missing ? (
+        props.controller.onRequestBindSession ? (
+          <button
+            type="button"
+            {...stylex.props(styles.toolBtn, styles.toolBtnLabelled, styles.toolBtnAccent)}
+            data-testid="today-mobile-mention-rebind"
+            onMouseDown={props.keepFocus}
+            onClick={() =>
+              props.controller.onRequestBindSession?.({
+                mode: 'rebind',
+                store: props.store,
+                nodeId: props.nodeId,
+                sessionId: props.sessionId,
+                start: props.start,
+              })
+            }
+          >
+            <RefreshCw size={14} strokeWidth={2} aria-hidden />
+            <span>{t('today.rebindSessionTitle', 'Rebind conversation')}</span>
+          </button>
+        ) : null
+      ) : (
+        <>
+          <button
+            type="button"
+            {...stylex.props(styles.toolBtn, styles.toolBtnLabelled, styles.toolBtnAccent)}
+            data-testid="today-mobile-mention-open"
+            onMouseDown={props.keepFocus}
+            onClick={() => props.controller.onOpenSession?.(props.sessionId)}
+          >
+            <ExternalLink size={14} strokeWidth={2} aria-hidden />
+            <span>{t('today.mobile.openMention', 'Open')}</span>
+          </button>
+          <button
+            type="button"
+            {...stylex.props(styles.toolBtn, styles.toolBtnLabelled, styles.toolBtnAccent)}
+            data-testid="today-mobile-mention-status"
+            onMouseDown={props.keepFocus}
+            onClick={() => props.onOpenMentionSheet(props.sessionId, props.start)}
+          >
+            <span>{t('today.mobile.mentionStatus', 'Status')}</span>
+          </button>
+        </>
+      )}
+      <button
+        type="button"
+        {...stylex.props(styles.toolBtn, styles.toolBtnLabelled)}
+        data-testid="today-mobile-mention-unbind"
+        onMouseDown={props.keepFocus}
+        onClick={() =>
+          props.controller.unbindSessionMention(props.store, props.nodeId, {
+            sessionId: props.sessionId,
+            start: props.start,
+          })
+        }
+      >
+        <Unlink size={14} strokeWidth={2} aria-hidden />
+        <span>{t('today.mobile.unbindShort', 'Unbind')}</span>
+      </button>
+      <span {...stylex.props(styles.toolDivider)} />
+    </>
   );
 }
 

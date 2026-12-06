@@ -7,6 +7,7 @@ import {
   type LoroTree,
   type LoroTreeNode,
   type TreeID,
+  type Value,
 } from 'loro-crdt';
 
 /**
@@ -77,11 +78,24 @@ export type TodayPageSnapshot = {
   layout: object;
 };
 
+/**
+ * Original node content preserved when `convertToMention` replaces a line with
+ * a session mention, so unbinding that session restores the original text (and
+ * unfolds children that conversion folded).
+ */
+export type TodayConvertedOrigin = {
+  sessionId: string;
+  text: string;
+  mentions?: TodayMention[];
+  folded?: boolean;
+};
+
 export type TodayFragment = {
   text: string;
   mentions?: TodayMention[];
   collapsed?: boolean;
   todo?: TodayTodoState;
+  convertedFrom?: TodayConvertedOrigin;
   children: TodayFragment[];
 };
 
@@ -97,6 +111,11 @@ export type TodayPastePosition =
   | { kind: 'text'; nodeId: TodayNodeId; offset: number };
 
 export type TodayMoveTarget = { parentId: TodayNodeId | null; index: number };
+
+export type TodayUnbindResult = {
+  changed: boolean;
+  focus: FocusIntent;
+};
 
 export type TodayOutline = {
   getAllNodes(): TodayNodeView[];
@@ -152,10 +171,48 @@ export type TodayOutline = {
   insertMentionNode(target: TodayMoveTarget, mention: TodayMentionTarget): FocusIntent;
   /**
    * Convert to task succeeded: when the node still reads `snapshot` the line
-   * becomes just the mention with its children folded; otherwise the mention
-   * and a space are prefixed. False when the node is gone.
+   * becomes just the mention with its children folded and its original text
+   * saved so unbinding can restore it; otherwise the mention and a space are
+   * prefixed. False when the node is gone.
    */
   convertToMention(id: TodayNodeId, mention: TodayMentionTarget, snapshot: TodayRichText): boolean;
+  /**
+   * Remove one session mention from `id`. Restores saved `convertedFrom` text
+   * (and unfolds auto-folded children) when the mention came from conversion;
+   * otherwise replaces a legacy mention-only node with `fallbackTitle` when
+   * provided (unfolding children), or removes the mention cleanly. Returns a
+   * focus intent when the node becomes empty.
+   */
+  unbindSessionMention(
+    id: TodayNodeId,
+    target: { sessionId: string; start?: number },
+    options?: { fallbackTitle?: string | null }
+  ): TodayUnbindResult;
+  /**
+   * Remove all session mentions from `ids` in one commit, restoring original
+   * text or `fallbackTitle` per node as in `unbindSessionMention`. Reports
+   * whether any node changed and returns a focus intent when a single node
+   * becomes empty.
+   */
+  unbindSessions(
+    ids: readonly TodayNodeId[],
+    options?: { fallbackTitle?: (sessionId: string) => string | null | undefined }
+  ): TodayUnbindResult;
+  /**
+   * Replace one session mention on `id` with `nextSessionId`, preserving any
+   * `convertedFrom` origin bound to the previous session.
+   */
+  replaceSessionMention(
+    id: TodayNodeId,
+    target: { sessionId: string; start?: number },
+    nextSessionId: string
+  ): boolean;
+  /**
+   * Clear `convertedFrom` on `id` without committing when its bound session
+   * mention is no longer present in the node text (called inside an active
+   * text-edit transaction such as `bindLoroText`).
+   */
+  pruneStaleConvertedOrigin(id: TodayNodeId): void;
   extract(ids: readonly TodayNodeId[]): TodayFragment[];
   paste(position: TodayPastePosition, fragments: readonly TodayFragment[]): FocusIntent;
   /** New subtrees from `fragments` at `target`, in order; the new roots, none when the parent is gone. */
@@ -171,6 +228,58 @@ function readMentionMark(value: unknown): TodayMentionTarget | null {
   if (!value || typeof value !== 'object') return null;
   const { kind, id } = value as Record<string, unknown>;
   return typeof kind === 'string' && kind && typeof id === 'string' && id ? { kind, id } : null;
+}
+
+/** Validate a stored `convertedFrom` payload; invalid or unknown shapes return null. */
+export function readTodayConvertedOrigin(value: unknown): TodayConvertedOrigin | null {
+  if (!value || typeof value !== 'object') return null;
+  const raw = value as Record<string, unknown>;
+  if (typeof raw.sessionId !== 'string' || !raw.sessionId || typeof raw.text !== 'string') {
+    return null;
+  }
+  let mentions: TodayMention[] | undefined;
+  if (raw.mentions !== undefined) {
+    if (!Array.isArray(raw.mentions)) return null;
+    const parsed: TodayMention[] = [];
+    for (const item of raw.mentions) {
+      if (!item || typeof item !== 'object') return null;
+      const candidate = item as Record<string, unknown>;
+      if (
+        typeof candidate.start !== 'number' ||
+        !Number.isInteger(candidate.start) ||
+        typeof candidate.kind !== 'string' ||
+        typeof candidate.id !== 'string'
+      ) {
+        return null;
+      }
+      if (candidate.kind && candidate.id && raw.text[candidate.start] === TODAY_MENTION_CHAR) {
+        parsed.push({ start: candidate.start, kind: candidate.kind, id: candidate.id });
+      }
+    }
+    if (parsed.length > 0) mentions = parsed.sort((a, b) => a.start - b.start);
+  }
+  return {
+    sessionId: raw.sessionId,
+    text: raw.text,
+    ...(mentions ? { mentions } : {}),
+    ...(raw.folded === true ? { folded: true } : {}),
+  };
+}
+
+function serializeConvertedOrigin(origin: TodayConvertedOrigin): { [key: string]: Value } {
+  const out: { [key: string]: Value } = {
+    sessionId: origin.sessionId,
+    text: origin.text,
+  };
+  if (origin.mentions && origin.mentions.length > 0) {
+    out.mentions = origin.mentions.map((mention) => ({
+      start: mention.start,
+      kind: mention.kind,
+      id: mention.id,
+    }));
+  }
+  if (origin.folded) out.folded = true;
+  return out;
 }
 
 /**
@@ -446,6 +555,25 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
     else node.data.delete('todo');
     return true;
   };
+  const convertedOriginOf = (node: Node): TodayConvertedOrigin | null =>
+    readTodayConvertedOrigin(node.data.get('convertedFrom'));
+  const writeConvertedOrigin = (node: Node, origin: TodayConvertedOrigin | undefined) => {
+    if (origin) node.data.set('convertedFrom', serializeConvertedOrigin(origin));
+    else if (node.data.get('convertedFrom') !== undefined) node.data.delete('convertedFrom');
+  };
+  const pruneConvertedOriginIfStale = (node: Node) => {
+    const origin = convertedOriginOf(node);
+    if (!origin) return;
+    const text = textOf(node);
+    if (
+      !text ||
+      !readTodayText(text).mentions.some(
+        (mention) => mention.kind === 'session' && mention.id === origin.sessionId
+      )
+    ) {
+      writeConvertedOrigin(node, undefined);
+    }
+  };
   const childrenOf = (parent: Node | undefined): Node[] =>
     parent ? (parent.children() ?? []) : tree.roots();
   const siblingsOf = (node: Node) => childrenOf(node.parent());
@@ -505,6 +633,7 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
       mentions?: TodayMention[];
       collapsed?: boolean;
       todo?: TodayTodoState;
+      convertedFrom?: TodayConvertedOrigin;
     }
   ): Node => {
     const node = parent ? parent.createNode(index) : tree.createNode(undefined, index);
@@ -513,6 +642,8 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
       insertTodayRich(text, 0, { text: content.text, mentions: content.mentions ?? [] });
     if (content.collapsed) node.data.set('collapsed', true);
     if (isTodayTodoState(content.todo)) node.data.set('todo', content.todo);
+    const convertedFrom = readTodayConvertedOrigin(content.convertedFrom);
+    if (convertedFrom) writeConvertedOrigin(node, convertedFrom);
     return node;
   };
 
@@ -617,13 +748,142 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
 
   const toFragment = (node: Node): TodayFragment => {
     const rich = readRich(node);
+    const convertedFrom = convertedOriginOf(node);
     return {
       text: rich.text,
       ...(rich.mentions.length > 0 ? { mentions: rich.mentions } : {}),
       ...(isCollapsed(node) ? { collapsed: true } : {}),
       ...(todoOf(node) ? { todo: todoOf(node) } : {}),
+      ...(convertedFrom ? { convertedFrom } : {}),
       children: childrenOf(node).map(toFragment),
     };
+  };
+
+  /** Remove one mention character and at most one adjacent separating ASCII space. */
+  const deleteMentionWithSpacing = (text: LoroText, index: number) => {
+    const current = text.toString();
+    if (current[index] !== TODAY_MENTION_CHAR) return;
+    const prev = current[index - 1];
+    const next = current[index + 1];
+    if (prev === ' ' && next === ' ') {
+      text.delete(index, 2);
+    } else if (index === 0 && next === ' ') {
+      text.delete(0, 2);
+    } else if (index === current.length - 1 && prev === ' ') {
+      text.delete(index - 1, 2);
+    } else {
+      text.delete(index, 1);
+    }
+  };
+
+  const findSessionMention = (
+    mentions: readonly TodayMention[],
+    target: { sessionId: string; start?: number }
+  ): TodayMention | undefined => {
+    if (target.start !== undefined) {
+      const exact = mentions.find(
+        (mention) =>
+          mention.kind === 'session' &&
+          mention.id === target.sessionId &&
+          mention.start === target.start
+      );
+      if (exact) return exact;
+    }
+    return mentions.find(
+      (mention) => mention.kind === 'session' && mention.id === target.sessionId
+    );
+  };
+
+  const unbindNode = (
+    node: Node,
+    selectTargets: (mentions: readonly TodayMention[]) => TodayMention[],
+    fallbackTitle?: (sessionId: string) => string | null | undefined
+  ): boolean => {
+    const text = textOf(node);
+    if (!text) return false;
+    const rich = readTodayText(text);
+    const targets = selectTargets(rich.mentions);
+    if (targets.length === 0) return false;
+
+    const origin = convertedOriginOf(node);
+    const onlySingleTarget =
+      targets.length === 1 && rich.mentions.length === 1 && rich.text.trim() === TODAY_MENTION_CHAR;
+
+    if (onlySingleTarget) {
+      const target = targets[0]!;
+      if (origin && origin.sessionId === target.id) {
+        if (text.length > 0) text.delete(0, text.length);
+        if (origin.text) {
+          insertTodayRich(text, 0, { text: origin.text, mentions: origin.mentions ?? [] });
+        }
+        writeConvertedOrigin(node, undefined);
+        if (origin.folded && isCollapsed(node)) writeFold(node, false);
+        return true;
+      }
+      const title = fallbackTitle?.(target.id)?.trim() ?? '';
+      if (text.length > 0) text.delete(0, text.length);
+      if (title) text.insert(0, title);
+      writeConvertedOrigin(node, undefined);
+      if (isCollapsed(node) && childrenOf(node).length > 0) writeFold(node, false);
+      return true;
+    }
+
+    const originCountInNode = origin
+      ? rich.mentions.filter(
+          (mention) => mention.kind === 'session' && mention.id === origin.sessionId
+        ).length
+      : 0;
+    const originTargets = origin
+      ? targets.filter((mention) => mention.id === origin.sessionId)
+      : [];
+    // Restore convertedFrom at its earliest occurrence only when no other
+    // mention of that same session remains on the line after this unbind.
+    const originRestoreStart =
+      origin && originTargets.length > 0 && originTargets.length === originCountInNode
+        ? originTargets[0]!.start
+        : null;
+
+    for (let index = targets.length - 1; index >= 0; index -= 1) {
+      const target = targets[index]!;
+      if (origin && originRestoreStart !== null && target.start === originRestoreStart) {
+        if (origin.text) {
+          const current = text.toString();
+          const beforeChar = current[target.start - 1];
+          const afterChar = current[target.start + 1];
+          const needBefore =
+            beforeChar !== undefined &&
+            !/[\s\p{P}]/u.test(beforeChar) &&
+            !/[\s\p{P}]/u.test(origin.text[0]!);
+          const needAfter =
+            afterChar !== undefined &&
+            !/[\s\p{P}]/u.test(afterChar) &&
+            !/[\s\p{P}]/u.test(origin.text[origin.text.length - 1]!);
+          const restoredText = `${needBefore ? ' ' : ''}${origin.text}${needAfter ? ' ' : ''}`;
+          const restoredMentions = (origin.mentions ?? []).map((mention) => ({
+            ...mention,
+            start: mention.start + (needBefore ? 1 : 0),
+          }));
+          text.delete(target.start, 1);
+          insertTodayRich(text, target.start, { text: restoredText, mentions: restoredMentions });
+        } else {
+          deleteMentionWithSpacing(text, target.start);
+        }
+        if (origin.folded && isCollapsed(node)) writeFold(node, false);
+      } else {
+        deleteMentionWithSpacing(text, target.start);
+      }
+    }
+    if (text.length === 0 && isCollapsed(node) && childrenOf(node).length > 0) {
+      writeFold(node, false);
+    }
+    if (origin) {
+      if (originRestoreStart !== null) {
+        writeConvertedOrigin(node, undefined);
+      } else {
+        pruneConvertedOriginIfStale(node);
+      }
+    }
+    return true;
   };
 
   const ensureMirror = () => {
@@ -844,6 +1104,7 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
       }
       const right = { ...sliceTodayRich(readTodayText(text), offset), todo };
       if (right.text) text.delete(offset, length - offset);
+      pruneConvertedOriginIfStale(node);
       const intoChildren =
         options?.intoChildren || (childrenOf(node).length > 0 && !isCollapsed(node));
       const created = intoChildren
@@ -1054,6 +1315,7 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
       const removed = Math.min(Math.max(deleteCount, 0), text.length - start);
       if (removed > 0) text.delete(start, removed);
       insertTodayRich(text, start, mentionRich(mention));
+      pruneConvertedOriginIfStale(node);
       commit();
       return { nodeId: id, offset: start + 1 };
     },
@@ -1072,14 +1334,93 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
       const text = node && textOf(node);
       if (!node || !text) return false;
       if (sameTodayRich(readTodayText(text), snapshot)) {
+        const hadChildren = childrenOf(node).length > 0;
+        const wasCollapsed = isCollapsed(node);
         if (text.length > 0) text.delete(0, text.length);
         insertTodayRich(text, 0, mentionRich(mention));
-        if (childrenOf(node).length > 0) writeFold(node, true);
+        if (hadChildren) writeFold(node, true);
+        if (mention.kind === 'session' && mention.id) {
+          const originMentions = snapshot.mentions.filter((item) => item.kind);
+          writeConvertedOrigin(node, {
+            sessionId: mention.id,
+            text: snapshot.text,
+            ...(originMentions.length > 0 ? { mentions: originMentions } : {}),
+            ...(hadChildren && !wasCollapsed ? { folded: true } : {}),
+          });
+        } else {
+          writeConvertedOrigin(node, undefined);
+        }
       } else {
         insertTodayRich(text, 0, mentionRich(mention, ' '));
+        writeConvertedOrigin(node, undefined);
       }
       commit();
       return true;
+    },
+
+    unbindSessionMention: (id, target, options) => {
+      const node = live(id);
+      if (!node) return { changed: false, focus: null };
+      const changed = unbindNode(
+        node,
+        (mentions) => {
+          const hit = findSessionMention(mentions, target);
+          return hit ? [hit] : [];
+        },
+        options?.fallbackTitle === undefined ? undefined : () => options.fallbackTitle
+      );
+      if (!changed) return { changed: false, focus: null };
+      commit();
+      return {
+        changed: true,
+        focus: textOf(node)?.length === 0 ? { nodeId: id, offset: 0 } : null,
+      };
+    },
+
+    unbindSessions: (ids, options) => {
+      const uniqueIds = [...new Set(ids)];
+      const nodes = uniqueIds.map(live).filter((node): node is Node => node !== undefined);
+      if (nodes.length === 0) return { changed: false, focus: null };
+      let changed = false;
+      for (const node of nodes) {
+        changed =
+          unbindNode(
+            node,
+            (mentions) => mentions.filter((mention) => mention.kind === 'session'),
+            options?.fallbackTitle
+          ) || changed;
+      }
+      if (!changed) return { changed: false, focus: null };
+      commit();
+      return {
+        changed: true,
+        focus:
+          nodes.length === 1 && textOf(nodes[0]!)?.length === 0
+            ? { nodeId: nodes[0]!.id, offset: 0 }
+            : null,
+      };
+    },
+
+    replaceSessionMention: (id, target, nextSessionId) => {
+      const nextId = nextSessionId.trim();
+      const node = live(id);
+      const text = node && textOf(node);
+      if (!nextId || !node || !text) return false;
+      const hit = findSessionMention(readTodayText(text).mentions, target);
+      if (!hit || hit.id === nextId) return false;
+      text.delete(hit.start, 1);
+      insertTodayRich(text, hit.start, mentionRich({ kind: 'session', id: nextId }));
+      const origin = convertedOriginOf(node);
+      if (origin && origin.sessionId === hit.id) {
+        writeConvertedOrigin(node, { ...origin, sessionId: nextId });
+      }
+      commit();
+      return true;
+    },
+
+    pruneStaleConvertedOrigin: (id) => {
+      const node = live(id);
+      if (node) pruneConvertedOriginIfStale(node);
     },
 
     extract: (ids) => {

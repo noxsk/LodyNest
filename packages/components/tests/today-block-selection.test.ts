@@ -121,6 +121,37 @@ describe('Today to-dos in the clipboard and on block keys', () => {
       ['todo', ['done']],
       [undefined, []],
     ]);
+
+    // Structured clipboard preserves valid convertedFrom and ignores unrecognized future shapes.
+    const withOrigin = [
+      {
+        text: TODAY_MENTION_CHAR,
+        mentions: [{ start: 0, kind: 'session', id: 's1' }],
+        todo: 'todo' as const,
+        convertedFrom: { sessionId: 's1', text: 'Original task', folded: true },
+        children: [{ text: 'child', children: [] }],
+      },
+    ];
+    expect(
+      parseTodayClipboard({
+        json: JSON.stringify({ v: 2, fragments: withOrigin }),
+      })
+    ).toEqual(withOrigin);
+
+    const withUnknownOrigin = [
+      {
+        text: 'keep todo',
+        todo: 'done' as const,
+        convertedFrom: { futureFieldOnly: 123 },
+        children: [],
+      },
+    ];
+    expect(
+      parseTodayClipboard({
+        json: JSON.stringify({ v: 2, fragments: withUnknownOrigin }),
+        text: '- keep todo',
+      })
+    ).toEqual([{ text: 'keep todo', todo: 'done', children: [] }]);
   });
 
   it('Mod+Enter cycles the to-do state; plain Enter still edits', () => {
@@ -143,7 +174,8 @@ describe('Today to-dos in the clipboard and on block keys', () => {
 
 describe('Today convert-to-task prompt', () => {
   it('is the node text followed by its children as an indented list, folded ones included', async () => {
-    const { buildConvertPrompt } = await import('../src/components/today/editor/block-selection');
+    const { buildConvertPrompt, canConvertTodayNode } =
+      await import('../src/components/today/editor/block-selection');
     const { model, id } = outline('Refactor sync\n  keep it deterministic\n    no sleeps\nother');
     model.setCollapsed(id('Refactor sync'), true);
     model.insertMentionNode(
@@ -156,6 +188,18 @@ describe('Today convert-to-task prompt', () => {
     expect(buildConvertPrompt(fragment!, link)).toBe(
       '[@sess-1](lody://session/sess-1)Refactor sync\n- keep it deterministic\n  - no sleeps\n- [@sess-7](lody://session/sess-7)'
     );
+
+    // An unbound empty parent with child tasks can still convert without a leading blank line.
+    const emptyParent = outline('temp\n  - [ ] sub A\n  - [ ] sub B');
+    const parentId = emptyParent.id('temp');
+    emptyParent.model.getText(parentId)!.delete(0, 4);
+    expect(canConvertTodayNode(emptyParent.model, parentId)).toBe(true);
+    const [emptyFrag] = emptyParent.model.extract([parentId]);
+    expect(buildConvertPrompt(emptyFrag!, link)).toBe('- [ ] sub A\n- [ ] sub B');
+
+    // A mention-only bound node is not directly convertible until unbound.
+    emptyParent.model.insertMention(parentId, 0, 0, { kind: 'session', id: 'sess-bound' });
+    expect(canConvertTodayNode(emptyParent.model, parentId)).toBe(false);
   });
 });
 

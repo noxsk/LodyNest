@@ -39,10 +39,12 @@ import {
   TodayMobileHeader,
   TodayMobileMoreSheet,
 } from '@/components/today/today-mobile-chrome';
+import { TodayBindSessionDialog } from '@/components/today/today-bind-session-dialog';
 import {
   TodayFocusCrumbs,
   TodayNodeActions,
   TodayOutlineSurface,
+  type TodayBindSessionDialogComponent,
   type TodayConvertDialogComponent,
 } from '@/components/today/today-view';
 import type { WorkspaceMember } from '@/hooks/use-workspace-members';
@@ -348,6 +350,8 @@ function TodayMobileDemoInner() {
             ? MEMBERS_BY_ID.get(mention.id)?.name
             : SESSIONS.find((demo) => demo.id === mention.id)?.title,
       });
+    created.sessionTitle = (sessionId) =>
+      SESSIONS.find((demo) => demo.id === sessionId)?.title ?? null;
     setController(created);
     return () => created.dispose();
   }, [cache]);
@@ -364,6 +368,11 @@ function TodayMobileDemoInner() {
     projectKey: 'chat',
   }));
 
+  const DemoBindDialog: TodayBindSessionDialogComponent = useMemo(
+    () => (dialogProps) => <TodayBindSessionDialog {...dialogProps} items={items} />,
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    []
+  );
   const viewingMember = memberId !== USER ? (MEMBERS_BY_ID.get(memberId) ?? null) : null;
   const focusPage = () => (focus ? cache.peek(getTodayDocId(memberId, focus.date)) : undefined);
   const focusTitle = focus?.rootId
@@ -439,7 +448,11 @@ function TodayMobileDemoInner() {
               )}
             </TodayOutlineSurface>
             <TodaySessionPicker items={items} />
-            <TodayNodeActions pinned={false} ConvertDialog={DemoConvertDialog} />
+            <TodayNodeActions
+              pinned={false}
+              ConvertDialog={DemoConvertDialog}
+              BindSessionDialog={DemoBindDialog}
+            />
             <TodayMentionStatusMenu actions={actions} />
             <TodayMobileCalendarSheet
               open={calendarOpen}
