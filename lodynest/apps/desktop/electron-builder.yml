@@ -19,6 +19,8 @@ asarUnpack:
 extraResources:
   - from: web-dist
     to: web-dist
+  - from: web-mesh-dist
+    to: web-mesh-dist
   - from: server
     to: server
 # Keep both underscore (macOS) and hyphenated (Windows/Linux) en-US locales

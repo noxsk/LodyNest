@@ -176,6 +176,8 @@ function lodynestLocalRendererFusionPlugin(): Plugin {
     'src/providers/local-platform-provider.ts'
   );
   const localPlatformMeshShim = resolve(desktopDir, 'src/local-platform-mesh-shim.ts');
+  const upstreamElectronIpcClient = resolve(componentsDir, 'src/lib/electron-ipc-client.ts');
+  const localMeshIpcRouter = resolve(desktopDir, 'src/local-mesh-ipc-router.ts');
   const upstreamAddLocalProjectDialog = resolve(
     componentsDir,
     'src/components/local-projects/add-local-project-dialog.tsx'
@@ -208,6 +210,7 @@ function lodynestLocalRendererFusionPlugin(): Plugin {
     selfhostMeshSetting,
     selfhostMigrationSetting,
     localPlatformMeshShim,
+    localMeshIpcRouter,
     selfhostNativeFolderPicker,
     selfhostMachinePairingDialog,
     selfhostDaemonInstallation,
@@ -248,6 +251,7 @@ function lodynestLocalRendererFusionPlugin(): Plugin {
       if (cleanId === upstreamOnboardingOverlay) return localOnboardingOverlay;
       if (cleanId === upstreamLoroSidebar) return localSidebarBrand;
       if (cleanId === upstreamLocalPlatformProvider) return localPlatformMeshShim;
+      if (cleanId === upstreamElectronIpcClient) return localMeshIpcRouter;
       if (cleanId === upstreamMacPaddedIcon && fs.existsSync(lodynestMacPaddedIcon)) {
         return `${lodynestMacPaddedIcon}${query}`;
       }

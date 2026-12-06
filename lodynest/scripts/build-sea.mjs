@@ -125,6 +125,16 @@ const webDistCandidates = [
 ].filter(Boolean);
 const webDistDir = webDistCandidates.find((dir) => fs.existsSync(path.join(dir, 'index.html')));
 
+const explicitWebMeshDist = getArgValue('--web-mesh-dist');
+const webMeshDistCandidates = [
+  explicitWebMeshDist ? path.resolve(explicitWebMeshDist) : undefined,
+  path.join(LODYNEST_ROOT, 'web-mesh-dist'),
+  path.join(LODYNEST_ROOT, 'apps/web-mesh/dist'),
+].filter(Boolean);
+const webMeshDistDir = webMeshDistCandidates.find((dir) =>
+  fs.existsSync(path.join(dir, 'index.html'))
+);
+
 const explicitConvexBundle = getArgValue('--convex-bundle');
 const convexBundleCandidates = [
   explicitConvexBundle ? path.resolve(explicitConvexBundle) : undefined,
@@ -246,6 +256,9 @@ runCli(process.argv.slice(2)).catch((error) => {
     }
     if (webDistDir) {
       fs.cpSync(webDistDir, path.join(stageDir, 'web-dist'), { recursive: true });
+    }
+    if (webMeshDistDir) {
+      fs.cpSync(webMeshDistDir, path.join(stageDir, 'web-mesh-dist'), { recursive: true });
     }
     if (convexBundlePath) {
       fs.copyFileSync(convexBundlePath, path.join(stageDir, 'convex-deploy-bundle.json.br'));

@@ -9,7 +9,7 @@ FROM node:26-slim
 
 WORKDIR /opt/lodynest
 
-# Copy runtime packages, deploy templates, and optional pre-built `web-dist/` + `vendor-cli/`
+# Copy runtime packages, deploy templates, and optional pre-built `web-dist/`, `web-mesh-dist/` + `vendor-cli/`
 # (controlled by `lodynest/.dockerignore` so dev/test/desktop files stay excluded).
 COPY . /opt/lodynest
 

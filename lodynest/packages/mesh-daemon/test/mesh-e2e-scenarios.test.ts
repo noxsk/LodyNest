@@ -6,8 +6,10 @@ import http from 'node:http';
 import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
+import tls from 'node:tls';
 import {
   createDevicePossessionProof,
+  decodePersonalPairingUri,
   generateDeviceKeyBundle,
   verifyControlLog,
   type DualClockSample,
@@ -945,5 +947,189 @@ test('Security regressions: unauthed control log denied, LAN SPAKE2 3-attempt lo
     nodeA.close();
     fs.rmSync(dirA, { recursive: true, force: true });
     fs.rmSync(dirB, { recursive: true, force: true });
+  }
+});
+
+test('Connection address policy: defaults to LAN-only inbound + endpoints, updates TLS SANs & pairing URIs when Tailscale/Public are configured', async () => {
+  const dirA = mkTempDir('ln-mesh-addr-');
+  const hostA = createMemoryHostAdapter({
+    machineId: 'mach_addr_a',
+    workspaceId: 'lw_addr_a',
+    workspaceName: 'Addr Workspace',
+    sessions: [],
+  });
+  let simulatedRemoteIp = '192.168.1.88';
+
+  const nodeA = new LodyNestMeshNode({
+    dataDir: dirA,
+    localHostAdapter: hostA.adapter,
+    deviceName: 'Addr Center',
+    resolveRemoteAddress: () => simulatedRemoteIp,
+  });
+
+  const probeInfo = (port: number, hostHeader?: string) =>
+    new Promise<{ status: number; body: Record<string, unknown> }>((resolve, reject) => {
+      const req = https.request(
+        {
+          hostname: '127.0.0.1',
+          port,
+          path: '/mesh/v1/info',
+          method: 'GET',
+          rejectUnauthorized: false,
+          headers: hostHeader ? { host: hostHeader } : undefined,
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (c: Buffer) => chunks.push(c));
+          res.on('end', () => {
+            resolve({
+              status: res.statusCode ?? 0,
+              body: JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as Record<string, unknown>,
+            });
+          });
+        }
+      );
+      req.on('error', reject);
+      req.end();
+    });
+
+  const probeWsUpgradeStatus = (port: number, pathname: string) =>
+    new Promise<number>((resolve, reject) => {
+      const sock = tls.connect({
+        host: '127.0.0.1',
+        port,
+        rejectUnauthorized: false,
+      });
+      sock.once('secureConnect', () => {
+        sock.write(
+          `GET ${pathname} HTTP/1.1\r\n` +
+            `Host: 127.0.0.1:${port}\r\n` +
+            `Upgrade: websocket\r\n` +
+            `Connection: Upgrade\r\n` +
+            `Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n` +
+            `Sec-WebSocket-Version: 13\r\n\r\n`
+        );
+      });
+      let buf = '';
+      sock.on('data', (chunk: Buffer) => {
+        buf += chunk.toString('utf8');
+        const lineEnd = buf.indexOf('\r\n');
+        if (lineEnd !== -1) {
+          const statusLine = buf.slice(0, lineEnd);
+          const match = statusLine.match(/^HTTP\/1\.1\s+(\d{3})/);
+          sock.destroy();
+          resolve(match ? Number(match[1]) : 0);
+        }
+      });
+      sock.on('error', reject);
+    });
+
+  try {
+    const created = await nodeA.createNetwork({
+      mode: 'personal',
+      port: 0,
+      listenHost: '127.0.0.1',
+      ownerDisplayName: 'Alice',
+      deviceName: 'Addr Center',
+    });
+    const port = created.listenPort!;
+    const originalPin = created.caFingerprint;
+    assert.ok(originalPin);
+    assert.deepEqual(created.connectionAddresses, {
+      allowLan: true,
+      allowTailscale: false,
+      allowPublic: false,
+    });
+
+    // 1. Default LAN-only policy: accepts LAN & loopback, rejects Tailscale, Public, and reverse-proxied Public Host
+    simulatedRemoteIp = '192.168.1.88';
+    const lanRes = await probeInfo(port);
+    assert.equal(lanRes.status, 200);
+    assert.deepEqual(lanRes.body['allowedInboundScopes'], {
+      lan: true,
+      tailscale: false,
+      public: false,
+    });
+
+    simulatedRemoteIp = '127.0.0.1';
+    assert.equal((await probeInfo(port)).status, 200);
+    const proxiedPublic = await probeInfo(port, 'mesh.example.com:8787');
+    assert.equal(proxiedPublic.status, 403);
+    assert.equal(proxiedPublic.body['error'], 'inbound_scope_denied');
+
+    simulatedRemoteIp = '100.64.12.34';
+    const tsDenied = await probeInfo(port);
+    assert.equal(tsDenied.status, 403);
+    assert.equal(tsDenied.body['error'], 'inbound_scope_denied');
+    assert.equal(await probeWsUpgradeStatus(port, '/mesh/v1/peer'), 403);
+    assert.equal(await probeWsUpgradeStatus(port, '/mesh/v1/relay'), 403);
+
+    simulatedRemoteIp = '203.0.113.77';
+    const pubDenied = await probeInfo(port);
+    assert.equal(pubDenied.status, 403);
+    assert.equal(pubDenied.body['error'], 'inbound_scope_denied');
+    assert.equal(await probeWsUpgradeStatus(port, '/mesh/v1/peer'), 403);
+
+    // 2. Enable Tailscale with explicit device MagicDNS domain
+    const afterTs = await nodeA.updateConnectionAddresses({
+      allowLan: true,
+      allowTailscale: true,
+      tailscaleAddress: 'addr-center.tail123.ts.net',
+      allowPublic: false,
+    });
+    const portAfterTs = afterTs.listenPort!;
+    // Root CA SPKI pin MUST remain unchanged
+    assert.equal(afterTs.caFingerprint, originalPin);
+    assert.ok(afterTs.centerEndpoints.includes(`https://addr-center.tail123.ts.net:${portAfterTs}`));
+
+    const leafTs = new crypto.X509Certificate(nodeA.center!.currentLeafCertPem);
+    assert.ok(leafTs.subjectAltName?.includes('DNS:addr-center.tail123.ts.net'));
+
+    const pairTs = await nodeA.startPersonalPairing({ withLanShortCode: true, enableMdns: false });
+    const decodedPairTs = decodePersonalPairingUri(pairTs.pairUri);
+    assert.ok(decodedPairTs.endpoints.includes(`https://addr-center.tail123.ts.net:${portAfterTs}`));
+
+    simulatedRemoteIp = '100.64.12.34';
+    assert.equal((await probeInfo(portAfterTs)).status, 200);
+    simulatedRemoteIp = '203.0.113.77';
+    assert.equal((await probeInfo(portAfterTs)).status, 403);
+
+    // 3. Enable Public with explicit domain:port
+    const afterPub = await nodeA.updateConnectionAddresses({
+      allowLan: true,
+      allowTailscale: true,
+      tailscaleAddress: '100.64.1.10',
+      allowPublic: true,
+      publicAddress: 'mesh.example.com:9443',
+    });
+    const portAfterPub = afterPub.listenPort!;
+    assert.equal(afterPub.caFingerprint, originalPin);
+    assert.ok(afterPub.centerEndpoints.includes(`https://100.64.1.10:${portAfterPub}`));
+    assert.ok(afterPub.centerEndpoints.includes('https://mesh.example.com:9443'));
+
+    const leafPub = new crypto.X509Certificate(nodeA.center!.currentLeafCertPem);
+    assert.ok(leafPub.subjectAltName?.includes('IP Address:100.64.1.10'));
+    assert.ok(leafPub.subjectAltName?.includes('DNS:mesh.example.com'));
+
+    simulatedRemoteIp = '203.0.113.77';
+    assert.equal((await probeInfo(portAfterPub)).status, 200);
+
+    // 4. Reset back to LAN-only -> Tailscale & Public are immediately rejected again
+    const afterReset = await nodeA.updateConnectionAddresses({
+      allowLan: true,
+      allowTailscale: false,
+      allowPublic: false,
+    });
+    const portAfterReset = afterReset.listenPort!;
+    simulatedRemoteIp = '100.64.12.34';
+    assert.equal((await probeInfo(portAfterReset)).status, 403);
+    simulatedRemoteIp = '203.0.113.77';
+    assert.equal((await probeInfo(portAfterReset)).status, 403);
+    simulatedRemoteIp = '192.168.1.88';
+    assert.equal((await probeInfo(portAfterReset)).status, 200);
+  } finally {
+    await nodeA.stop();
+    nodeA.close();
+    fs.rmSync(dirA, { recursive: true, force: true });
   }
 });

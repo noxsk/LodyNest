@@ -12,6 +12,7 @@ import {
 import {
   resolveCliVersion,
   resolveDefaultWebDistDir,
+  resolveDefaultWebMeshDistDir,
   resolveVendorCliEntry,
 } from '../src/main.ts';
 
@@ -45,6 +46,27 @@ test('resolveDefaultWebDistDir discovers bundled web-dist and honors explicit/en
       env: { LODYNEST_WEB_DIST: envOverride },
     });
     assert.equal(fromExplicit, explicitOverride);
+
+    // Verify dedicated web-mesh-dist discovery for 8787 Mesh Native Web
+    const siblingWebMeshDist = path.join(execDir, 'web-mesh-dist');
+    fs.mkdirSync(siblingWebMeshDist, { recursive: true });
+    fs.writeFileSync(path.join(siblingWebMeshDist, 'index.html'), '<html>mesh-web</html>');
+    assert.equal(
+      resolveDefaultWebMeshDistDir({
+        execDir,
+        cliSourceDir: path.join(tmpRoot, 'empty-cli/src'),
+        env: {},
+      }),
+      siblingWebMeshDist
+    );
+    assert.equal(
+      resolveDefaultWebMeshDistDir({
+        execDir,
+        cliSourceDir: path.join(tmpRoot, 'empty-cli/src'),
+        env: { LODYNEST_WEB_MESH_DIST: envOverride },
+      }),
+      envOverride
+    );
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

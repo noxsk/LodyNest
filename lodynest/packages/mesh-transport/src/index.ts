@@ -48,6 +48,26 @@ export {
 } from './router.ts';
 
 export {
+  classifyRemoteIpScope,
+  DEFAULT_MESH_CONNECTION_ADDRESSES,
+  detectLocalInterfaceHints,
+  isInboundConnectionAllowed,
+  isLanIpHost,
+  isTailscaleIpHost,
+  isValidLanAddressHost,
+  isValidTailscaleAddressHost,
+  normalizeMeshAddressInput,
+  normalizePersistedConnectionAddressConfig,
+  resolveMeshConnectionPlan,
+  validateMeshConnectionAddressConfig,
+  type MeshConnectionAddressConfig,
+  type MeshInboundAddressScope,
+  type NormalizedMeshAddress,
+  type ResolvedMeshConnectionEndpoint,
+  type ResolvedMeshConnectionPlan,
+} from './address-policy.ts';
+
+export {
   decodeMdnsPairingPacket,
   encodeMdnsPairingPacket,
   encodeMdnsPairingQuery,

@@ -59,6 +59,45 @@ const lodyNestBridge = {
   unblockMeshPeer: (deviceId: string) =>
     ipcRenderer.invoke('lodynest:mesh:unblock-peer', { deviceId }),
   refreshMeshWorkspaces: () => ipcRenderer.invoke('lodynest:mesh:refresh-workspaces'),
+  updateMeshConnectionAddresses: (input: unknown) =>
+    ipcRenderer.invoke('lodynest:mesh:update-connection-addresses', input),
+  enableMeshWeb: (input?: unknown) => ipcRenderer.invoke('lodynest:mesh:web:enable', input),
+  disableMeshWeb: () => ipcRenderer.invoke('lodynest:mesh:web:disable'),
+  setMeshWebPassword: (password: string) =>
+    ipcRenderer.invoke('lodynest:mesh:web:set-password', { password }),
+  setMeshWebAuthMode: (input: { mode: string; newPassword?: string }) =>
+    ipcRenderer.invoke('lodynest:mesh:web:set-auth-mode', input),
+  setMeshWebPasskeyRpConfig: (input: { rpId?: string | null; rpName?: string | null }) =>
+    ipcRenderer.invoke('lodynest:mesh:web:set-rp-config', input),
+  createMeshWebEnrollLink: (input?: unknown) =>
+    ipcRenderer.invoke('lodynest:mesh:web:create-enroll-link', input),
+  revokeMeshWebPasskey: (credentialId: string) =>
+    ipcRenderer.invoke('lodynest:mesh:web:revoke-passkey', { credentialId }),
+  revokeMeshWebSession: (sessionId: string) =>
+    ipcRenderer.invoke('lodynest:mesh:web:revoke-session', { sessionId }),
+  revokeAllMeshWebSessions: () => ipcRenderer.invoke('lodynest:mesh:web:revoke-all-sessions'),
+  setMeshWebCustomTlsCert: (input: { certPath: string | null; keyPath: string | null }) =>
+    ipcRenderer.invoke('lodynest:mesh:web:set-tls-cert', input),
+  resetMeshWebAuth: (input?: { newPassword?: string; keepEnabled?: boolean }) =>
+    ipcRenderer.invoke('lodynest:mesh:web:reset-auth', input),
+  meshIpcInvoke: (channel: string, args: unknown[] = []) =>
+    ipcRenderer.invoke('lodynest:mesh:ipc-invoke', { channel, args }),
+  meshIpcSend: (channel: string, payload: unknown) =>
+    ipcRenderer.invoke('lodynest:mesh:ipc-send', { channel, payload }),
+  onMeshIpcPush: (listener: (channel: string, payload: unknown) => void) => {
+    const wrapped = (
+      _event: Electron.IpcRendererEvent,
+      msg: { channel?: string; payload?: unknown }
+    ) => {
+      if (typeof msg?.channel === 'string') {
+        listener(msg.channel, msg.payload);
+      }
+    };
+    ipcRenderer.on('lodynest:mesh:ipc-push', wrapped);
+    return () => {
+      ipcRenderer.removeListener('lodynest:mesh:ipc-push', wrapped);
+    };
+  },
   onMeshStateChange: (listener: (snapshot: unknown) => void) => {
     const wrapped = (_event: Electron.IpcRendererEvent, snapshot: unknown) => {
       listener(snapshot);

@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import type http from 'node:http';
 import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
@@ -64,14 +65,22 @@ import {
   type WrappedSessionKeyEnvelope,
 } from '../../mesh-core/src/index.ts';
 import {
+  DEFAULT_MESH_CONNECTION_ADDRESSES,
+  detectLocalInterfaceHints,
   MeshPeerRouter,
   MeshRelayClient,
+  normalizePersistedConnectionAddressConfig,
+  resolveMeshConnectionPlan,
   startEphemeralLanPairingAdvertiser,
   startEphemeralLanPairingBrowser,
+  validateMeshConnectionAddressConfig,
   type EphemeralMdnsHandle,
   type LanPairingAdvertisement,
+  type MeshConnectionAddressConfig,
   type MeshFrameLink,
   type PeerEndpointCandidate,
+  type ResolvedMeshConnectionEndpoint,
+  type ResolvedMeshConnectionPlan,
 } from '../../mesh-transport/src/index.ts';
 import { computeCertSpkiFingerprint } from '../../pki/src/index.ts';
 import { discoverLocalNetworkEndpoints } from '../../server/src/network.ts';
@@ -82,6 +91,7 @@ import {
   type CenterServerRole,
 } from './center-server.ts';
 import {
+  MESH_DATA_PLANE_FRAME_TOPIC,
   MeshHostCliSidecar,
   type LocalCliHostAdapter,
   type LocalSessionMessage,
@@ -90,7 +100,18 @@ import {
   MeshLoopbackAdapter,
   type LoopbackWorkspaceEntry,
 } from './loopback-adapter.ts';
-import { MeshSqliteStore } from './storage.ts';
+import { MeshSqliteStore, type WebAuthMode } from './storage.ts';
+import {
+  MeshWebAuthService,
+  type MeshWebAdminSnapshot,
+} from './web-auth.ts';
+import {
+  encodeLogicalMeshWorkspaceId,
+  MeshWebBridge,
+  type MeshUnifiedIpcController,
+  type OfflineReplicaSessionView,
+  type UnifiedWorkspaceRoute,
+} from './web-bridge.ts';
 
 export interface PersistedMeshNodeConfig {
   version: 1;
@@ -110,6 +131,8 @@ export interface PersistedMeshNodeConfig {
   listenPort: number;
   allowRemoteTerminal: boolean;
   allowRemoteFiles: boolean;
+  /** Per-device connection address & inbound scope policy (default: LAN-only). */
+  connectionAddresses?: MeshConnectionAddressConfig;
 }
 
 export interface MeshNodeSnapshot {
@@ -126,6 +149,10 @@ export interface MeshNodeSnapshot {
   centerRole: CenterServerRole | null;
   listenPort: number | null;
   centerEndpoints: string[];
+  connectionAddresses: MeshConnectionAddressConfig;
+  resolvedEndpoints: ResolvedMeshConnectionEndpoint[];
+  detectedLanIpv4s: string[];
+  detectedTailscaleIpv4s: string[];
   caFingerprint: string | null;
   controlTerm: number;
   latestSeq: number;
@@ -135,6 +162,12 @@ export interface MeshNodeSnapshot {
   devicesCount: number;
   accountsCount: number;
   grantsCount: number;
+  webEnabled: boolean;
+  webAuthMode: WebAuthMode;
+  webPasskeyCount: number;
+  webActiveSessionCount: number;
+  webPasskeyRpId: string | null;
+  webUrls: string[];
 }
 
 export function resolveDefaultMeshDataDir(explicitDir?: string): string {
@@ -157,40 +190,21 @@ function derToPem(raw: Buffer): string {
   );
 }
 
-function buildReachableOrigins(port: number, listenHost: string): {
-  origins: string[];
-  candidates: PeerEndpointCandidate[];
-  mdnsHost: string;
-} {
-  if (listenHost === '127.0.0.1' || listenHost === '::1') {
-    const origin = `https://127.0.0.1:${port}`;
-    return {
-      origins: [origin],
-      candidates: [{ kind: 'lan', origin }],
-      mdnsHost: '127.0.0.1',
-    };
-  }
-  const discovered = discoverLocalNetworkEndpoints({ port, detectTailscale: false });
-  const origins: string[] = [];
-  const candidates: PeerEndpointCandidate[] = [];
-  const seen = new Set<string>();
-  const push = (kind: PeerEndpointCandidate['kind'], host: string) => {
-    const formatted = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
-    const origin = `https://${formatted}:${port}`;
-    if (seen.has(origin)) return;
-    seen.add(origin);
-    origins.push(origin);
-    candidates.push({ kind, origin });
-  };
-  for (const ip of discovered.lanIpv4s) push('lan', ip);
-  if (discovered.tailscale.running && discovered.tailscale.ipv4) {
-    push('tailscale', discovered.tailscale.ipv4);
-  }
-  if (origins.length === 0) {
-    push('lan', '127.0.0.1');
-  }
-  const mdnsHost = discovered.lanIpv4s[0] ?? '127.0.0.1';
-  return { origins, candidates, mdnsHost };
+function buildReachableOrigins(
+  port: number,
+  listenHost: string,
+  connectionAddresses?: Partial<MeshConnectionAddressConfig> | null
+): ResolvedMeshConnectionPlan {
+  const discovered =
+    listenHost === '127.0.0.1' || listenHost === '::1'
+      ? { lanIpv4s: [] as string[] }
+      : discoverLocalNetworkEndpoints({ port, detectTailscale: false });
+  return resolveMeshConnectionPlan({
+    config: connectionAddresses ?? DEFAULT_MESH_CONNECTION_ADDRESSES,
+    listenPort: port,
+    listenHost,
+    discoveredLanIpv4s: discovered.lanIpv4s,
+  });
 }
 
 /**
@@ -359,6 +373,8 @@ export interface LodyNestMeshNodeOptions {
   deviceName?: string;
   /** Optional deterministic clock override for adversarial tests. */
   getClock?: () => DualClockSample;
+  /** Optional deterministic remote IP resolver for inbound scope integration tests. */
+  resolveRemoteAddress?: (req: http.IncomingMessage) => string | undefined;
   webDistDir?: string;
 }
 
@@ -378,8 +394,10 @@ export class LodyNestMeshNode {
   private readonly store: MeshSqliteStore;
   private readonly localHostAdapter: LocalCliHostAdapter;
   private readonly getClock: () => DualClockSample;
+  private readonly resolveRemoteAddress?: (req: http.IncomingMessage) => string | undefined;
   private readonly bootId: string;
   private readonly webDistDir?: string;
+  private readonly webAuth: MeshWebAuthService;
 
   private config: PersistedMeshNodeConfig | null = null;
   private state: VerifiedMeshState | null = null;
@@ -387,11 +405,15 @@ export class LodyNestMeshNode {
   private relayClients: MeshRelayClient[] = [];
   private router: MeshPeerRouter | null = null;
   private hostSidecar: MeshHostCliSidecar | null = null;
+  private webBridge: MeshWebBridge | null = null;
   private loopbackAdapter: MeshLoopbackAdapter | null = null;
   private freshnessAnchor: VerifiedFreshnessAnchor | null = null;
   private freshnessTimer: ReturnType<typeof setInterval> | null = null;
   private activeMdnsHandle: EphemeralMdnsHandle | null = null;
+  private activeListenHost = '0.0.0.0';
+  private lastWorkingCenterOrigin: string | null = null;
   private readonly pendingPairPath: string;
+  private readonly hostMachineIdCache = new Map<string, string>();
   private running = false;
 
   constructor(options: LodyNestMeshNodeOptions) {
@@ -403,6 +425,7 @@ export class LodyNestMeshNode {
     this.localHostAdapter = options.localHostAdapter;
     this.bootId = crypto.randomUUID();
     this.webDistDir = options.webDistDir;
+    this.resolveRemoteAddress = options.resolveRemoteAddress;
     this.getClock =
       options.getClock ??
       (() => ({
@@ -410,11 +433,33 @@ export class LodyNestMeshNode {
         monotonicMs: Number(process.hrtime.bigint() / 1_000_000n),
       }));
 
+    this.webAuth = new MeshWebAuthService({
+      store: this.store,
+      getDeviceName: () => this.config?.deviceName ?? os.hostname(),
+      getListeningPort: () => this.centerServer?.listeningPort ?? this.config?.listenPort ?? MESH_DEFAULT_PORT,
+      getNowWallMs: () => this.getClock().wallMs,
+      onSessionRevoked: (ids, reason) => this.webBridge?.disconnectSessions(ids, reason),
+      onWebDisabled: () => this.webBridge?.closeAll(),
+      onConfigChanged: () => {
+        if (this.centerServer) {
+          this.centerServer.reloadTlsContext();
+        }
+      },
+    });
+
     this.loadPersistedConfig();
   }
 
   get sqliteStore(): MeshSqliteStore {
     return this.store;
+  }
+
+  get webAuthService(): MeshWebAuthService {
+    return this.webAuth;
+  }
+
+  get webBridgeServer(): MeshWebBridge | null {
+    return this.webBridge;
   }
 
   get verifiedState(): VerifiedMeshState | null {
@@ -504,7 +549,59 @@ export class LodyNestMeshNode {
     }
   }
 
+  getEffectiveConnectionAddresses(): MeshConnectionAddressConfig {
+    const port = this.centerServer?.listeningPort ?? this.config?.listenPort ?? MESH_DEFAULT_PORT;
+    return normalizePersistedConnectionAddressConfig(this.config?.connectionAddresses, port);
+  }
+
+  getReachableWebUrls(): string[] {
+    const port = this.centerServer?.listeningPort ?? this.config?.listenPort ?? MESH_DEFAULT_PORT;
+    const connectionAddresses = this.getEffectiveConnectionAddresses();
+    const hints = detectLocalInterfaceHints();
+    const plan = resolveMeshConnectionPlan({
+      config: connectionAddresses,
+      listenPort: port,
+      listenHost: this.activeListenHost,
+      discoveredLanIpv4s: hints.lanIpv4s,
+    });
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const pushUrl = (raw: string) => {
+      const normalized = raw.replace(/\/+$/, '');
+      if (!seen.has(normalized)) {
+        seen.add(normalized);
+        out.push(normalized);
+      }
+    };
+    const webCfg = this.webAuth.getConfig();
+    if (webCfg.passkeyRpId) {
+      pushUrl(port === 443 ? `https://${webCfg.passkeyRpId}` : `https://${webCfg.passkeyRpId}:${port}`);
+    }
+    for (const origin of plan.origins) {
+      pushUrl(origin);
+    }
+    if (out.length === 0) {
+      pushUrl(`https://127.0.0.1:${port}`);
+    }
+    return out;
+  }
+
   getSnapshot(): MeshNodeSnapshot {
+    const port = this.centerServer?.listeningPort ?? this.config?.listenPort ?? MESH_DEFAULT_PORT;
+    const connectionAddresses = this.getEffectiveConnectionAddresses();
+    const hints = detectLocalInterfaceHints();
+    const plan = resolveMeshConnectionPlan({
+      config: connectionAddresses,
+      listenPort: port,
+      listenHost: this.activeListenHost,
+      discoveredLanIpv4s: hints.lanIpv4s,
+    });
+    const isLocalCenter = Boolean(this.config?.centerSecret);
+    const centerEndpoints = isLocalCenter
+      ? (this.config?.centerEndpoints ?? plan.origins)
+      : (this.config?.centerEndpoints ?? this.state?.centerEndpoints ?? []);
+    const webAdmin = this.webAuth.getAdminSnapshot();
+    const webUrls = webAdmin.enabled ? this.getReachableWebUrls() : [];
     return {
       running: this.running,
       initialized: Boolean(this.config && this.state),
@@ -520,7 +617,11 @@ export class LodyNestMeshNode {
       deviceClass: this.config?.deviceClass ?? 'personal',
       centerRole: this.centerServer?.currentRole ?? this.config?.centerRole ?? null,
       listenPort: this.centerServer?.listeningPort ?? (this.config?.listenInbound ? this.config.listenPort : null),
-      centerEndpoints: this.state?.centerEndpoints ?? this.config?.centerEndpoints ?? [],
+      centerEndpoints,
+      connectionAddresses,
+      resolvedEndpoints: plan.endpoints,
+      detectedLanIpv4s: hints.lanIpv4s,
+      detectedTailscaleIpv4s: hints.tailscaleIpv4s,
       caFingerprint: this.centerServer?.rootCaFingerprint?.base32 ?? this.config?.centerCaPin ?? null,
       controlTerm: this.state?.controlTerm ?? 0,
       latestSeq: this.state?.latestSeq ?? -1,
@@ -530,6 +631,12 @@ export class LodyNestMeshNode {
       devicesCount: this.state ? [...this.state.devices.values()].filter((d) => d.active).length : 0,
       accountsCount: this.state ? [...this.state.accounts.values()].filter((a) => a.active).length : 0,
       grantsCount: this.state ? [...this.state.grants.values()].filter((g) => !g.revoked).length : 0,
+      webEnabled: webAdmin.enabled,
+      webAuthMode: webAdmin.authMode,
+      webPasskeyCount: webAdmin.passkeys.length,
+      webActiveSessionCount: webAdmin.activeSessions.length,
+      webPasskeyRpId: webAdmin.passkeyRpId,
+      webUrls,
     };
   }
 
@@ -547,19 +654,26 @@ export class LodyNestMeshNode {
     ownerEmail?: string;
     ownerPassword?: string;
     deviceName?: string;
+    connectionAddresses?: Partial<MeshConnectionAddressConfig>;
   }): Promise<MeshNodeSnapshot> {
     if (input.mode === 'team' && (!input.ownerEmail?.trim() || !input.ownerPassword)) {
       throw new Error('Team mode requires ownerEmail and ownerPassword on the Center device');
     }
+
+    const port = input.port ?? MESH_DEFAULT_PORT;
+    const connectionAddresses = validateMeshConnectionAddressConfig(
+      input.connectionAddresses ?? DEFAULT_MESH_CONNECTION_ADDRESSES,
+      port || MESH_DEFAULT_PORT
+    );
 
     const deviceSecret = generateDeviceKeyBundle();
     const centerSecret = generateDeviceKeyBundle();
     const ownerAccountId = `acc_${crypto.randomBytes(8).toString('hex')}`;
     const ownerMembershipId = `mem_${crypto.randomBytes(10).toString('hex')}`;
     const deviceName = input.deviceName?.trim() || os.hostname() || 'LodyNest Device';
-    const port = input.port ?? MESH_DEFAULT_PORT;
 
     const listenHost = input.listenHost ?? '0.0.0.0';
+    this.activeListenHost = listenHost;
     const tempCenter = new MeshCenterServer({
       dataDir: this.dataDir,
       store: this.store,
@@ -570,6 +684,9 @@ export class LodyNestMeshNode {
       listenHost,
       allowPortFallback: input.mode === 'personal' ? (input.allowPortFallback ?? true) : false,
       webDistDir: this.webDistDir,
+      webAuth: this.webAuth,
+      connectionAddresses,
+      resolveRemoteAddress: this.resolveRemoteAddress,
       getNowWallMs: () => this.getClock().wallMs,
       onDirectPeerConnected: (link) => this.router?.registerLink(link),
       onControlStateUpdated: (next) => this.applyLocalStateUpdate(next),
@@ -577,7 +694,7 @@ export class LodyNestMeshNode {
     });
 
     const started = await tempCenter.start();
-    const reachable = buildReachableOrigins(started.port, listenHost);
+    const reachable = buildReachableOrigins(started.port, listenHost, connectionAddresses);
     const centerEndpoints = reachable.origins;
 
     const proof = createDevicePossessionProof({
@@ -650,6 +767,7 @@ export class LodyNestMeshNode {
       listenPort: started.port,
       allowRemoteTerminal: false,
       allowRemoteFiles: false,
+      connectionAddresses,
     });
 
     await this.wireRuntimePlanes(listenHost);
@@ -731,8 +849,13 @@ export class LodyNestMeshNode {
     }
 
     const listenHost = options?.listenHost ?? '0.0.0.0';
-    if (this.config.listenInbound || this.config.centerSecret) {
-      const role = options?.overrideRole ?? this.config.centerRole ?? 'primary';
+    this.activeListenHost = listenHost;
+    const connectionAddresses = this.getEffectiveConnectionAddresses();
+    if (this.config.listenInbound || this.config.centerSecret || this.webAuth.isWebEnabled()) {
+      const role =
+        options?.overrideRole ??
+        this.config.centerRole ??
+        (this.config.centerSecret ? 'primary' : 'standby');
       const centerSecret = this.config.centerSecret ?? this.config.deviceSecret;
       this.centerServer = new MeshCenterServer({
         dataDir: this.dataDir,
@@ -744,6 +867,9 @@ export class LodyNestMeshNode {
         listenHost,
         allowPortFallback: options?.allowPortFallback ?? this.config.networkMode === 'personal',
         webDistDir: this.webDistDir,
+        webAuth: this.webAuth,
+        connectionAddresses,
+        resolveRemoteAddress: this.resolveRemoteAddress,
         getNowWallMs: () => this.getClock().wallMs,
         onDirectPeerConnected: (link) => this.router?.registerLink(link),
         onControlStateUpdated: (next) => this.applyLocalStateUpdate(next),
@@ -751,22 +877,16 @@ export class LodyNestMeshNode {
       });
       const started = await this.centerServer.start();
       if (this.config.centerSecret && role === 'primary') {
-        const hasCustomEndpoints = this.config.centerEndpoints.some((ep) => {
-          try {
-            const u = new URL(ep);
-            return u.hostname !== '127.0.0.1' && u.hostname !== 'localhost' && u.hostname !== '::1';
-          } catch {
-            return false;
-          }
-        });
-        const nextEndpoints =
-          hasCustomEndpoints && started.port === this.config.listenPort
-            ? this.config.centerEndpoints
-            : buildReachableOrigins(started.port, listenHost).origins;
+        const nextEndpoints = buildReachableOrigins(
+          started.port,
+          listenHost,
+          connectionAddresses
+        ).origins;
         this.saveConfig({
           ...this.config,
           listenPort: started.port,
           centerEndpoints: nextEndpoints,
+          connectionAddresses,
           centerCaCertPem: this.centerServer.rootCaCertPem,
           centerCaPin: started.caFingerprint.base32,
         });
@@ -783,6 +903,43 @@ export class LodyNestMeshNode {
     return this.getSnapshot();
   }
 
+  /**
+   * Updates this device's Mesh connection address policy (LAN default, optional
+   * explicit Tailscale IP/MagicDNS, optional explicit Public domain/IP).
+   * Regenerates leaf TLS SANs (preserving Root CA pin) and applies the new
+   * inbound scope filter immediately when the node is running.
+   */
+  async updateConnectionAddresses(
+    input: Partial<MeshConnectionAddressConfig>
+  ): Promise<MeshNodeSnapshot> {
+    if (!this.config || !this.state) {
+      throw new Error('Mesh node is not initialized');
+    }
+    const effectivePort = this.centerServer?.listeningPort ?? this.config.listenPort;
+    const validated = validateMeshConnectionAddressConfig(input, effectivePort);
+    const isPrimaryCenter = Boolean(
+      this.config.centerSecret && (this.centerServer?.currentRole ?? this.config.centerRole ?? 'primary') === 'primary'
+    );
+    const nextPlan = buildReachableOrigins(effectivePort, this.activeListenHost, validated);
+
+    this.saveConfig({
+      ...this.config,
+      connectionAddresses: validated,
+      ...(isPrimaryCenter ? { centerEndpoints: nextPlan.origins } : {}),
+    });
+
+    if (this.running && this.centerServer) {
+      const prevRole = this.centerServer.currentRole;
+      const prevListenHost = this.activeListenHost;
+      await this.stop();
+      await this.start({ overrideRole: prevRole, listenHost: prevListenHost });
+    } else if (this.centerServer) {
+      this.centerServer.setConnectionAddresses(validated);
+    }
+
+    return this.getSnapshot();
+  }
+
   async stop(): Promise<void> {
     this.running = false;
     if (this.freshnessTimer) {
@@ -791,6 +948,11 @@ export class LodyNestMeshNode {
     }
     this.activeMdnsHandle?.stop();
     this.activeMdnsHandle = null;
+    this.webBridge?.dispose();
+    this.webBridge = null;
+    this.centerServer?.setWebBridge(null);
+    this.hostSidecar?.close();
+    this.hostSidecar = null;
     this.router?.closeAll();
     this.router = null;
     for (const rc of this.relayClients) rc.close();
@@ -840,6 +1002,8 @@ export class LodyNestMeshNode {
       getHostPolicy: () => this.getHostPolicy(),
       isHostActiveCenter: () =>
         Boolean(this.centerServer && this.centerServer.currentRole === 'primary'),
+      emitPeerTopic: (remoteDeviceId, topic, payload) =>
+        this.router?.emitToPeer(remoteDeviceId, topic, payload) ?? false,
     });
 
     const resolvePeerBundle = (deviceId: string): DevicePublicKeyBundle | null => {
@@ -856,8 +1020,11 @@ export class LodyNestMeshNode {
     // Connect outbound to configured Center/Standby WSS relay(s) with strict TLS verification
     for (const rc of this.relayClients) rc.close();
     this.relayClients = [];
-    const relayTargets = this.centerServer
-      ? [`https://127.0.0.1:${this.centerServer.listeningPort}`]
+    const isPrimaryCenterNode = Boolean(
+      this.centerServer && cfg.centerSecret && this.centerServer.currentRole === 'primary'
+    );
+    const relayTargets = isPrimaryCenterNode
+      ? [`https://127.0.0.1:${this.centerServer!.listeningPort}`]
       : cfg.centerEndpoints;
     for (const endpoint of relayTargets) {
       const rc = new MeshRelayClient({
@@ -889,6 +1056,13 @@ export class LodyNestMeshNode {
         });
       },
     });
+    this.router.onPeerDisconnected((devId) => {
+      this.hostSidecar?.handlePeerDisconnected(devId);
+    });
+
+    this.webBridge?.dispose();
+    this.webBridge = new MeshWebBridge(this.createUnifiedIpcController());
+    this.centerServer?.setWebBridge(this.webBridge);
 
     for (const rc of this.relayClients) {
       try {
@@ -898,9 +1072,13 @@ export class LodyNestMeshNode {
       }
     }
 
-    // Register own inbound direct endpoints on Center (real LAN/Tailscale endpoints, only if listenInbound is enabled!)
+    // Register own inbound direct endpoints on Center strictly honoring this device's connectionAddresses policy!
     if (cfg.listenInbound && this.centerServer) {
-      const reachable = buildReachableOrigins(this.centerServer.listeningPort, listenHost);
+      const reachable = buildReachableOrigins(
+        this.centerServer.listeningPort,
+        listenHost,
+        this.getEffectiveConnectionAddresses()
+      );
       this.store.upsertPeerEndpoints(cfg.deviceSecret.deviceId, reachable.candidates);
       try {
         await this.authedCenterPost('/mesh/v1/discovery/register', {
@@ -967,56 +1145,101 @@ export class LodyNestMeshNode {
     if (this.centerServer && this.centerServer.currentRole === 'primary') {
       return `https://127.0.0.1:${this.centerServer.listeningPort}`;
     }
-    const origin = this.config?.centerEndpoints[0];
+    const origin = this.lastWorkingCenterOrigin ?? this.config?.centerEndpoints[0];
     if (!origin) throw new Error('No Center endpoint configured');
     return origin;
+  }
+
+  private get centerCandidateOrigins(): string[] {
+    if (this.centerServer && this.centerServer.currentRole === 'primary') {
+      return [`https://127.0.0.1:${this.centerServer.listeningPort}`];
+    }
+    const configured = this.config?.centerEndpoints ?? [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    if (this.lastWorkingCenterOrigin && configured.includes(this.lastWorkingCenterOrigin)) {
+      seen.add(this.lastWorkingCenterOrigin);
+      out.push(this.lastWorkingCenterOrigin);
+    }
+    for (const ep of configured) {
+      if (!seen.has(ep)) {
+        seen.add(ep);
+        out.push(ep);
+      }
+    }
+    if (out.length === 0) throw new Error('No Center endpoint configured');
+    return out;
   }
 
   private async authedCenterGet<T>(pathname: string, query = ''): Promise<{ status: number; body: T }> {
     if (!this.config) throw new Error('Not initialized');
     const search = query ? (query.startsWith('?') ? query : `?${query}`) : '';
-    const headers = buildDeviceHttpAuthHeaders({
-      networkId: this.config.networkId,
-      method: 'GET',
-      pathname,
-      search,
-      bodyBytes: '',
-      deviceSecret: this.config.deviceSecret,
-      timestampMs: this.getClock().wallMs,
-    });
-    const res = await pinnedHttpsJson<T>({
-      origin: this.primaryCenterOrigin,
-      pathname: `${pathname}${search}`,
-      method: 'GET',
-      headers,
-      caCertPem: this.config.centerCaCertPem,
-      expectedPinBase32: this.config.centerCaPin,
-    });
-    return { status: res.status, body: res.body };
+    const origins = this.centerCandidateOrigins;
+    const perOriginTimeoutMs = origins.length > 1 ? 5_000 : 10_000;
+    let lastErr: unknown;
+    for (const origin of origins) {
+      const headers = buildDeviceHttpAuthHeaders({
+        networkId: this.config.networkId,
+        method: 'GET',
+        pathname,
+        search,
+        bodyBytes: '',
+        deviceSecret: this.config.deviceSecret,
+        timestampMs: this.getClock().wallMs,
+      });
+      try {
+        const res = await pinnedHttpsJson<T>({
+          origin,
+          pathname: `${pathname}${search}`,
+          method: 'GET',
+          headers,
+          caCertPem: this.config.centerCaCertPem,
+          expectedPinBase32: this.config.centerCaPin,
+          timeoutMs: perOriginTimeoutMs,
+        });
+        this.lastWorkingCenterOrigin = origin;
+        return { status: res.status, body: res.body };
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error(String(lastErr ?? 'Center unreachable'));
   }
 
   private async authedCenterPost<T>(pathname: string, body: unknown): Promise<{ status: number; body: T }> {
     if (!this.config) throw new Error('Not initialized');
     const rawBody = JSON.stringify(body);
-    const headers = buildDeviceHttpAuthHeaders({
-      networkId: this.config.networkId,
-      method: 'POST',
-      pathname,
-      search: '',
-      bodyBytes: rawBody,
-      deviceSecret: this.config.deviceSecret,
-      timestampMs: this.getClock().wallMs,
-    });
-    const res = await pinnedHttpsJson<T>({
-      origin: this.primaryCenterOrigin,
-      pathname,
-      method: 'POST',
-      headers,
-      rawBody,
-      caCertPem: this.config.centerCaCertPem,
-      expectedPinBase32: this.config.centerCaPin,
-    });
-    return { status: res.status, body: res.body };
+    const origins = this.centerCandidateOrigins;
+    const perOriginTimeoutMs = origins.length > 1 ? 5_000 : 10_000;
+    let lastErr: unknown;
+    for (const origin of origins) {
+      const headers = buildDeviceHttpAuthHeaders({
+        networkId: this.config.networkId,
+        method: 'POST',
+        pathname,
+        search: '',
+        bodyBytes: rawBody,
+        deviceSecret: this.config.deviceSecret,
+        timestampMs: this.getClock().wallMs,
+      });
+      try {
+        const res = await pinnedHttpsJson<T>({
+          origin,
+          pathname,
+          method: 'POST',
+          headers,
+          rawBody,
+          caCertPem: this.config.centerCaCertPem,
+          expectedPinBase32: this.config.centerCaPin,
+          timeoutMs: perOriginTimeoutMs,
+        });
+        this.lastWorkingCenterOrigin = origin;
+        return { status: res.status, body: res.body };
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error(String(lastErr ?? 'Center unreachable'));
   }
 
   async syncControlLogFromCenter(): Promise<VerifiedMeshState> {
@@ -1126,7 +1349,8 @@ export class LodyNestMeshNode {
 
     let lanShortCode: string | undefined;
     let pairSessionId: string | undefined;
-    if (options?.withLanShortCode && this.centerServer) {
+    const addrCfg = this.getEffectiveConnectionAddresses();
+    if (options?.withLanShortCode && this.centerServer && addrCfg.allowLan) {
       lanShortCode = generateLanShortCode();
       pairSessionId = `lps_${crypto.randomBytes(8).toString('hex')}`;
       this.centerServer.registerLanShortCodeSession({
@@ -1137,7 +1361,11 @@ export class LodyNestMeshNode {
       });
       if (options.enableMdns) {
         this.activeMdnsHandle?.stop();
-        const reachable = buildReachableOrigins(this.centerServer.listeningPort, '0.0.0.0');
+        const reachable = buildReachableOrigins(
+          this.centerServer.listeningPort,
+          this.activeListenHost,
+          addrCfg
+        );
         this.activeMdnsHandle = startEphemeralLanPairingAdvertiser({
           pairSessionId,
           displayName: cfg.deviceName,
@@ -1452,11 +1680,12 @@ export class LodyNestMeshNode {
       centerEndpoints: approval.centerEndpoints,
       centerCaCertPem: approval.centerCaCertPem ?? pending.caCertPem,
       centerCaPin: approval.centerCaPin ?? pending.pin,
-      // Safe default: newly paired devices remain outbound-only until user opts in!
+      // Safe default: newly paired devices remain outbound-only & LAN-only until user opts in!
       listenInbound: false,
       listenPort: MESH_DEFAULT_PORT,
       allowRemoteTerminal: false,
       allowRemoteFiles: false,
+      connectionAddresses: { ...DEFAULT_MESH_CONNECTION_ADDRESSES },
     });
     this.savePendingPairState(null);
 
@@ -1757,6 +1986,7 @@ export class LodyNestMeshNode {
       listenPort: MESH_DEFAULT_PORT,
       allowRemoteTerminal: false,
       allowRemoteFiles: false,
+      connectionAddresses: { ...DEFAULT_MESH_CONNECTION_ADDRESSES },
     });
     await this.syncControlLogFromCenter();
     const snapshot = await this.start();
@@ -1832,51 +2062,25 @@ export class LodyNestMeshNode {
     const deviceSecret = generateDeviceKeyBundle();
     const deviceName = input.deviceName?.trim() || os.hostname() || 'Team Device';
     const deviceClass = input.deviceClass ?? 'personal';
-    const origin = ticket.centerEndpoints[0]!;
 
     let accountIdToUse = `acc_${crypto.randomBytes(8).toString('hex')}`;
-    let res = await pinnedHttpsJson<{
-      status: 'admitted' | 'pending_approval';
-      accountId?: string;
-      membershipId?: string;
-      approvalId?: string;
-      verificationCode?: string;
-      controlLog?: SignedControlRecord[];
-      error?: string;
-    }>({
-      origin,
-      pathname: '/mesh/v1/team/join',
-      method: 'POST',
-      body: {
-        inviteId: ticket.inviteId,
-        inviteSecret: ticket.inviteSecret,
-        accountId: accountIdToUse,
-        email: input.email,
-        displayName: input.displayName,
-        password: input.password,
-        deviceName,
-        deviceClass,
-        bundle: deviceSecret.publicBundle,
-        proof: createDevicePossessionProof({
-          networkId: ticket.networkId,
-          accountId: accountIdToUse,
-          secretBundle: deviceSecret,
-        }),
-      },
-      expectedPinBase32: ticket.pin,
-    });
-
-    // Rejoining an existing removed email: re-sign possess with the existing accountId (still gets fresh membershipId!)
-    if (res.status === 409 && res.body.error === 'rejoin_account_id_required' && res.body.accountId) {
-      accountIdToUse = res.body.accountId;
-      res = await pinnedHttpsJson({
+    const sendTeamJoin = async (origin: string, accId: string) =>
+      await pinnedHttpsJson<{
+        status: 'admitted' | 'pending_approval';
+        accountId?: string;
+        membershipId?: string;
+        approvalId?: string;
+        verificationCode?: string;
+        controlLog?: SignedControlRecord[];
+        error?: string;
+      }>({
         origin,
         pathname: '/mesh/v1/team/join',
         method: 'POST',
         body: {
           inviteId: ticket.inviteId,
           inviteSecret: ticket.inviteSecret,
-          accountId: accountIdToUse,
+          accountId: accId,
           email: input.email,
           displayName: input.displayName,
           password: input.password,
@@ -1885,12 +2089,36 @@ export class LodyNestMeshNode {
           bundle: deviceSecret.publicBundle,
           proof: createDevicePossessionProof({
             networkId: ticket.networkId,
-            accountId: accountIdToUse,
+            accountId: accId,
             secretBundle: deviceSecret,
           }),
         },
         expectedPinBase32: ticket.pin,
+        timeoutMs: ticket.centerEndpoints.length > 1 ? 5_000 : 10_000,
       });
+
+    let connectedOrigin: string | null = null;
+    let res: Awaited<ReturnType<typeof sendTeamJoin>> | null = null;
+    let lastJoinErr: unknown;
+    for (const candidateOrigin of ticket.centerEndpoints) {
+      try {
+        res = await sendTeamJoin(candidateOrigin, accountIdToUse);
+        connectedOrigin = candidateOrigin;
+        break;
+      } catch (err) {
+        lastJoinErr = err;
+      }
+    }
+    if (!res || !connectedOrigin) {
+      throw new Error(
+        `Could not reach any Team Center endpoint in invite: ${lastJoinErr instanceof Error ? lastJoinErr.message : String(lastJoinErr ?? 'unreachable')}`
+      );
+    }
+
+    // Rejoining an existing removed email: re-sign possess with the existing accountId (still gets fresh membershipId!)
+    if (res.status === 409 && res.body.error === 'rejoin_account_id_required' && res.body.accountId) {
+      accountIdToUse = res.body.accountId;
+      res = await sendTeamJoin(connectedOrigin, accountIdToUse);
     }
 
     if (res.status === 202 && res.body.status === 'pending_approval') {
@@ -1926,6 +2154,7 @@ export class LodyNestMeshNode {
       listenPort: MESH_DEFAULT_PORT,
       allowRemoteTerminal: false,
       allowRemoteFiles: false,
+      connectionAddresses: { ...DEFAULT_MESH_CONNECTION_ADDRESSES },
     });
 
     const snapshot = await this.start();
@@ -2125,6 +2354,7 @@ export class LodyNestMeshNode {
 
   async listRemoteWorkspaces(targetDeviceId: string): Promise<{
     hostDeviceId: string;
+    machineId?: string;
     cliOnline: boolean;
     workspaces: Array<{
       workspaceId: string;
@@ -2138,6 +2368,7 @@ export class LodyNestMeshNode {
     const resolved = await this.resolvePeerTransport(targetDeviceId);
     const { result } = await this.router.sendRequest<{
       hostDeviceId: string;
+      machineId?: string;
       cliOnline: boolean;
       workspaces: Array<{
         workspaceId: string;
@@ -2153,6 +2384,9 @@ export class LodyNestMeshNode {
       requestId: crypto.randomUUID(),
       transportPolicy: resolved.transportPolicy,
     });
+    if (typeof result.machineId === 'string' && result.machineId) {
+      this.hostMachineIdCache.set(targetDeviceId, result.machineId);
+    }
     return result;
   }
 
@@ -2217,60 +2451,466 @@ export class LodyNestMeshNode {
     });
   }
 
-  async listUnifiedWorkspaces(): Promise<LoopbackWorkspaceEntry[]> {
-    const entries: LoopbackWorkspaceEntry[] = [];
+  createUnifiedIpcController(): MeshUnifiedIpcController {
+    return {
+      getLocalDeviceId: () => this.config?.deviceSecret.deviceId ?? 'local',
+      getLocalAccountId: () => this.config?.accountId ?? 'local',
+      getUnifiedWorkspaceRoutes: async () => await this.getUnifiedWorkspaceRoutes(),
+      getHostCliState: async (hostDeviceId) => {
+        const localDeviceId = this.config?.deviceSecret.deviceId ?? 'local';
+        if (hostDeviceId === localDeviceId) {
+          const info = await this.localHostAdapter.getHostInfo();
+          return {
+            ok: true,
+            machineId: info.machineId || null,
+            cliOnline: info.cliOnline,
+          };
+        }
+        try {
+          const remote = await this.listRemoteWorkspaces(hostDeviceId);
+          return {
+            ok: true,
+            machineId: remote.machineId ?? this.hostMachineIdCache.get(hostDeviceId) ?? `mesh-${hostDeviceId.slice(0, 12)}`,
+            cliOnline: remote.cliOnline,
+          };
+        } catch {
+          return {
+            ok: false,
+            machineId: this.hostMachineIdCache.get(hostDeviceId) ?? null,
+            cliOnline: false,
+          };
+        }
+      },
+      openLocalDataPlane: (onFrame, onStatus) => {
+        if (!this.localHostAdapter.openDataPlane) return null;
+        return this.localHostAdapter.openDataPlane(onFrame, onStatus);
+      },
+      sendLocalSessionControl: async (request, onResponse) => {
+        if (!this.localHostAdapter.sendRawSessionControl) {
+          throw new Error('Local session control bridge unavailable');
+        }
+        return await this.localHostAdapter.sendRawSessionControl(request, onResponse);
+      },
+      sendLocalAutomationControl: async (request) => {
+        if (!this.localHostAdapter.sendRawAutomationControl) {
+          throw new Error('Local automation control bridge unavailable');
+        }
+        return await this.localHostAdapter.sendRawAutomationControl(request);
+      },
+      sendLocalMachineRpc: async (request) => {
+        if (!this.localHostAdapter.sendRawMachineRpc) {
+          throw new Error('Local machine RPC bridge unavailable');
+        }
+        return await this.localHostAdapter.sendRawMachineRpc(request);
+      },
+      sendLocalProjectControl: async (request) => {
+        if (!this.localHostAdapter.sendRawLocalProjectControl) {
+          throw new Error('Local project control bridge unavailable');
+        }
+        return await this.localHostAdapter.sendRawLocalProjectControl(request);
+      },
+      sendRemoteRpc: async <T = unknown>(input: {
+        targetDeviceId: string;
+        method: string;
+        params: unknown;
+        onProgress?: (data: unknown, seq: number) => void;
+        timeoutMs?: number;
+      }): Promise<T> => {
+        if (!this.router) throw new Error('Mesh router not running');
+        const resolved = await this.resolvePeerTransport(input.targetDeviceId);
+        const { result } = await this.router.sendRequest<T>({
+          targetDeviceId: input.targetDeviceId,
+          method: input.method,
+          params: input.params,
+          requestId: crypto.randomUUID(),
+          transportPolicy: resolved.transportPolicy,
+          onProgress: input.onProgress,
+          timeoutMs: input.timeoutMs,
+        });
+        return result;
+      },
+      onRemoteDataPlaneEvent: (listener) => {
+        if (!this.router) return () => {};
+        return this.router.onPeerTopic(MESH_DATA_PLANE_FRAME_TOPIC, listener);
+      },
+      readOfflineReplicasForDevice: async (hostDeviceId, workspaceId) =>
+        await this.readOfflineReplicasForDevice(hostDeviceId, workspaceId),
+      validateWebSession: (sessionId, options) =>
+        this.webAuth.validateActiveSessionById(sessionId, options),
+    };
+  }
+
+  async readOfflineReplicasForDevice(
+    hostDeviceId: string,
+    workspaceIdFilter?: string
+  ): Promise<OfflineReplicaSessionView[]> {
+    if (!this.config || !this.state) return [];
+    const targetDev = this.state.devices.get(hostDeviceId);
+    if (!targetDev || !targetDev.active) return [];
+
+    let envelopes: WrappedSessionKeyEnvelope[] = [];
+    try {
+      const envRes = await this.authedCenterGet<{ envelopes?: WrappedSessionKeyEnvelope[] }>(
+        '/mesh/v1/replica/envelopes'
+      );
+      if (envRes.status === 200 && Array.isArray(envRes.body.envelopes)) {
+        envelopes = envRes.body.envelopes.filter((e) => e.senderDeviceId === hostDeviceId);
+      }
+    } catch {
+      return [];
+    }
+    if (envelopes.length === 0) return [];
+
+    const byResource = new Map<string, WrappedSessionKeyEnvelope[]>();
+    for (const env of envelopes) {
+      let arr = byResource.get(env.resourceId);
+      if (!arr) {
+        arr = [];
+        byResource.set(env.resourceId, arr);
+      }
+      arr.push(env);
+    }
+
+    const views: OfflineReplicaSessionView[] = [];
+    for (const [resourceId, resEnvs] of byResource) {
+      const keysByEpoch = new Map<number, ReturnType<typeof unwrapSessionKeyEnvelope>>();
+      for (const env of resEnvs) {
+        try {
+          const unwrapped = unwrapSessionKeyEnvelope({
+            wrapped: env,
+            recipientSecret: this.config.deviceSecret,
+            senderSignPk: targetDev.bundle.signPk,
+          });
+          keysByEpoch.set(unwrapped.keyEpoch, unwrapped);
+        } catch {
+          // Skip undecryptable envelope
+        }
+      }
+      if (keysByEpoch.size === 0) continue;
+
+      try {
+        const recRes = await this.authedCenterGet<{ records?: EncryptedReplicaRecord[] }>(
+          `/mesh/v1/replica/records/${encodeURIComponent(resourceId)}`
+        );
+        if (recRes.status !== 200 || !Array.isArray(recRes.body.records)) continue;
+
+        let latestMeta: SessionReplicaMetaCard | null = null;
+        let latestMessages: LocalSessionMessage[] = [];
+        for (const rec of recRes.body.records) {
+          const key = keysByEpoch.get(rec.keyEpoch);
+          if (!key || rec.senderDeviceId !== hostDeviceId) continue;
+          if (rec.kind === 'meta-card') {
+            latestMeta = openReplicaMetaCard({
+              record: rec,
+              sessionKey: key,
+              senderSignPk: targetDev.bundle.signPk,
+            });
+          } else if (rec.kind === 'history-chunk') {
+            const plain = openReplicaHistoryChunk({
+              record: rec,
+              sessionKey: key,
+              senderSignPk: targetDev.bundle.signPk,
+            });
+            latestMessages = JSON.parse(plain.toString('utf8')) as LocalSessionMessage[];
+          }
+        }
+        if (!latestMeta) continue;
+        if (workspaceIdFilter && latestMeta.workspaceId !== workspaceIdFilter) continue;
+
+        const attachments: OfflineReplicaSessionView['attachments'] = [];
+        for (const attId of latestMeta.attachmentIds) {
+          try {
+            const attRes = await this.authedCenterGet<{ attachment?: EncryptedAttachmentPayload }>(
+              `/mesh/v1/replica/attachments/${encodeURIComponent(resourceId)}/${encodeURIComponent(attId)}`
+            );
+            const att = attRes.body.attachment;
+            const key = att ? keysByEpoch.get(att.keyEpoch) : undefined;
+            if (attRes.status === 200 && att && key && att.senderDeviceId === hostDeviceId) {
+              const bytes = openReplicaAttachment({
+                payload: att,
+                sessionKey: key,
+                senderSignPk: targetDev.bundle.signPk,
+                requireSignature: true,
+              });
+              attachments.push({
+                attachmentId: attId,
+                mimeType: att.mimeType || 'application/octet-stream',
+                bytes,
+              });
+            }
+          } catch {
+            // Skip failed attachment
+          }
+        }
+
+        views.push({
+          resourceId,
+          workspaceId: latestMeta.workspaceId,
+          sessionId: latestMeta.sessionId,
+          title: latestMeta.title,
+          workspaceDisplayName: latestMeta.workspaceDisplayName,
+          messages: latestMessages,
+          attachments,
+        });
+      } catch {
+        // Ignore single broken replica
+      }
+    }
+    return views;
+  }
+
+  async getUnifiedWorkspaceRoutes(): Promise<UnifiedWorkspaceRoute[]> {
+    const routes: UnifiedWorkspaceRoute[] = [];
     const localInfo = await this.localHostAdapter.getHostInfo();
     const localDeviceId = this.config?.deviceSecret.deviceId ?? 'local';
     const localDeviceName = this.config?.deviceName ?? os.hostname();
 
     for (const ws of localInfo.workspaces) {
-      entries.push({
-        id: ws.workspaceId,
+      routes.push({
+        logicalId: ws.workspaceId,
+        realWorkspaceId: ws.workspaceId,
+        hostDeviceId: localDeviceId,
+        hostDeviceName: localDeviceName,
+        machineId: localInfo.machineId || null,
         name: ws.name,
         slug: ws.slug,
         role: 'owner',
         originKind: 'local',
-        hostDeviceId: localDeviceId,
-        hostDeviceName: localDeviceName,
         cliOnline: localInfo.cliOnline,
         replicaAvailable: false,
+        readOnly: false,
       });
     }
 
-    if (!this.config || !this.state) return entries;
+    if (!this.config || !this.state) return routes;
 
     for (const dev of this.state.devices.values()) {
       if (!dev.active || dev.deviceId === localDeviceId || dev.deviceClass === 'center') continue;
       const isOwn = dev.accountId === this.config.accountId;
+      let activeGrants: MeshGrant[] = [];
       if (!isOwn) {
-        const grants = listAuthorizedGrantsForAccount({
+        activeGrants = listAuthorizedGrantsForAccount({
           state: this.state,
           hostDeviceId: dev.deviceId,
           granteeAccountId: this.config.accountId,
           nowWallMs: this.getClock().wallMs,
         });
-        if (grants.length === 0) continue;
+        if (activeGrants.length === 0) continue;
       }
       try {
         const remote = await this.listRemoteWorkspaces(dev.deviceId);
+        const canWrite = isOwn || activeGrants.some((g) => g.capabilities.execute || g.capabilities.propose);
         for (const ws of remote.workspaces) {
-          entries.push({
-            id: `${dev.deviceId.slice(0, 8)}:${ws.workspaceId}`,
+          routes.push({
+            logicalId: encodeLogicalMeshWorkspaceId(dev.deviceId, ws.workspaceId),
+            realWorkspaceId: ws.workspaceId,
+            hostDeviceId: dev.deviceId,
+            hostDeviceName: isOwn ? dev.deviceName : 'Teammate Host',
+            machineId: remote.machineId ?? this.hostMachineIdCache.get(dev.deviceId) ?? null,
             name: isOwn ? `${ws.name} (${dev.deviceName})` : `${ws.name} (Shared)`,
             slug: ws.slug,
             role: isOwn ? 'owner' : 'shared',
             originKind: isOwn ? 'own-remote' : 'shared-with-me',
-            hostDeviceId: dev.deviceId,
-            hostDeviceName: isOwn ? dev.deviceName : 'Teammate Host',
             cliOnline: remote.cliOnline,
             replicaAvailable: false,
+            readOnly: !canWrite,
           });
         }
       } catch {
-        // Peer offline: encrypted replicas (if enabled) can still be queried separately
+        // Peer offline: surface read-only offline workspaces if K_session encrypted replicas exist
+        const replicas = await this.readOfflineReplicasForDevice(dev.deviceId).catch(() => []);
+        const seenWs = new Set<string>();
+        for (const rep of replicas) {
+          if (seenWs.has(rep.workspaceId)) continue;
+          seenWs.add(rep.workspaceId);
+          routes.push({
+            logicalId: encodeLogicalMeshWorkspaceId(dev.deviceId, rep.workspaceId),
+            realWorkspaceId: rep.workspaceId,
+            hostDeviceId: dev.deviceId,
+            hostDeviceName: isOwn ? dev.deviceName : 'Teammate Host',
+            machineId: this.hostMachineIdCache.get(dev.deviceId) ?? null,
+            name: isOwn
+              ? `${rep.workspaceDisplayName} (${dev.deviceName} · Offline)`
+              : `${rep.workspaceDisplayName} (Shared · Offline)`,
+            slug: rep.workspaceId,
+            role: isOwn ? 'owner' : 'shared',
+            originKind: isOwn ? 'own-remote' : 'shared-with-me',
+            cliOnline: false,
+            replicaAvailable: true,
+            readOnly: true,
+          });
+        }
       }
     }
-    return entries;
+    return routes;
+  }
+
+  async listUnifiedWorkspaces(): Promise<LoopbackWorkspaceEntry[]> {
+    const routes = await this.getUnifiedWorkspaceRoutes();
+    return routes.map((r) => ({
+      id: r.logicalId,
+      name: r.name,
+      slug: r.slug,
+      role: r.role,
+      originKind: r.originKind,
+      hostDeviceId: r.hostDeviceId,
+      hostDeviceName: r.hostDeviceName,
+      cliOnline: r.cliOnline,
+      replicaAvailable: r.replicaAvailable,
+    }));
+  }
+
+  // --- LodyNest Web Management (Default-Closed, Password + WebAuthn Passkey + HTTPS) ---
+
+  getWebAdminSnapshot(): MeshWebAdminSnapshot & {
+    urls: string[];
+    bootstrapUrl: string | null;
+    listenPort: number | null;
+    caFingerprint: string | null;
+  } {
+    const snap = this.webAuth.getAdminSnapshot();
+    const urls = snap.enabled ? this.getReachableWebUrls() : [];
+    return {
+      ...snap,
+      urls,
+      bootstrapUrl: urls[0] ? `${urls[0]}/bootstrap` : null,
+      listenPort: this.centerServer?.listeningPort ?? this.config?.listenPort ?? null,
+      caFingerprint: this.centerServer?.rootCaFingerprint?.base32 ?? this.config?.centerCaPin ?? null,
+    };
+  }
+
+  async enableWeb(input?: {
+    password?: string;
+    passkeyOnly?: boolean;
+    rpId?: string;
+    rpName?: string;
+  }): Promise<{
+    web: ReturnType<LodyNestMeshNode['getWebAdminSnapshot']>;
+    enrollUrl?: string;
+    enrollTokenExpiresAt?: number;
+  }> {
+    const res = this.webAuth.enableWeb(input);
+    // Ensure this node listens on port 8787 (if initialized as an outbound-only peer, turn on inbound HTTPS)
+    if (this.config && !this.config.listenInbound) {
+      this.saveConfig({ ...this.config, listenInbound: true });
+      if (this.running && !this.centerServer) {
+        const prevHost = this.activeListenHost;
+        await this.stop();
+        await this.start({ listenHost: prevHost });
+      }
+    } else if (this.centerServer) {
+      try {
+        this.centerServer.reloadTlsContext();
+      } catch {
+        // Ignore if cert unchanged
+      }
+    }
+    const web = this.getWebAdminSnapshot();
+    let enrollUrl: string | undefined;
+    if (res.enrollToken) {
+      const base = web.urls[0] ?? `https://127.0.0.1:${this.centerServer?.listeningPort ?? MESH_DEFAULT_PORT}`;
+      enrollUrl = `${base}/#enroll=${encodeURIComponent(res.enrollToken.token)}`;
+    }
+    return {
+      web,
+      ...(enrollUrl ? { enrollUrl, enrollTokenExpiresAt: res.enrollToken?.expiresAt } : {}),
+    };
+  }
+
+  disableWeb(): ReturnType<LodyNestMeshNode['getWebAdminSnapshot']> {
+    this.webAuth.disableWeb();
+    return this.getWebAdminSnapshot();
+  }
+
+  setWebPassword(password: string): ReturnType<LodyNestMeshNode['getWebAdminSnapshot']> {
+    this.webAuth.setPassword(password);
+    return this.getWebAdminSnapshot();
+  }
+
+  setWebAuthMode(
+    mode: WebAuthMode,
+    options?: { newPassword?: string }
+  ): ReturnType<LodyNestMeshNode['getWebAdminSnapshot']> {
+    this.webAuth.setAuthMode(mode, options);
+    return this.getWebAdminSnapshot();
+  }
+
+  setWebPasskeyRpConfig(input: {
+    rpId?: string | null;
+    rpName?: string | null;
+  }): ReturnType<LodyNestMeshNode['getWebAdminSnapshot']> {
+    this.webAuth.setPasskeyRpConfig(input);
+    return this.getWebAdminSnapshot();
+  }
+
+  createWebPasskeyEnrollLink(input?: {
+    rpId?: string | null;
+    label?: string | null;
+    activatePasskeyOnly?: boolean;
+    ttlMs?: number;
+  }): {
+    enrollUrl: string;
+    token: string;
+    expiresAt: number;
+    rpId: string | null;
+  } {
+    const created = this.webAuth.createEnrollToken({
+      purpose: input?.activatePasskeyOnly ? 'initial_passkey' : 'add_passkey',
+      rpId: input?.rpId,
+      label: input?.label,
+      activatePasskeyOnly: input?.activatePasskeyOnly,
+      ttlMs: input?.ttlMs,
+    });
+    const urls = this.getReachableWebUrls();
+    const port = this.centerServer?.listeningPort ?? this.config?.listenPort ?? MESH_DEFAULT_PORT;
+    const base = created.rpId
+      ? port === 443
+        ? `https://${created.rpId}`
+        : `https://${created.rpId}:${port}`
+      : urls[0] ?? `https://127.0.0.1:${port}`;
+    return {
+      enrollUrl: `${base}/#enroll=${encodeURIComponent(created.token)}`,
+      token: created.token,
+      expiresAt: created.expiresAt,
+      rpId: created.rpId,
+    };
+  }
+
+  revokeWebPasskey(credentialId: string): ReturnType<LodyNestMeshNode['getWebAdminSnapshot']> {
+    this.webAuth.revokePasskey(credentialId);
+    return this.getWebAdminSnapshot();
+  }
+
+  revokeWebSession(sessionId: string): ReturnType<LodyNestMeshNode['getWebAdminSnapshot']> {
+    this.webAuth.revokeSession(sessionId);
+    return this.getWebAdminSnapshot();
+  }
+
+  revokeAllWebSessions(): { revokedCount: number; web: ReturnType<LodyNestMeshNode['getWebAdminSnapshot']> } {
+    const revokedCount = this.webAuth.revokeAllSessions();
+    return { revokedCount, web: this.getWebAdminSnapshot() };
+  }
+
+  setWebCustomTlsCert(input: {
+    certPath: string | null;
+    keyPath: string | null;
+  }): ReturnType<LodyNestMeshNode['getWebAdminSnapshot']> {
+    if (input.certPath && !fs.existsSync(input.certPath)) {
+      throw new Error(`Custom TLS certificate file not found: ${input.certPath}`);
+    }
+    if (input.keyPath && !fs.existsSync(input.keyPath)) {
+      throw new Error(`Custom TLS private key file not found: ${input.keyPath}`);
+    }
+    this.webAuth.setCustomTlsCert(input);
+    return this.getWebAdminSnapshot();
+  }
+
+  resetWebAuth(options?: {
+    newPassword?: string;
+    keepEnabled?: boolean;
+  }): ReturnType<LodyNestMeshNode['getWebAdminSnapshot']> {
+    this.webAuth.resetWebAuth(options);
+    return this.getWebAdminSnapshot();
   }
 
   // --- Resource-Level `K_session` Encrypted Replicas ---
