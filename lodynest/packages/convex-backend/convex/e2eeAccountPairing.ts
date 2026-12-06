@@ -164,7 +164,7 @@ export const publish = mutation({
         credential: v.string(),
         cliToken: v.optional(v.string()),
         genesisHash: v.string(),
-        invitationHex: v.string(),
+        invitationHex: v.optional(v.string()),
         admissionRecordHex: v.optional(v.string()),
         delivery: v.optional(v.object({ id: v.string(), frameHex: v.string() })),
       })
@@ -199,7 +199,7 @@ export const publish = mutation({
       invitations: args.invitations.map((inv) => ({
         workspaceId: inv.workspaceId,
         genesisHash: inv.genesisHash,
-        invitationHex: inv.invitationHex.toLowerCase(),
+        ...(inv.invitationHex ? { invitationHex: inv.invitationHex.toLowerCase() } : {}),
         ...(inv.admissionRecordHex
           ? { admissionRecordHex: inv.admissionRecordHex.toLowerCase() }
           : {}),

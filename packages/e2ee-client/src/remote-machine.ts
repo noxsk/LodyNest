@@ -11,7 +11,6 @@ import {
   prepareLedgerCommand,
   signLedgerRecord,
   type DeviceKeySigner,
-  type DeviceSigner,
   deviceByTransportKey,
   deviceIdHex,
   deviceIdOf,
@@ -90,7 +89,7 @@ export function makeRemoteMachinePairing(
     genesisRecordHex: string;
     credential: string;
     /** Ed25519 transport key that finds this device in the verified state. */
-    signer: DeviceSigner;
+    signer: { readonly publicKey: Bytes.SigningPublicKey };
     /** Signs the command (P-384 device key) and the admission record (composite). */
     ledgerSigner: DeviceKeySigner;
     current(): Effect.Effect<LedgerView, unknown>;
@@ -369,13 +368,11 @@ export function makeRemoteMachinePairing(
         const checked = yield* check(row);
         if (!checked.admitted) return yield* Effect.fail(fail('append_unconfirmed'));
         if (row.request) {
-          const records = yield* input.records(checked.view);
           if (
             !Result.getOrElse(
               hasVerifiedRecordHash(checked.view, hashRecordBytes(fromHex(row.request.recordHex))),
               () => false
-            ) ||
-            !records.some((record) => toHex(record) === row.request!.recordHex)
+            )
           )
             return yield* Effect.fail(fail('local-evidence-conflict'));
         }
@@ -402,23 +399,17 @@ export function makeRemoteMachinePairing(
         const row = yield* required(session);
         if (row.request && !result.noAdmissionReserved) {
           const { view } = yield* access();
-          const signed = yield* Effect.fromResult(decodeRecord(fromHex(row.request.recordHex)));
+          const signedBytes = fromHex(row.request.recordHex);
+          const signed = yield* Effect.fromResult(decodeRecord(signedBytes));
           if (signed.body.type !== 'ordinary') return yield* Effect.fail(fail());
           const parent = signed.body.previousHash;
-          const originals = yield* input.records(view);
-          const settled = originals.some((record) => {
-            if (
-              !Result.getOrElse(hasVerifiedRecordHash(view, hashRecordBytes(record)), () => false)
-            )
-              return false;
-            const parsed = decodeRecord(record);
-            return (
-              toHex(record) === row.request!.recordHex ||
-              (Result.isSuccess(parsed) &&
-                parsed.success.body.type === 'ordinary' &&
-                parsed.success.body.previousHash.equals(parent))
-            );
-          });
+          const settled =
+            Result.getOrElse(
+              hasVerifiedRecordHash(view, hashRecordBytes(signedBytes)),
+              () => false
+            ) ||
+            (Result.getOrElse(hasVerifiedRecordHash(view, parent), () => false) &&
+              !view.head.equals(parent));
           if (!settled) return yield* Effect.fail(fail());
         }
         yield* input.store.save(row, { ...row, retired: true });

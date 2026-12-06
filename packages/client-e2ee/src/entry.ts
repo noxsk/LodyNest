@@ -22,7 +22,11 @@ import type {
   E2eeWorkspaceHistoryRequest,
   E2eeWorkspaceHistoryPage,
 } from '@lody/cloud-api';
-import type { ClientCustodyBinding } from '@lody/e2ee-core/services';
+import {
+  LedgerLogError,
+  type ClientCustodyBinding,
+  type LedgerJoinSource,
+} from '@lody/e2ee-core/services';
 import {
   makeAccountPairing,
   type AccountPairingRelay,
@@ -100,6 +104,12 @@ export interface PersonalEntryOptions {
       readonly historyBatch?: (
         items: E2eeWorkspaceHistoryRequest[]
       ) => Promise<E2eeWorkspaceBatchReply<E2eeWorkspaceHistoryPage>>;
+      readonly joinSource?: (
+        accountId: string,
+        workspaceId: string,
+        genesis: Bytes.GenesisHash,
+        credential?: string
+      ) => LedgerJoinSource['Service'];
     };
     /** Observes the background key delivery the shared approver starts after each
      * committed admission; it retries on its own bounded schedule until mailbox
@@ -222,7 +232,9 @@ export function personalEntry(options: PersonalEntryOptions) {
   const retire = (entry: RecordEntry): Promise<void> => {
     entry.retired = true;
     for (const publish of accountWaiters) publish();
-    return (entry.close ??= (async () => {
+    if (entry.close) return entry.close;
+    let closing: Promise<void> | undefined;
+    closing = (async () => {
       await entry.ready.catch(() => {});
       const result = await executeExit(Scope.close(entry.scope, Exit.void));
       if (Exit.isSuccess(result)) {
@@ -249,12 +261,17 @@ export function personalEntry(options: PersonalEntryOptions) {
         void entry.recovery.catch((error) => {
           entry.failure = error;
         });
+      } else if (entry.close === closing) {
+        entry.close = undefined;
       }
       unwrap(result);
     })().catch((error) => {
       if (entry.failure === undefined) entry.failure = error;
+      if (!entry.recovery && entry.close === closing) entry.close = undefined;
       throw error;
-    }));
+    });
+    entry.close = closing;
+    return closing;
   };
   const createRuntime: E2eeRuntimeFactory = ({ session }) => {
     const existingFacade = facades.get(session);
@@ -614,6 +631,12 @@ export function personalEntry(options: PersonalEntryOptions) {
         deviceId: approval.deviceId,
         sign: (row) => guarded(() => approval.sign(row)),
         settle: (record, refresh) => guarded(() => approval.settle(record, refresh)),
+        ...(approval.original
+          ? {
+              original: (row: { possessionEvidence: Uint8Array }) =>
+                guarded(() => approval.original!(row)),
+            }
+          : {}),
         ...(approval.checkpoint ? { checkpoint: () => guarded(() => approval.checkpoint!()) } : {}),
         ...(approval.ingest
           ? {
@@ -626,7 +649,6 @@ export function personalEntry(options: PersonalEntryOptions) {
                 guarded(() => approval.prepareDelivery!(recipient)),
             }
           : {}),
-        invitation: (record) => guarded(() => approval.invitation(record)),
         access: () => guarded(() => approval.access()),
         refresh: () =>
           guarded(async () => {
@@ -903,7 +925,7 @@ export function personalEntry(options: PersonalEntryOptions) {
         if (entry.retired) throw fail('closed');
         return value;
       },
-      claimMemberJoin: async (id, requestId) => {
+      claimMemberJoin: async (id, requestId, recoveryAnchor) => {
         const currentAccount = identity();
         const held = admittedJoins.get(id);
         if (
@@ -931,7 +953,7 @@ export function personalEntry(options: PersonalEntryOptions) {
         }
         if (held) await releaseAdmittedJoin(id);
         const { runtime, accountId, entry } = await get(id);
-        const value = await runtime.claimMemberJoin!(id, requestId);
+        const value = await runtime.claimMemberJoin!(id, requestId, recoveryAnchor);
         check(accountId);
         if (entry.retired) throw fail('closed');
         if (value.state === 'rejected' || value.state === 'cancelled') {
@@ -1093,6 +1115,12 @@ export function personalEntry(options: PersonalEntryOptions) {
                   accountApproval: {
                     sign: (row) => promise(() => approval.sign(row)),
                     settle: (bytes, refresh) => promise(() => approval.settle(bytes, refresh)),
+                    ...(approval.original
+                      ? {
+                          original: (row: { possessionEvidence: Uint8Array }) =>
+                            promise(() => approval.original!(row)),
+                        }
+                      : {}),
                     ...(approval.checkpoint
                       ? { checkpoint: () => promise(() => approval.checkpoint!()) }
                       : {}),
@@ -1108,7 +1136,6 @@ export function personalEntry(options: PersonalEntryOptions) {
                             promise(() => approval.prepareDelivery!(recipient)),
                         }
                       : {}),
-                    invitation: (bytes) => promise(() => approval.invitation(bytes)),
                     access: () => promise(() => approval.access()),
                   },
                   refresh: () => promise(() => approval.refresh()),
@@ -1137,15 +1164,104 @@ export function personalEntry(options: PersonalEntryOptions) {
           ...(configured.onKeyDelivery ? { onKeyDelivery: configured.onKeyDelivery } : {}),
           ...(configured.keyDeliveryRetry ? { keyDeliveryRetry: configured.keyDeliveryRetry } : {}),
         });
+        const localRequesterCredential = (workspaceId: string) =>
+          Effect.gen(function* () {
+            const pin = yield* options.pins.read(owner, workspaceId);
+            if (
+              !pin ||
+              (pin.phase !== 'ready' && pin.phase !== 'pending' && pin.phase !== 'cancelled')
+            )
+              return undefined;
+            const opened = yield* Effect.tryPromise({
+              try: () => get(workspaceId),
+              catch: (error) => (error instanceof PersonalHostError ? error : fail('storage')),
+            }).pipe(
+              Effect.catch((error) =>
+                pin.phase !== 'ready' &&
+                (error.code === 'identity-lost' || error.code === 'corrupt')
+                  ? Effect.succeed(undefined)
+                  : Effect.fail(error)
+              )
+            );
+            if (!opened) return undefined;
+            const requester = personalRuntimeAccountRequester(opened.runtime);
+            if (!requester?.deviceCredential) return undefined;
+            return (
+              (yield* requester.deviceCredential().pipe(
+                Effect.catch((error) => {
+                  const code =
+                    error && typeof error === 'object' && 'code' in error
+                      ? (error as { code: unknown }).code
+                      : null;
+                  return pin.phase !== 'ready' && (code === 'identity-lost' || code === 'corrupt')
+                    ? Effect.succeed(null)
+                    : Effect.fail(error);
+                })
+              )) ?? undefined
+            );
+          });
         const portableRequester = configured.requester
           ? makePortableAccountPairingRequester({
               accountId: owner,
               workspaces: () => requesterHints,
-              history: (request) => bounded(() => configured.requester!.history(request)),
+              history: (request, opts) =>
+                Effect.flatMap(
+                  request.credential
+                    ? Effect.succeed(request.credential)
+                    : opts?.useDeviceCredential === false
+                      ? Effect.succeed(undefined)
+                      : localRequesterCredential(request.workspaceId),
+                  (credential) =>
+                    bounded(() =>
+                      configured.requester!.history(
+                        credential ? { ...request, credential } : request
+                      )
+                    )
+                ),
               ...(configured.requester.historyBatch
                 ? {
                     historyBatch: (items: E2eeWorkspaceHistoryRequest[]) =>
                       bounded(() => configured.requester!.historyBatch!(items)),
+                  }
+                : {}),
+              ...(configured.requester.joinSource
+                ? {
+                    joinSource: (workspaceId: string, genesis: Bytes.GenesisHash, opts) => {
+                      if (opts?.useDeviceCredential === false) {
+                        return configured.requester!.joinSource!(
+                          owner,
+                          workspaceId,
+                          genesis,
+                          undefined
+                        );
+                      }
+                      const resolveCredential = () =>
+                        localRequesterCredential(workspaceId).pipe(
+                          Effect.mapError((cause) =>
+                            cause instanceof LedgerLogError ? cause : new LedgerLogError({ cause })
+                          )
+                        );
+                      return {
+                        readRecords: (fromIndex, limit) =>
+                          Effect.flatMap(resolveCredential(), (credential) =>
+                            configured.requester!.joinSource!(
+                              owner,
+                              workspaceId,
+                              genesis,
+                              credential
+                            ).readRecords(fromIndex, limit)
+                          ),
+                        readSnapshot: (stateDigest, budget) =>
+                          Effect.flatMap(resolveCredential(), (credential) =>
+                            configured.requester!.joinSource!(
+                              owner,
+                              workspaceId,
+                              genesis,
+                              credential
+                            ).readSnapshot(stateDigest, budget)
+                          ),
+                      } satisfies LedgerJoinSource['Service'];
+                    },
                   }
                 : {}),
               host: (workspaceId, suppliedHint) =>
@@ -1187,20 +1303,27 @@ export function personalEntry(options: PersonalEntryOptions) {
                     const opened = await target(input);
                     await execute(action(opened.requester));
                     check(owner);
-                    await execute(options.pins.finish(owner, opened.entry.offer, 'ready'));
                   };
                   return {
                     workspaceId,
                     genesisHash: hint.genesisHash,
+                    deviceCredential: () =>
+                      Effect.map(localRequesterCredential(workspaceId), (cred) => cred ?? null),
                     pendingPersonalJoin: () => Effect.succeed(null),
                     prepareAccountIdentity: (pin) =>
                       call(async () =>
                         execute((await target(pin)).requester.prepareAccountIdentity(pin))
                       ),
                     acceptAccountHistory: (input) =>
-                      call(() => accept(input, (host) => host.acceptAccountHistory!(input))),
-                    acceptAccountInvitation: (input) =>
-                      call(() => accept(input, (host) => host.acceptAccountInvitation(input))),
+                      call(() => accept(input, (host) => host.acceptAccountHistory(input))),
+                    acceptAccountCheckpoint: (input) =>
+                      call(() =>
+                        accept(input, (host) =>
+                          host.acceptAccountCheckpoint
+                            ? host.acceptAccountCheckpoint(input)
+                            : Effect.fail(fail('unsupported'))
+                        )
+                      ),
                     activate: (preview) =>
                       call(async () => {
                         const opened = await target();
@@ -1209,6 +1332,8 @@ export function personalEntry(options: PersonalEntryOptions) {
                           if (opened.runtime.activateAccountPairing)
                             await opened.runtime.activateAccountPairing(workspaceId, preview);
                           else await opened.runtime.refresh(workspaceId, { keyMode: 'receive' });
+                          check(owner);
+                          await execute(options.pins.finish(owner, opened.entry.offer, 'ready'));
                         } finally {
                           await opened.runtime.close(workspaceId, owner, state.readerOwner);
                         }
@@ -1257,7 +1382,12 @@ export function personalEntry(options: PersonalEntryOptions) {
             ? Effect.fnUntraced(function* (hints, filter) {
                 // A retained request already fixes the workspace/genesis set. Its
                 // verified identity prefixes belong to this account's live workflow.
-                if (!filter?.geneses || requesterHints.length === 0)
+                const missingGenesis =
+                  filter?.geneses !== undefined &&
+                  [...filter.geneses].some(
+                    (g) => !requesterHints.some((row) => row.genesisHash.toLowerCase() === g)
+                  );
+                if (!filter?.geneses || requesterHints.length === 0 || missingGenesis)
                   requesterHints = yield* readRequesterHints();
                 return yield* portableRequester(hints, filter);
               })

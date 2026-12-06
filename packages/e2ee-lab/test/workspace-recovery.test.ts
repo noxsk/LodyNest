@@ -32,6 +32,7 @@ import { generateDevice } from '../src/platform/device';
 import { labSyntheticProtector } from '../src/platform/synthetic-protection';
 const ok = Result.getOrThrow;
 const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex');
+
 it('uses the public facade to set up/test a real R via HTTP, then restores into independent C after closing the old owner', async () => {
   const root = mkdtempSync(join(tmpdir(), 'lab-workspace-vault-'));
   try {

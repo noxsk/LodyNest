@@ -81,7 +81,7 @@ it does not release resources merely because five seconds passed.
 | `./content-session`, `src/platform/flock-session.ts`                     | Loro/Flock adapters sharing one document lifecycle and atomic native-state/cursor storage                                                         |
 | `./host`, `./http-identity`                                              | Synthetic challenge/bearer HTTP, signed genesis discovery, joins, mailbox and bounded control/content transport                                   |
 | `./driver`, `./actions`, `./scenarios`                                   | Native Effect permits, finite actions, real process crashes and measured evidence                                                                 |
-| `./snapshot-cache`, `./reference-model`, `./replay`                      | Reverified ledger snapshot bytes, independent predictions and inert-material comparison                                                           |
+| `./reference-model`, `./replay`                                          | Independent predictions and inert-material comparison                                                                                             |
 
 The receiver owns one protected installed-key store. The distributor and full
 session borrow its `installedEpochKeys`; they do not reopen duplicate owners.
@@ -206,6 +206,20 @@ metadata cannot choose authority. Reopening requires the same explicit origin an
 an independent expected endpoint. Read startup avoids the old control prefix;
 P09 writes still require full-history verification. Production trust acquisition,
 production snapshot qualification acquisition and snapshot-only P09 writes remain incomplete.
+
+## Checkpoint snapshots and joins
+
+The control gateway builds `buildSnapshotArchive(view)` for each tag 13 checkpoint and
+stores its manifest and chunks in its own `snapshotPath` SQLite, keyed by
+`(genesis, stateDigest)`, before the CAS; a failed build or store refuses the append.
+The host serves the cloud-api snapshot routes with the Lab bearer credential (the Lab
+has no separate account session) and `workspaceId` = genesis hex. A route serves a row
+only when the committed checkpoint carries its digest; recovery devices are refused,
+and a revoked bound device reads only checkpoints strictly before its invalidating record.
+The Lab has no position-paged `history`; `labJoinSource` adapts its Durable Streams
+control read and the snapshot routes to `LedgerJoinSource`, deriving each `nextOffset`
+from Riverrun byte offsets that the feed then verifies. `makeLabLedgerClient({ join })`
+opens a `LedgerFeed` from a `joinFromAnchor` checkpoint origin.
 
 ## Current content snapshots and atomic removal consumers
 

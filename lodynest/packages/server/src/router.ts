@@ -41,6 +41,7 @@ const CONVEX_HTTP_PREFIXES = [
   '/api/bug-reports/',
   '/api/github/',
   '/api/ios-simulator/',
+  '/e2ee/workspaces/',
 ] as const;
 
 const BLOB_EDGE_PREFIXES = [

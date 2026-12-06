@@ -13,7 +13,7 @@ const commit = getGitCommitShort(lodyRoot);
 const cloudApiPath = path.join(lodyRoot, 'packages/cloud-api/src/index.ts');
 const convexDir = path.join(LODYNEST_ROOT, 'packages/convex-backend/convex');
 
-const REQUIRED_M1_NAMESPACES = null; // All upstream CloudApi namespaces are strictly required (31/31, 186/186)
+const REQUIRED_M1_NAMESPACES = null; // All upstream CloudApi namespaces are strictly required (32/32, 187/187)
 
 /**
  * Extracts `{ [namespace]: Map<fnName, 'query' | 'mutation' | 'action'> }`
