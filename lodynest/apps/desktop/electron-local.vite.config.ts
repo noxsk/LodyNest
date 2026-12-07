@@ -35,6 +35,7 @@ import { preservePdfWorkerExports } from '../../../packages/components/vite-pdf-
 import { transformUpstreamDesktopSettingsModal } from '../web/src/selfhost-settings-tabs-policy.ts';
 import { transformUpstreamAddLocalProjectDialog } from '../web/src/selfhost-native-folder-picker-policy.ts';
 import { transformUpstreamTodayCompanion } from './src/local-today-companion-policy.ts';
+import { transformUpstreamCliService } from './src/local-file-preview-policy.ts';
 
 const desktopDir = path.dirname(fileURLToPath(import.meta.url));
 const lodyNestRoot = resolve(desktopDir, '../..');
@@ -95,12 +96,16 @@ function lodynestLocalMainFusionPlugin(): Plugin {
   const upstreamBootstrap = resolve(electronDir, 'src/main/desktop-bootstrap.ts');
   const upstreamMenu = resolve(electronDir, 'src/main/menu.ts');
   const upstreamSystemProxy = resolve(electronDir, 'src/main/services/system-proxy-env.ts');
+  const upstreamLocalFilePreview = resolve(electronDir, 'src/main/services/local-file-preview.ts');
+  const upstreamCliService = resolve(electronDir, 'src/main/services/cli-service.ts');
   const upstreamHostLease = resolve(lodyRoot, 'packages/shared/src/node/local-cli-host-lease.ts');
   const upstreamResourcesIcon = resolve(electronDir, 'resources/icon.png');
   const upstreamMacPaddedIcon = resolve(electronDir, 'build/icon-mac.padded.png');
   const shimBootstrap = resolve(desktopDir, 'src/local-bootstrap-shim.ts');
   const shimMenu = resolve(desktopDir, 'src/local-menu-wrapper.ts');
   const shimSystemProxy = resolve(desktopDir, 'src/local-system-proxy-shim.ts');
+  const shimLocalFilePreview = resolve(desktopDir, 'src/local-file-preview-shim.ts');
+  const localFilePreviewPolicy = resolve(desktopDir, 'src/local-file-preview-policy.ts');
   const shimHostLease = resolve(desktopDir, 'src/local-host-lease-shim.ts');
   const lodynestIcon = resolve(lodyNestRoot, 'assets/icons/icon.png');
   const lodynestMacPaddedIcon = resolve(lodyNestRoot, 'assets/icons/icon-mac.padded.png');
@@ -121,6 +126,7 @@ function lodynestLocalMainFusionPlugin(): Plugin {
         cleanImporter === shimBootstrap ||
         cleanImporter === shimMenu ||
         cleanImporter === shimSystemProxy ||
+        cleanImporter === shimLocalFilePreview ||
         cleanImporter === shimHostLease
       ) {
         return null;
@@ -145,12 +151,23 @@ function lodynestLocalMainFusionPlugin(): Plugin {
       if (cleanId === upstreamBootstrap) return shimBootstrap;
       if (cleanId === upstreamMenu) return shimMenu;
       if (cleanId === upstreamSystemProxy) return shimSystemProxy;
+      if (cleanId === upstreamLocalFilePreview) return shimLocalFilePreview;
       if (cleanId === upstreamHostLease) return shimHostLease;
       if (cleanId === upstreamResourcesIcon && fs.existsSync(lodynestIcon)) {
         return `${lodynestIcon}${query}`;
       }
       if (cleanId === upstreamMacPaddedIcon && fs.existsSync(lodynestMacPaddedIcon)) {
         return `${lodynestMacPaddedIcon}${query}`;
+      }
+      return null;
+    },
+    transform(code, id) {
+      const cleanId = path.resolve(id.split('?')[0]!);
+      if (cleanId === upstreamCliService) {
+        return {
+          code: transformUpstreamCliService(code, localFilePreviewPolicy),
+          map: null,
+        };
       }
       return null;
     },
