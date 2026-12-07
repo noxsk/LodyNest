@@ -64,6 +64,12 @@ import {
 } from '../../web/src/selfhost-native-folder-picker-policy.ts';
 import { transformUpstreamTodayCompanion } from '../src/local-today-companion-policy.ts';
 import {
+  parseValidMachineId,
+  readLocalFileMachineId,
+  readMachineIdFromDataDirSync,
+  transformUpstreamCliService,
+} from '../src/local-file-preview-policy.ts';
+import {
   collectSourceDocumentStyles,
   mirrorTodayCompanionDocumentStyles,
   readStyleElementCss,
@@ -1391,4 +1397,155 @@ test('DesktopMeshManager lifecycle: default port 8787, personal pairing with LAN
     await manager.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('local-file-preview-policy resolves Local Mode machine-id fallback and preserves priority & fail-closed boundaries', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lodynest-file-preview-id-'));
+  const credentialsPath = path.join(tmpDir, 'credentials.json');
+  const machineIdPath = path.join(tmpDir, 'machine-id');
+
+  // Matches upstream `apps/electron/src/main/services/local-file-preview.ts:readFileMachineId`.
+  const upstreamReadCredentials = async (filePath: string): Promise<string | null> => {
+    try {
+      const raw = JSON.parse(await fs.promises.readFile(filePath, 'utf8')) as {
+        machine?: { machineId?: unknown };
+      };
+      const id = raw?.machine?.machineId;
+      return typeof id === 'string' && id.trim().length > 0 ? id.trim() : null;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw error;
+    }
+  };
+
+  try {
+    // 1. Neither credentials.json nor machine-id exists -> returns null (never authorizes missing identity)
+    assert.equal(
+      await readLocalFileMachineId(credentialsPath, upstreamReadCredentials, { env: {} }),
+      null
+    );
+    assert.equal(readMachineIdFromDataDirSync(credentialsPath, { env: {} }), null);
+
+    // 2. Local Mode: only `machine-id` exists (no `credentials.json`), including CRLF/whitespace
+    fs.writeFileSync(machineIdPath, '  11111111-2222-3333-4444-555555555555\r\n', 'utf8');
+    assert.equal(
+      await readLocalFileMachineId(credentialsPath, upstreamReadCredentials, { env: {} }),
+      '11111111-2222-3333-4444-555555555555'
+    );
+    assert.equal(
+      readMachineIdFromDataDirSync(credentialsPath, { env: {} }),
+      '11111111-2222-3333-4444-555555555555'
+    );
+
+    // 3. Invalid / corrupt machine-id contents are rejected (fail closed)
+    fs.writeFileSync(machineIdPath, '../escape/path\n', 'utf8');
+    assert.equal(
+      await readLocalFileMachineId(credentialsPath, upstreamReadCredentials, { env: {} }),
+      null
+    );
+    assert.equal(readMachineIdFromDataDirSync(credentialsPath, { env: {} }), null);
+    assert.equal(parseValidMachineId('a'.repeat(129)), null);
+    assert.equal(parseValidMachineId('   '), null);
+
+    // Restore valid machine-id
+    fs.writeFileSync(machineIdPath, 'local-machine-id-01\n', 'utf8');
+
+    // 4. Cloud Mode: credentials.json takes precedence over machine-id
+    fs.writeFileSync(
+      credentialsPath,
+      JSON.stringify({ machine: { machineId: '  cloud-machine-id-02  ' } }),
+      'utf8'
+    );
+    assert.equal(
+      await readLocalFileMachineId(credentialsPath, upstreamReadCredentials, { env: {} }),
+      'cloud-machine-id-02'
+    );
+    assert.equal(
+      readMachineIdFromDataDirSync(credentialsPath, { env: {} }),
+      'cloud-machine-id-02'
+    );
+
+    // 5. LODY_MACHINE_ID env override takes precedence over both files; invalid env is ignored
+    assert.equal(
+      await readLocalFileMachineId(credentialsPath, upstreamReadCredentials, {
+        env: { LODY_MACHINE_ID: ' env-machine-id-03 ' },
+      }),
+      'env-machine-id-03'
+    );
+    assert.equal(
+      readMachineIdFromDataDirSync(credentialsPath, {
+        env: { LODY_MACHINE_ID: ' env-machine-id-03 ' },
+      }),
+      'env-machine-id-03'
+    );
+    assert.equal(
+      await readLocalFileMachineId(credentialsPath, upstreamReadCredentials, {
+        env: { LODY_MACHINE_ID: 'invalid id with spaces' },
+      }),
+      'cloud-machine-id-02'
+    );
+
+    // 6. Credentials JSON missing machineId falls back to sibling machine-id
+    fs.writeFileSync(credentialsPath, JSON.stringify({ user: { id: 'u1' } }), 'utf8');
+    assert.equal(
+      await readLocalFileMachineId(credentialsPath, upstreamReadCredentials, { env: {} }),
+      'local-machine-id-01'
+    );
+    assert.equal(
+      readMachineIdFromDataDirSync(credentialsPath, { env: {} }),
+      'local-machine-id-01'
+    );
+
+    // 7. Corrupt credentials.json preserves upstream fail-closed throw in async preview lookup,
+    // while best-effort sync CLI fallback recovers from sibling machine-id.
+    fs.writeFileSync(credentialsPath, '{corrupt-json', 'utf8');
+    await assert.rejects(
+      () => readLocalFileMachineId(credentialsPath, upstreamReadCredentials, { env: {} }),
+      SyntaxError
+    );
+    assert.equal(
+      readMachineIdFromDataDirSync(credentialsPath, { env: {} }),
+      'local-machine-id-01'
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('local-file-preview-policy transforms real upstream cli-service.ts cleanly and fails loudly on anchor drift', () => {
+  const upstreamCliServicePath = path.resolve(
+    import.meta.dirname,
+    '../../../../apps/electron/src/main/services/cli-service.ts'
+  );
+  const upstreamSource = fs.readFileSync(upstreamCliServicePath, 'utf8');
+  const transformed = transformUpstreamCliService(
+    upstreamSource,
+    '/abs/local-file-preview-policy.ts'
+  );
+
+  assert.ok(
+    transformed.includes(
+      'import { readMachineIdFromDataDirSync } from "/abs/local-file-preview-policy.ts";\n'
+    )
+  );
+  assert.ok(transformed.includes('return readMachineIdFromDataDirSync(CLI_CREDENTIALS_PATH)'));
+
+  // Idempotent
+  assert.equal(
+    transformUpstreamCliService(transformed, '/abs/local-file-preview-policy.ts'),
+    transformed
+  );
+
+  // Windows CRLF checkout compatibility
+  const crlfSource = upstreamSource.replaceAll('\r\n', '\n').replaceAll('\n', '\r\n');
+  assert.equal(
+    transformUpstreamCliService(crlfSource, '/abs/local-file-preview-policy.ts'),
+    transformed
+  );
+
+  // Loud guardrail if upstream refactors the function
+  assert.throws(
+    () => transformUpstreamCliService('export class CliService {}', '/abs/x.ts'),
+    /cli-service\.ts/
+  );
 });
