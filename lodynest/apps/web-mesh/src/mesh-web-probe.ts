@@ -77,6 +77,22 @@ export const localProbeEffectAtom = atomEffect((_get, set) => {
   const applyState = (state: ElectronCliState, workspaceId?: string) => {
     if (cancelled) return;
     const machineId = getMachineIdFromCliState(state);
+    const runtimeWithExtras = state.runtime as
+      | (NonNullable<ElectronCliState['runtime']> & { homeDir?: string; cliVersion?: string; version?: string })
+      | null
+      | undefined;
+    const stateHomeDir =
+      typeof runtimeWithExtras?.homeDir === 'string'
+        ? runtimeWithExtras.homeDir
+        : typeof (state as ElectronCliState & { homeDir?: string }).homeDir === 'string'
+          ? (state as ElectronCliState & { homeDir?: string }).homeDir
+          : undefined;
+    const cliVersion =
+      typeof runtimeWithExtras?.cliVersion === 'string'
+        ? runtimeWithExtras.cliVersion
+        : typeof runtimeWithExtras?.version === 'string'
+          ? runtimeWithExtras.version
+          : undefined;
     if (!state.localAgentEnabled) set(lastKnownLocalMachineIdAtom, null);
     else if (machineId) set(lastKnownLocalMachineIdAtom, machineId);
     set(localAgentEnabledAtom, state.localAgentEnabled);
@@ -87,6 +103,9 @@ export const localProbeEffectAtom = atomEffect((_get, set) => {
             ok: true,
             machineId,
             ...(workspaceId ? { workspaceId } : {}),
+            ...(typeof runtimeWithExtras?.pid === 'number' ? { pid: runtimeWithExtras.pid } : {}),
+            ...(cliVersion ? { cliVersion } : {}),
+            ...(stateHomeDir ? { homeDir: stateHomeDir } : {}),
           }
         : null
     );
@@ -97,15 +116,26 @@ export const localProbeEffectAtom = atomEffect((_get, set) => {
   const fetchForRoute = (route: WebMeshWorkspaceRoute | null) => {
     const workspaceId = route?.logicalId;
     if (route && route.machineId && route.cliOnline) {
+      const now = Date.now();
       applyState(
         {
           phase: 'running',
+          desiredState: 'running',
           startupStage: 'ready',
+          connectivity: 'online',
           localAgentEnabled: true,
+          updatedAtMs: now,
+          preventSleepEnabled: false,
           runtime: {
+            schemaVersion: 1,
+            phase: 'running',
+            startupStage: 'ready',
+            connectivity: 'online',
             machineId: route.machineId,
-            version: 'lodynest-mesh',
+            cliVersion: 'lodynest-mesh',
             pid: 0,
+            updatedAtMs: now,
+            issues: [],
           },
         } as ElectronCliState,
         workspaceId

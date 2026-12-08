@@ -143,7 +143,10 @@ function createCliMeshNode(flags: Record<string, string | boolean>): {
 } {
   const dataDir = resolveDefaultMeshDataDir(getStringFlag(flags, 'data-dir'));
   const localPaths = resolveLocalModePaths();
-  const adapter = new UpstreamLocalCliIpcAdapter({ localDataDir: localPaths.dataDir });
+  const localDataDir = process.env.LODY_DATA_DIR?.trim()
+    ? path.resolve(process.env.LODY_DATA_DIR.trim())
+    : localPaths.dataDir;
+  const adapter = new UpstreamLocalCliIpcAdapter({ localDataDir });
   const webDistDir = resolveDefaultWebMeshDistDir({
     explicitDir: getStringFlag(flags, 'web-dist'),
   });

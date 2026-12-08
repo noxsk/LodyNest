@@ -1785,3 +1785,470 @@ test('T10: Security audit regressions — cross-account RPC fail-closed + resour
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+// =============================================================================
+// TEST T11: Strict Real Upstream CLI Protocol Conformance
+// (`connectedWorkspaces`, `workspace-catalog.json`, NDJSON stream envelopes,
+// strict `.strict()` `/local-project-control` & `/automation-control`, slug dedup)
+// =============================================================================
+
+test('T11: Real upstream CLI protocol conformance — connectedWorkspaces, workspace-catalog fallback, NDJSON stream envelopes, strict project/automation RPCs, and headless remote data-plane readiness', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lodynest-web-t11-'));
+  const localDirA = path.join(tmpDir, 'cli-a-data');
+  const localDirB = path.join(tmpDir, 'cli-b-data');
+  fs.mkdirSync(localDirA, { recursive: true });
+  fs.mkdirSync(path.join(localDirB, 'run'), { recursive: true });
+
+  // Node A: CLI daemon NOT running, only workspace-catalog.json + machine-id exist
+  fs.writeFileSync(path.join(localDirA, 'machine-id'), 'mach-catalog-only-a\n');
+  fs.writeFileSync(
+    path.join(localDirA, 'workspace-catalog.json'),
+    JSON.stringify({
+      version: 1,
+      identity: { userId: 'local:catalog-user-a-001', name: 'Local' },
+      machine: { machineId: 'mach-catalog-only-a' },
+      workspaces: [
+        {
+          workspaceId: 'lw_real_a',
+          name: 'Local A',
+          slug: 'local',
+          role: 'owner',
+          state: 'active',
+          cachedAt: Date.now(),
+        },
+      ],
+      sessions: [],
+    })
+  );
+
+  // Node B: STRICT real upstream CLI simulator (NO legacy `workspaces` field on `/state`!)
+  const tokenB = crypto.randomBytes(16).toString('hex');
+  const sockBaseB = path.join(os.tmpdir(), `lody-strict-cli-${crypto.randomBytes(4).toString('hex')}`);
+  const probeSockB = `${sockBaseB}-probe.sock`;
+  const ctrlSockB = `${sockBaseB}-ctrl.sock`;
+  const dpSockB = `${sockBaseB}-dp.sock`;
+
+  const probeSrvB = http.createServer((req, res) => {
+    if (req.url === '/healthz') {
+      const body = JSON.stringify({
+        ok: true,
+        machineId: 'mach-strict-b',
+        pid: process.pid,
+        cliVersion: '0.25.0-upstream',
+        homeDir: '/Users/strict-b',
+      });
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) });
+      res.end(body);
+      return;
+    }
+    if (req.url === '/state') {
+      // Exact upstream `CliRuntimeState`: ONLY `connectedWorkspaces` (NO `workspaces`!)
+      const body = JSON.stringify({
+        schemaVersion: 1,
+        phase: 'running',
+        startupStage: 'ready',
+        connectivity: 'online',
+        machineId: 'mach-strict-b',
+        pid: process.pid,
+        updatedAtMs: Date.now(),
+        issues: [],
+        connectedWorkspaces: [
+          {
+            id: 'lw_real_b',
+            name: 'Local B',
+            slug: null,
+            role: 'owner',
+            backendConnection: 'disconnected',
+          },
+        ],
+      });
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) });
+      res.end(body);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const ctrlSrvB = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (c: Buffer) => chunks.push(c));
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as Record<string, unknown>;
+      if (body.machineId !== 'mach-strict-b') {
+        const errBody = JSON.stringify({ ok: false, error: 'machine_mismatch' });
+        res.writeHead(403, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(errBody) });
+        res.end(errBody);
+        return;
+      }
+
+      if (req.url === '/session-control') {
+        const accept = String(req.headers.accept ?? '');
+        if (!accept.includes('application/x-ndjson')) {
+          const errBody = JSON.stringify({ ok: false, error: 'missing_ndjson_accept' });
+          res.writeHead(400, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(errBody) });
+          res.end(errBody);
+          return;
+        }
+        if (body.sessionId === 'sess_truncated') {
+          // Simulate daemon crash mid-stream before emitting `{ kind: 'complete' }`
+          res.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8' });
+          res.end(
+            `${JSON.stringify({
+              kind: 'response',
+              response: { type: 'session/chat_ack', sessionId: 'sess_truncated', userTurnId: 't_trunc' },
+            })}\n`
+          );
+          return;
+        }
+        // Stream real upstream `{ kind: 'response', response }` + `{ kind: 'complete' }` with split UTF-8 bytes
+        res.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8' });
+        const frame1 = Buffer.from(
+          `${JSON.stringify({
+            kind: 'response',
+            response: {
+              type: 'session/chat_ack',
+              sessionId: body.sessionId,
+              userTurnId: body.userTurnId ?? 'turn_1',
+              note: '你好世界🚀',
+            },
+          })}\n`,
+          'utf8'
+        );
+        // Deliberately split a multi-byte UTF-8 sequence across two chunks
+        const splitAt = frame1.indexOf(Buffer.from('好', 'utf8')) + 1;
+        res.write(frame1.subarray(0, splitAt));
+        res.write(frame1.subarray(splitAt));
+        res.write(
+          `${JSON.stringify({
+            kind: 'response',
+            response: {
+              type: 'session/chat_response',
+              sessionId: body.sessionId,
+              success: true,
+            },
+          })}\n`
+        );
+        res.end(`${JSON.stringify({ kind: 'complete' })}\n`);
+        return;
+      }
+
+      if (req.url === '/automation-control') {
+        const cmd = (body.command ?? {}) as Record<string, unknown>;
+        if (cmd.type === 'list') {
+          if (typeof cmd.sessionId !== 'string' || !cmd.sessionId) {
+            const errBody = JSON.stringify({ ok: false, error: 'missing_command_session_id' });
+            res.writeHead(400, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(errBody) });
+            res.end(errBody);
+            return;
+          }
+          const resp = JSON.stringify({
+            ok: true,
+            result: [{ id: 'wait_1', sessionId: cmd.sessionId, state: 'waiting', nextCheckAt: Date.now() + 5000 }],
+          });
+          res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(resp) });
+          res.end(resp);
+          return;
+        }
+        if (cmd.type === 'cancel') {
+          // Upstream `automationCommandSchema` for `cancel` is `.strict()` and forbids `sessionId`
+          if ('sessionId' in cmd || typeof cmd.id !== 'string') {
+            const errBody = JSON.stringify({ ok: false, error: 'strict_cancel_schema_violation' });
+            res.writeHead(400, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(errBody) });
+            res.end(errBody);
+            return;
+          }
+          const resp = JSON.stringify({ ok: true, result: { cancelled: true } });
+          res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(resp) });
+          res.end(resp);
+          return;
+        }
+      }
+
+      if (req.url === '/local-project-control') {
+        if (body.type === 'local-project/git-state') {
+          const allowed = new Set(['type', 'machineId', 'workspaceId', 'localProjectId']);
+          if (Object.keys(body).some((k) => !allowed.has(k))) {
+            const errBody = JSON.stringify({ ok: false, type: body.type, error: 'strict_violation' });
+            res.writeHead(400, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(errBody) });
+            res.end(errBody);
+            return;
+          }
+          const resp = JSON.stringify({
+            ok: true,
+            type: 'local-project/git-state',
+            result: { isGitRepo: true, branch: 'main', dirty: false },
+          });
+          res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(resp) });
+          res.end(resp);
+          return;
+        }
+        if (body.type === 'local-project/list-roots') {
+          // Strictly forbids `workspaceId`
+          if ('workspaceId' in body) {
+            const errBody = JSON.stringify({ ok: false, type: body.type, error: 'workspaceId_forbidden' });
+            res.writeHead(400, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(errBody) });
+            res.end(errBody);
+            return;
+          }
+          const resp = JSON.stringify({
+            ok: true,
+            type: 'local-project/list-roots',
+            result: { roots: ['/Users/strict-b'] },
+          });
+          res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(resp) });
+          res.end(resp);
+          return;
+        }
+      }
+
+      res.writeHead(404);
+      res.end();
+    });
+  });
+
+  const dpSrvB = net.createServer((sock) => {
+    let authed = false;
+    let buf = '';
+    sock.on('data', (chunk) => {
+      buf += chunk.toString('utf8');
+      let idx: number;
+      while ((idx = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line) as Record<string, unknown>;
+        if (!authed) {
+          if (msg.type === 'authenticate' && msg.token === tokenB) {
+            authed = true;
+            sock.write(`${JSON.stringify({ type: 'authenticated' })}\n`);
+          } else {
+            sock.destroy();
+          }
+        }
+      }
+    });
+  });
+
+  await Promise.all([
+    new Promise<void>((r) => probeSrvB.listen(probeSockB, r)),
+    new Promise<void>((r) => ctrlSrvB.listen(ctrlSockB, r)),
+    new Promise<void>((r) => dpSrvB.listen(dpSockB, r)),
+  ]);
+
+  fs.writeFileSync(
+    path.join(localDirB, 'run', 'daemon.json'),
+    JSON.stringify({
+      pid: process.pid,
+      socketPath: probeSockB,
+      controlSocketPath: ctrlSockB,
+      dataPlaneSocketPath: dpSockB,
+      token: tokenB,
+      version: '0.25.0-upstream',
+    })
+  );
+
+  const nodeA = new LodyNestMeshNode({
+    dataDir: path.join(tmpDir, 'node-a'),
+    localHostAdapter: new UpstreamLocalCliIpcAdapter({ localDataDir: localDirA }),
+  });
+  const nodeB = new LodyNestMeshNode({
+    dataDir: path.join(tmpDir, 'node-b'),
+    localHostAdapter: new UpstreamLocalCliIpcAdapter({ localDataDir: localDirB }),
+  });
+
+  let ws: MinimalWebSocket | null = null;
+  try {
+    const snapA = await nodeA.createNetwork({
+      mode: 'personal',
+      port: 0,
+      listenHost: '127.0.0.1',
+      deviceName: 'Entry A (Offline CLI)',
+    });
+    const portA = snapA.listenPort!;
+
+    const pairing = await nodeA.startPersonalPairing();
+    const pendingB = await nodeB.submitPersonalPairingRequest({
+      pairUri: pairing.pairUri,
+      deviceName: 'Strict Upstream Host B',
+      deviceClass: 'headless-host',
+    });
+    await nodeA.approvePersonalPairingRequest({
+      lookupId: pairing.lookupId,
+      pairSecret: pairing.pairSecret,
+    });
+    const snapB = await nodeB.finalizePersonalPairingJoin({ pending: pendingB });
+
+    await nodeA.enableWeb({ password: 'StrictWebPassword!2026' });
+    const loginRes = await httpsReq({
+      port: portA,
+      method: 'POST',
+      pathname: '/web/v1/auth/login/password',
+      headers: {
+        Host: `127.0.0.1:${portA}`,
+        Origin: `https://127.0.0.1:${portA}`,
+        [WEB_CSRF_HEADER_NAME]: '1',
+      },
+      body: { password: 'StrictWebPassword!2026' },
+    });
+    assert.equal(loginRes.status, 200);
+    const cookie = extractCookiePair(loginRes.headers['set-cookie']);
+
+    ws = await openWebBridgeWs({ port: portA, cookie });
+    const rpc = createBridgeRpcHelper(ws);
+
+    // 1. `localPlatform.getSnapshot` resolves BOTH catalog-only Node A AND `connectedWorkspaces`-only Node B!
+    const snapshot = await rpc.invoke<{
+      userId: string;
+      workspace: { workspaceId: string; slug: string };
+      workspaces: Array<{ logicalId: string; slug: string; cliOnline: boolean; machineId: string | null }>;
+    } | null>('localPlatform.getSnapshot');
+    assert.ok(snapshot, 'localPlatform.getSnapshot must NOT return null (regression for local_workspace_starting)');
+    assert.equal(snapshot.userId, 'local:catalog-user-a-001');
+    const logicalB = encodeLogicalMeshWorkspaceId(snapB.deviceId!, 'lw_real_b');
+    const routeA = snapshot.workspaces.find((w) => w.logicalId === 'lw_real_a');
+    const routeB = snapshot.workspaces.find((w) => w.logicalId === logicalB);
+    assert.ok(routeA, 'Expected local catalog workspace A');
+    assert.equal(routeA.cliOnline, false);
+    assert.equal(routeA.machineId, 'mach-catalog-only-a');
+    assert.equal(routeA.slug, 'local');
+    assert.ok(routeB, 'Expected remote workspace B discovered via `connectedWorkspaces`');
+    assert.equal(routeB.cliOnline, true);
+    assert.equal(routeB.machineId, 'mach-strict-b');
+    assert.notEqual(routeB.slug, routeA.slug, 'Remote workspace slug must not collide with local slug');
+
+    // 2. Data plane reports ready even when Entry Node A has NO local CLI daemon, because Node B is online!
+    assert.equal(await rpc.invoke<boolean>('loro.isConnected'), true);
+
+    // 3. `/session-control` sends `Accept: application/x-ndjson`, overwrites stale machineId,
+    //    unwraps `{ kind: 'response', response }` with split UTF-8, and returns `{ ok: true, responses: [...] }`!
+    const scRes = await rpc.invoke<{ ok: boolean; responses: Array<Record<string, unknown>> }>(
+      'sessionControl.send',
+      [
+        {
+          requestId: 'req-strict-sc-1',
+          message: {
+            type: 'session/chat',
+            workspaceId: logicalB,
+            machineId: 'stale-wrong-machine-id',
+            sessionId: 'sess_1',
+            userTurnId: 'turn_1',
+          },
+        },
+      ]
+    );
+    assert.equal(scRes.ok, true);
+    assert.equal(scRes.responses.length, 2);
+    assert.equal(scRes.responses[0]!.type, 'session/chat_ack');
+    assert.equal(scRes.responses[0]!.note, '你好世界🚀');
+    assert.equal(scRes.responses[1]!.type, 'session/chat_response');
+    const scPush = await rpc.waitForPush(
+      (p) =>
+        p.channel === 'sessionControl.response' &&
+        (p.payload as { requestId?: string })?.requestId === 'req-strict-sc-1' &&
+        (p.payload as { response?: { type?: string } })?.response?.type === 'session/chat_ack'
+    );
+    assert.equal(
+      ((scPush.payload as { response?: { note?: string } }).response)?.note,
+      '你好世界🚀'
+    );
+
+    // 4. `localProjects.getGitState` maps to strict `local-project/git-state` & unwraps `result`
+    const gitState = await rpc.invoke<{ isGitRepo: boolean; branch: string }>(
+      'localProjects.getGitState',
+      [logicalB, 'proj_1']
+    );
+    assert.equal(gitState.isGitRepo, true);
+    assert.equal(gitState.branch, 'main');
+
+    // 5. `localProjects.control` for `local-project/list-roots` routes by `machineId` & forbids `workspaceId`
+    const rootsRes = await rpc.invoke<{ ok: boolean; result: { roots: string[] } }>(
+      'localProjects.control',
+      [{ type: 'local-project/list-roots', machineId: 'mach-strict-b' }]
+    );
+    assert.equal(rootsRes.ok, true);
+    assert.deepEqual(rootsRes.result.roots, ['/Users/strict-b']);
+
+    // 6. `sessionControl.automation` matches upstream Electron IPC (`list` injects `sessionId`, `cancel` omits it)
+    const listAuto = await rpc.invoke<{ type: string; waits: Array<{ id: string; sessionId: string }> }>(
+      'sessionControl.automation',
+      [{ workspaceId: logicalB, machineId: 'mach-strict-b', sessionId: 'sess_1', command: { type: 'list' } }]
+    );
+    assert.equal(listAuto.type, 'list');
+    assert.equal(listAuto.waits[0]!.id, 'wait_1');
+    assert.equal(listAuto.waits[0]!.sessionId, 'sess_1');
+
+    const cancelAuto = await rpc.invoke<{ type: string }>('sessionControl.automation', [
+      {
+        workspaceId: logicalB,
+        machineId: 'mach-strict-b',
+        sessionId: 'sess_1',
+        command: { type: 'cancel', id: 'wait_1' },
+      },
+    ]);
+    assert.equal(cancelAuto.type, 'cancel');
+
+    // 7. Audit regressions:
+    // 7a. Unknown/offline machineId MUST fail closed (never silently fall back to local host A!)
+    await assert.rejects(
+      () =>
+        rpc.invoke('localProjects.control', [
+          { type: 'local-project/list-roots', machineId: 'mach-offline-ghost' },
+        ]),
+      /Unknown or offline Mesh machine/i
+    );
+    // 7b. Automation cancel for an unowned wait ID MUST be rejected via list-before-cancel check
+    await assert.rejects(
+      () =>
+        rpc.invoke('sessionControl.automation', [
+          {
+            workspaceId: logicalB,
+            machineId: 'mach-strict-b',
+            sessionId: 'sess_1',
+            command: { type: 'cancel', id: 'wait_other_session' },
+          },
+        ]),
+      /automation_not_found/i
+    );
+    // 7c. Truncated NDJSON stream missing `{ kind: 'complete' }` MUST fail with `stream_incomplete`
+    const truncRes = await rpc.invoke<{ ok: boolean; error?: string }>('sessionControl.send', [
+      {
+        requestId: 'req-strict-sc-trunc',
+        message: {
+          type: 'session/chat',
+          workspaceId: logicalB,
+          sessionId: 'sess_truncated',
+          userTurnId: 't_trunc',
+        },
+      },
+    ]);
+    assert.equal(truncRes.ok, false);
+    assert.equal(truncRes.error, 'stream_incomplete');
+    // 7d. Non-JSON binary local attachment IPCs fail cleanly without misrouting `[object Object]`
+    const imgPrep = await rpc.invoke<{ ok: boolean; error?: string }>(
+      'localProjects.prepareLocalImage',
+      [{ workspaceId: logicalB, sessionId: 'sess_1' }]
+    );
+    assert.equal(imgPrep.ok, false);
+    assert.equal(imgPrep.error, 'unsupported_in_web');
+  } finally {
+    ws?.close();
+    await nodeB.stop();
+    nodeB.close();
+    await nodeA.stop();
+    nodeA.close();
+    await Promise.all([
+      new Promise<void>((r) => probeSrvB.close(() => r())),
+      new Promise<void>((r) => ctrlSrvB.close(() => r())),
+      new Promise<void>((r) => dpSrvB.close(() => r())),
+    ]);
+    for (const p of [probeSockB, ctrlSockB, dpSockB]) {
+      try {
+        fs.unlinkSync(p);
+      } catch {
+        // Ignore
+      }
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

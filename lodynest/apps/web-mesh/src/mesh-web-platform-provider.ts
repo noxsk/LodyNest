@@ -7,7 +7,7 @@
  * across devices from Lody's native sidebar, and notifies `mesh-web-probe.ts` so
  * `WorkspaceTargetRouter` points at the active workspace's target host machine.
  */
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   createLocalIdentity,
   createStaticStore,
@@ -146,6 +146,8 @@ function startMeshWebSnapshotPolling(
         if (!initialized) {
           timer = setTimeout(() => void poll(), retryDelay);
           retryDelay = Math.min(retryDelay * 1.5, 10_000);
+        } else {
+          timer = setTimeout(() => void poll(), REFRESH_INTERVAL_MS);
         }
         return;
       }
@@ -260,7 +262,12 @@ export function getLocalPlatformProvider(): PlatformProvider {
 
 export function useImplicitLocalWorkspace(): WorkspaceSummary | null {
   const state = useLocalPlatformWorkspacesState();
-  return state.status === 'ready' ? (state.workspaces[0] ?? null) : null;
+  if (state.status !== 'ready') return null;
+  if (state.activeWorkspaceId) {
+    const active = state.workspaces.find((w) => w.id === state.activeWorkspaceId);
+    if (active) return active;
+  }
+  return state.workspaces[0] ?? null;
 }
 
 export function useLocalPlatformWorkspacesState(): WorkspacesState {
@@ -268,7 +275,17 @@ export function useLocalPlatformWorkspacesState(): WorkspacesState {
     ensurePolling();
   }
   const store = isLocalAppPlatform() ? getLocalWorkspacesStore() : CLOUD_WORKSPACES_STORE;
-  return useStoreValue(store);
+  const raw = useStoreValue(store);
+  return useMemo(() => {
+    if (raw.status !== 'ready' || !raw.activeWorkspaceId) return raw;
+    const idx = raw.workspaces.findIndex((w) => w.id === raw.activeWorkspaceId);
+    if (idx <= 0) return raw;
+    const active = raw.workspaces[idx]!;
+    return {
+      ...raw,
+      workspaces: [active, ...raw.workspaces.slice(0, idx), ...raw.workspaces.slice(idx + 1)],
+    };
+  }, [raw]);
 }
 
 export function getLocalWorkspaceSlug(workspace: WorkspaceSummary): string {

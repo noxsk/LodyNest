@@ -142,7 +142,35 @@ if (rpcFacadeSrc !== null) {
   }
 }
 
-// 5. Verify apps/web-mesh seam files exist strictly inside lodynest/
+// 5. Verify upstream CLI local-probe `/state`, `workspace-catalog.json`, and `/session-control` stream contracts
+if (ipcSrc !== null) {
+  check(
+    ipcSrc.includes('connectedWorkspaces: z.array(CliRuntimeWorkspaceSchema)'),
+    'packages/shared/src/electron-ipc.ts CliRuntimeStateSchema missing connectedWorkspaces'
+  );
+}
+const localIpcSrc = readUpstream('packages/shared/src/node/local-ipc.ts');
+if (localIpcSrc !== null) {
+  check(
+    localIpcSrc.includes("LOCAL_SESSION_CONTROL_STREAM_MEDIA_TYPE = 'application/x-ndjson'"),
+    'packages/shared/src/node/local-ipc.ts LOCAL_SESSION_CONTROL_STREAM_MEDIA_TYPE drifted'
+  );
+  check(
+    localIpcSrc.includes("kind: z.literal('response')") &&
+      localIpcSrc.includes("kind: z.literal('complete')") &&
+      localIpcSrc.includes("kind: z.literal('error')"),
+    'packages/shared/src/node/local-ipc.ts LocalSessionControlStreamFrameSchema drifted'
+  );
+}
+const catalogPathSrc = readUpstream('packages/shared/src/node/local-workspace-catalog.ts');
+if (catalogPathSrc !== null) {
+  check(
+    catalogPathSrc.includes("'workspace-catalog.json'"),
+    'packages/shared/src/node/local-workspace-catalog.ts catalog filename drifted'
+  );
+}
+
+// 6. Verify apps/web-mesh seam files exist strictly inside lodynest/
 for (const localRel of [
   'apps/web-mesh/vite.config.ts',
   'apps/web-mesh/src/main.tsx',

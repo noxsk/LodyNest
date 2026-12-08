@@ -55,6 +55,16 @@ function handleLocalBrowserChannel(channel: string, args: unknown[]): { handled:
   if (channel === 'notifications.setBadgeCount' || channel === 'notifications.bounce') {
     return { handled: true, value: Promise.resolve({ ok: true }) };
   }
+  if (channel === 'notifications.getPermissionStatus') {
+    const perm = typeof Notification !== 'undefined' ? Notification.permission : 'denied';
+    return { handled: true, value: Promise.resolve(perm) };
+  }
+  if (channel === 'notifications.showSessionCompletion') {
+    return { handled: true, value: Promise.resolve({ shown: false, reason: 'web_mode' }) };
+  }
+  if (channel === 'notifications.openSystemSettings') {
+    return { handled: true, value: Promise.resolve({ opened: false, platform: 'web' }) };
+  }
   if (channel === 'window.openExternal') {
     const rawUrl = String(args[0] ?? '');
     return {
@@ -106,11 +116,29 @@ function handleLocalBrowserChannel(channel: string, args: unknown[]): { handled:
   if (channel === 'nativeWorkspaceMeta.available') {
     return { handled: true, value: Promise.resolve(false) };
   }
+  if (channel === 'cli.getAutoStartEnabled') {
+    return { handled: true, value: Promise.resolve({ enabled: false }) };
+  }
+  if (channel === 'cli.getOutputBacklog') {
+    return { handled: true, value: Promise.resolve([]) };
+  }
+  if (channel === 'machineRpc.isLocalFileMachine') {
+    return { handled: true, value: Promise.resolve(false) };
+  }
+  if (channel === 'machineRpc.previewFile' || channel === 'machineRpc.openHtmlPreview') {
+    return { handled: true, value: Promise.resolve(null) };
+  }
   if (channel === 'app.getFullscreen') {
     return { handled: true, value: Promise.resolve(false) };
   }
   if (channel === 'app.getDevbarConfig') {
     return { handled: true, value: Promise.resolve({ enabled: false }) };
+  }
+  if (channel === 'app.getLinkInstallations') {
+    return { handled: true, value: Promise.resolve([]) };
+  }
+  if (channel === 'app.collectNativeDiagnostics') {
+    return { handled: true, value: Promise.resolve(null) };
   }
   if (
     channel === 'app.setNativeTheme' ||
@@ -156,6 +184,9 @@ export function createLodyIpcProxy<T extends Record<string, object> = IpcService
   return new Proxy({} as T, {
     get(_target, groupName) {
       if (typeof groupName !== 'string' || groupName === 'then') return undefined;
+      // Native Workspace Meta SQLite/FS IPC does not exist in Web; returning undefined
+      // keeps `Boolean(getIpcServices()?.nativeWorkspaceMeta)` cleanly false.
+      if (groupName === 'nativeWorkspaceMeta') return undefined;
       let group = cache.get(groupName);
       if (!group) {
         group = new Proxy(

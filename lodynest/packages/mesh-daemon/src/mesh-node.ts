@@ -2455,6 +2455,10 @@ export class LodyNestMeshNode {
     return {
       getLocalDeviceId: () => this.config?.deviceSecret.deviceId ?? 'local',
       getLocalAccountId: () => this.config?.accountId ?? 'local',
+      getLocalUserId: async () => {
+        const info = await this.localHostAdapter.getHostInfo();
+        return info.localUserId ?? null;
+      },
       getUnifiedWorkspaceRoutes: async () => await this.getUnifiedWorkspaceRoutes(),
       getHostCliState: async (hostDeviceId) => {
         const localDeviceId = this.config?.deviceSecret.deviceId ?? 'local';
@@ -2464,6 +2468,9 @@ export class LodyNestMeshNode {
             ok: true,
             machineId: info.machineId || null,
             cliOnline: info.cliOnline,
+            ...(info.cliVersion ? { version: info.cliVersion } : {}),
+            ...(info.pid !== undefined ? { pid: info.pid } : {}),
+            ...(info.homeDir ? { homeDir: info.homeDir } : {}),
           };
         }
         try {
@@ -2661,6 +2668,31 @@ export class LodyNestMeshNode {
 
   async getUnifiedWorkspaceRoutes(): Promise<UnifiedWorkspaceRoute[]> {
     const routes: UnifiedWorkspaceRoute[] = [];
+    const usedSlugs = new Set<string>();
+    const allocateUniqueSlug = (rawSlug: string | null | undefined, disambiguator: string): string => {
+      const cleanedBase =
+        (rawSlug ?? '')
+          .trim()
+          .toLowerCase()
+          .replace(/[^a-z0-9_-]+/g, '-')
+          .replace(/^-+|-+$/g, '') || 'local';
+      if (!usedSlugs.has(cleanedBase)) {
+        usedSlugs.add(cleanedBase);
+        return cleanedBase;
+      }
+      const prefixed = `${disambiguator}-${cleanedBase}`
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, '-')
+        .replace(/^-+|-+$/g, '');
+      let candidate = prefixed;
+      let idx = 2;
+      while (usedSlugs.has(candidate)) {
+        candidate = `${prefixed}-${idx++}`;
+      }
+      usedSlugs.add(candidate);
+      return candidate;
+    };
+
     const localInfo = await this.localHostAdapter.getHostInfo();
     const localDeviceId = this.config?.deviceSecret.deviceId ?? 'local';
     const localDeviceName = this.config?.deviceName ?? os.hostname();
@@ -2673,8 +2705,8 @@ export class LodyNestMeshNode {
         hostDeviceName: localDeviceName,
         machineId: localInfo.machineId || null,
         name: ws.name,
-        slug: ws.slug,
-        role: 'owner',
+        slug: allocateUniqueSlug(ws.slug, 'local'),
+        role: ws.role || 'owner',
         originKind: 'local',
         cliOnline: localInfo.cliOnline,
         replicaAvailable: false,
@@ -2708,7 +2740,7 @@ export class LodyNestMeshNode {
             hostDeviceName: isOwn ? dev.deviceName : 'Teammate Host',
             machineId: remote.machineId ?? this.hostMachineIdCache.get(dev.deviceId) ?? null,
             name: isOwn ? `${ws.name} (${dev.deviceName})` : `${ws.name} (Shared)`,
-            slug: ws.slug,
+            slug: allocateUniqueSlug(ws.slug, `mesh-${dev.deviceId.slice(0, 8)}`),
             role: isOwn ? 'owner' : 'shared',
             originKind: isOwn ? 'own-remote' : 'shared-with-me',
             cliOnline: remote.cliOnline,
@@ -2732,7 +2764,7 @@ export class LodyNestMeshNode {
             name: isOwn
               ? `${rep.workspaceDisplayName} (${dev.deviceName} · Offline)`
               : `${rep.workspaceDisplayName} (Shared · Offline)`,
-            slug: rep.workspaceId,
+            slug: allocateUniqueSlug(rep.workspaceId, `mesh-${dev.deviceId.slice(0, 8)}`),
             role: isOwn ? 'owner' : 'shared',
             originKind: isOwn ? 'own-remote' : 'shared-with-me',
             cliOnline: false,

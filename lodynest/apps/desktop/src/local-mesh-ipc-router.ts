@@ -53,6 +53,13 @@ function shouldRouteInvokeOverMesh(channel: string, args: unknown[]): boolean {
       const req = args[0] as { workspaceId?: unknown } | undefined;
       return isMeshWorkspaceId(req?.workspaceId);
     }
+    if (
+      channel === 'localProjects.syncHistory' ||
+      channel === 'localProjects.importHistory' ||
+      channel === 'localProjects.resolveHistoryConflict'
+    ) {
+      return isMeshWorkspaceId(args[1]);
+    }
     return isMeshWorkspaceId(args[0]);
   }
   return false;

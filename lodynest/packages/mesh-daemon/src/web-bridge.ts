@@ -37,6 +37,7 @@ export interface OfflineReplicaSessionView {
 export interface MeshUnifiedIpcController {
   getLocalDeviceId(): string;
   getLocalAccountId(): string;
+  getLocalUserId?(): Promise<string | null>;
   getUnifiedWorkspaceRoutes(): Promise<UnifiedWorkspaceRoute[]>;
   getHostCliState(hostDeviceId: string): Promise<{
     ok: boolean;
@@ -44,6 +45,7 @@ export interface MeshUnifiedIpcController {
     cliOnline: boolean;
     version?: string;
     pid?: number;
+    homeDir?: string;
   }>;
   openLocalDataPlane(
     onFrame: (frame: Record<string, unknown>) => void,
@@ -126,6 +128,20 @@ const DISABLED_MACHINE_RPC_PREFIXES = ['terminal/', 'terminal.', 'session/previe
 function isDisabledMachineRpcMethod(method: string): boolean {
   const lower = method.toLowerCase();
   return DISABLED_MACHINE_RPC_PREFIXES.some((p) => lower.startsWith(p.toLowerCase()));
+}
+
+const LOCAL_PROJECT_NO_WORKSPACE_ID_TYPES = new Set([
+  'local-project/list',
+  'local-project/list-roots',
+  'local-project/add',
+  'worktree/list-files',
+  'worktree/read-file',
+]);
+
+function normalizeLocalUserId(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return 'local:default';
+  return trimmed.startsWith('local:') ? trimmed : `local:${trimmed}`;
 }
 
 interface MintedResourceEntry {
@@ -211,6 +227,7 @@ export class MeshWebBridge implements MeshWebBridgeHandler {
   private readonly resources = new Map<string, MintedResourceEntry>();
   private localDataPlane: LocalDataPlaneHandle | null = null;
   private localDataPlaneConnected = false;
+  private lastPushedDataPlaneReady: boolean | null = null;
   private unsubRemoteDataPlane: (() => void) | null = null;
   private sessionSweepTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -493,6 +510,30 @@ export class MeshWebBridge implements MeshWebBridgeHandler {
     }
   }
 
+  private isDataPlaneReady(): boolean {
+    if (this.localDataPlane?.isConnected() || this.localDataPlaneConnected) {
+      return true;
+    }
+    const localDeviceId = this.controller.getLocalDeviceId();
+    for (const route of this.routesCache.values()) {
+      if (route.hostDeviceId !== localDeviceId && route.cliOnline) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private broadcastDataPlaneReadinessIfChanged(): void {
+    const ready = this.isDataPlaneReady();
+    if (this.lastPushedDataPlaneReady === ready) return;
+    this.lastPushedDataPlaneReady = ready;
+    for (const client of this.clients.values()) {
+      if (client.loroSubscribed) {
+        this.pushToClient(client, 'loro.status', ready);
+      }
+    }
+  }
+
   private ensureLocalDataPlane(): LocalDataPlaneHandle | null {
     if (this.localDataPlane) return this.localDataPlane;
     this.localDataPlane = this.controller.openLocalDataPlane(
@@ -506,11 +547,7 @@ export class MeshWebBridge implements MeshWebBridgeHandler {
       },
       (connected) => {
         this.localDataPlaneConnected = connected;
-        for (const client of this.clients.values()) {
-          if (client.loroSubscribed) {
-            this.pushToClient(client, 'loro.status', connected);
-          }
-        }
+        this.broadcastDataPlaneReadinessIfChanged();
       }
     );
     return this.localDataPlane;
@@ -577,19 +614,23 @@ export class MeshWebBridge implements MeshWebBridgeHandler {
     for (const r of routes) {
       this.routesCache.set(r.logicalId, r);
     }
+    this.broadcastDataPlaneReadinessIfChanged();
     return routes;
   }
 
-  private async resolveWorkspaceRoute(logicalWorkspaceId: string): Promise<{
+  private async resolveWorkspaceRoute(
+    logicalWorkspaceId: string,
+    machineIdHint?: string
+  ): Promise<{
     isLocal: boolean;
     hostDeviceId: string;
     realWorkspaceId: string;
     route?: UnifiedWorkspaceRoute;
   }> {
-    let route = this.routesCache.get(logicalWorkspaceId);
-    if (!route) {
+    let route = logicalWorkspaceId ? this.routesCache.get(logicalWorkspaceId) : undefined;
+    if (!route && (logicalWorkspaceId || machineIdHint)) {
       await this.refreshRoutesCache();
-      route = this.routesCache.get(logicalWorkspaceId);
+      route = logicalWorkspaceId ? this.routesCache.get(logicalWorkspaceId) : undefined;
     }
     const localDeviceId = this.controller.getLocalDeviceId();
     if (route) {
@@ -600,7 +641,7 @@ export class MeshWebBridge implements MeshWebBridgeHandler {
         route,
       };
     }
-    const decoded = decodeLogicalMeshWorkspaceId(logicalWorkspaceId);
+    const decoded = logicalWorkspaceId ? decodeLogicalMeshWorkspaceId(logicalWorkspaceId) : null;
     if (decoded) {
       for (const r of this.routesCache.values()) {
         if (
@@ -616,6 +657,29 @@ export class MeshWebBridge implements MeshWebBridgeHandler {
         }
       }
       throw new Error(`Unknown remote Mesh workspace: ${logicalWorkspaceId}`);
+    }
+    if (machineIdHint) {
+      for (const r of this.routesCache.values()) {
+        if (r.machineId === machineIdHint) {
+          return {
+            isLocal: r.hostDeviceId === localDeviceId,
+            hostDeviceId: r.hostDeviceId,
+            realWorkspaceId: r.realWorkspaceId,
+            route: r,
+          };
+        }
+      }
+      if (!logicalWorkspaceId) {
+        const localCli = await this.controller.getHostCliState(localDeviceId).catch(() => null);
+        if (localCli?.machineId && localCli.machineId === machineIdHint) {
+          return {
+            isLocal: true,
+            hostDeviceId: localDeviceId,
+            realWorkspaceId: '',
+          };
+        }
+        throw new Error(`Unknown or offline Mesh machine: ${machineIdHint}`);
+      }
     }
     return {
       isLocal: true,
@@ -692,7 +756,10 @@ export class MeshWebBridge implements MeshWebBridgeHandler {
     if (channel === 'loro.subscribe') {
       client.loroSubscribed = true;
       const dp = this.ensureLocalDataPlane();
-      this.pushToClient(client, 'loro.status', dp?.isConnected() ?? true);
+      if (this.routesCache.size === 0) {
+        await this.refreshRoutesCache().catch(() => []);
+      }
+      this.pushToClient(client, 'loro.status', dp ? this.isDataPlaneReady() : true);
       return;
     }
 
@@ -790,15 +857,32 @@ export class MeshWebBridge implements MeshWebBridgeHandler {
       }
     }
     const st = await this.controller.getHostCliState(targetDeviceId);
+    const now = Date.now();
+    const phase = st.cliOnline ? 'running' : 'offline';
+    const startupStage = st.cliOnline ? 'ready' : 'bootstrap';
+    const connectivity = st.cliOnline ? 'online' : 'offline';
     return {
-      phase: st.cliOnline ? 'running' : 'offline',
-      startupStage: st.cliOnline ? 'ready' : 'idle',
+      phase,
+      desiredState: 'running',
+      startupStage,
+      connectivity,
       localAgentEnabled: st.cliOnline,
+      updatedAtMs: now,
+      preventSleepEnabled: false,
+      ...(st.homeDir ? { homeDir: st.homeDir } : {}),
       runtime: st.machineId
         ? {
+            schemaVersion: 1,
+            phase,
+            startupStage,
+            connectivity,
             machineId: st.machineId,
+            cliVersion: st.version ?? 'lodynest-mesh',
             version: st.version ?? 'lodynest-mesh',
             pid: st.pid ?? 0,
+            updatedAtMs: now,
+            issues: [],
+            ...(st.homeDir ? { homeDir: st.homeDir } : {}),
           }
         : null,
     };
@@ -818,8 +902,10 @@ export class MeshWebBridge implements MeshWebBridgeHandler {
       const routes = await this.refreshRoutesCache();
       const primary = routes[0];
       if (!primary) return null;
+      const catalogUserId = await this.controller.getLocalUserId?.().catch(() => null);
+      const userId = normalizeLocalUserId(catalogUserId || this.controller.getLocalAccountId());
       return {
-        userId: `local:${this.controller.getLocalAccountId()}`,
+        userId,
         workspace: {
           workspaceId: primary.logicalId,
           name: primary.name,
@@ -875,7 +961,10 @@ export class MeshWebBridge implements MeshWebBridgeHandler {
 
     if (channel === 'loro.isConnected') {
       const dp = this.ensureLocalDataPlane();
-      return dp?.isConnected() ?? this.localDataPlaneConnected ?? true;
+      if (this.routesCache.size === 0) {
+        await this.refreshRoutesCache().catch(() => []);
+      }
+      return dp ? this.isDataPlaneReady() : true;
     }
 
     // 3. Session Control & Automations
@@ -908,25 +997,86 @@ export class MeshWebBridge implements MeshWebBridgeHandler {
     if (channel === 'sessionControl.automation') {
       const input = (args[0] ?? {}) as {
         workspaceId?: string;
+        machineId?: string;
         sessionId?: string;
         command?: Record<string, unknown>;
       };
-      const resolved = await this.resolveWorkspaceRoute(String(input.workspaceId ?? ''));
-      if (resolved.isLocal) {
-        return await this.controller.sendLocalAutomationControl({
-          workspaceId: resolved.realWorkspaceId,
-          command: input.command ?? {},
-        });
+      const rawCommand = (input.command ?? {}) as Record<string, unknown>;
+      const cmdType = String(rawCommand.type ?? '');
+      const effectiveSessionId =
+        typeof input.sessionId === 'string' && input.sessionId.trim()
+          ? input.sessionId.trim()
+          : typeof rawCommand.sessionId === 'string' && rawCommand.sessionId.trim()
+            ? rawCommand.sessionId.trim()
+            : undefined;
+      const daemonCommand: Record<string, unknown> =
+        cmdType === 'cancel' || cmdType === 'show'
+          ? { ...rawCommand }
+          : {
+              ...rawCommand,
+              ...(effectiveSessionId ? { sessionId: effectiveSessionId } : {}),
+            };
+      if (cmdType === 'cancel' || cmdType === 'show') {
+        delete daemonCommand.sessionId;
       }
-      return await this.controller.sendRemoteRpc({
-        targetDeviceId: resolved.hostDeviceId,
-        method: 'cli/automation-control/send',
-        params: {
-          workspaceId: resolved.realWorkspaceId,
-          sessionId: input.sessionId,
-          command: input.command ?? {},
-        },
-      });
+      const resolved = await this.resolveWorkspaceRoute(
+        String(input.workspaceId ?? ''),
+        typeof input.machineId === 'string' ? input.machineId : undefined
+      );
+      const dispatchAutomation = async (
+        commandPayload: Record<string, unknown>
+      ): Promise<Record<string, unknown>> =>
+        (resolved.isLocal
+          ? await this.controller.sendLocalAutomationControl({
+              workspaceId: resolved.realWorkspaceId,
+              command: commandPayload,
+            })
+          : await this.controller.sendRemoteRpc<Record<string, unknown>>({
+              targetDeviceId: resolved.hostDeviceId,
+              method: 'cli/automation-control/send',
+              params: {
+                workspaceId: resolved.realWorkspaceId,
+                ...(effectiveSessionId ? { sessionId: effectiveSessionId } : {}),
+                command: commandPayload,
+              },
+            })) as Record<string, unknown>;
+
+      // Match upstream `SessionControlIpc.automation`: verify wait belongs to `sessionId` before cancelling.
+      if (cmdType === 'cancel' && effectiveSessionId) {
+        const listRes = await dispatchAutomation({ type: 'list', sessionId: effectiveSessionId });
+        if (listRes && typeof listRes === 'object' && listRes.ok === false) {
+          throw new Error(
+            typeof listRes.error === 'string' ? listRes.error : 'automation_control_failed'
+          );
+        }
+        const waits = Array.isArray(listRes?.result)
+          ? (listRes.result as Array<{ id?: unknown; sessionId?: unknown }>)
+          : [];
+        if (
+          !waits.some(
+            (wait) => wait.id === daemonCommand.id && wait.sessionId === effectiveSessionId
+          )
+        ) {
+          throw new Error('automation_not_found');
+        }
+      }
+
+      const rawRes = await dispatchAutomation(daemonCommand);
+      if (rawRes && typeof rawRes === 'object' && rawRes.ok === false) {
+        throw new Error(typeof rawRes.error === 'string' ? rawRes.error : 'automation_control_failed');
+      }
+      if (rawRes && typeof rawRes === 'object' && rawRes.ok === true && 'result' in rawRes) {
+        if (cmdType === 'list') {
+          return { type: 'list', waits: Array.isArray(rawRes.result) ? rawRes.result : [] };
+        }
+        if (cmdType === 'cancel') {
+          return { type: 'cancel' };
+        }
+        if (cmdType === 'settings' || cmdType === 'configure') {
+          return { type: 'settings', settings: rawRes.result };
+        }
+      }
+      return rawRes;
     }
 
     // 4. Machine RPC (Code Collab, File Preview v3, Git, ACP config, etc.)
@@ -960,31 +1110,7 @@ export class MeshWebBridge implements MeshWebBridgeHandler {
 
     // 5. Local Projects (routed to target machine CLI; `selectDirectory` already blocked above)
     if (channel.startsWith('localProjects.')) {
-      const op = channel.slice('localProjects.'.length);
-      let logicalWsId = '';
-      let controlReq: Record<string, unknown>;
-      if (op === 'control') {
-        controlReq = (args[0] ?? {}) as Record<string, unknown>;
-        logicalWsId = String(controlReq.workspaceId ?? '');
-      } else {
-        logicalWsId = String(args[0] ?? '');
-        controlReq = {
-          type: op,
-          workspaceId: logicalWsId,
-          localProjectId: args[1],
-          extra: args.slice(2),
-        };
-      }
-      const resolved = await this.resolveWorkspaceRoute(logicalWsId);
-      const unwrapped = { ...controlReq, workspaceId: resolved.realWorkspaceId };
-      if (resolved.isLocal) {
-        return await this.controller.sendLocalProjectControl(unwrapped);
-      }
-      return await this.controller.sendRemoteRpc({
-        targetDeviceId: resolved.hostDeviceId,
-        method: 'cli/local-project/control',
-        params: { workspaceId: resolved.realWorkspaceId, request: unwrapped },
-      });
+      return await this.handleLocalProjectsInvoke(channel.slice('localProjects.'.length), args);
     }
 
     // 6. Native Workspace Meta: disabled in Web so LoroRepo uses browser IndexedDB cleanly
@@ -993,8 +1119,15 @@ export class MeshWebBridge implements MeshWebBridgeHandler {
     }
 
     // 7. Benign UI shell IPCs
+    if (channel === 'cli.getAutoStartEnabled') return { enabled: false };
+    if (channel === 'cli.getOutputBacklog') return [];
     if (channel === 'app.getFullscreen') return false;
     if (channel === 'app.getDevbarConfig') return { enabled: false };
+    if (channel === 'app.getLinkInstallations') return [];
+    if (channel === 'app.collectNativeDiagnostics') return null;
+    if (channel === 'notifications.showSessionCompletion') {
+      return { shown: false, reason: 'web_mode' };
+    }
     if (
       channel === 'app.setNativeTheme' ||
       channel === 'app.setStartupThemeSource' ||
@@ -1006,5 +1139,242 @@ export class MeshWebBridge implements MeshWebBridgeHandler {
     }
 
     throw new Error(`Unsupported LodyNest Web IPC channel: ${channel}`);
+  }
+
+  private async dispatchLocalProjectControl(
+    logicalWorkspaceId: string,
+    controlReq: Record<string, unknown>,
+    machineIdHint?: string
+  ): Promise<Record<string, unknown>> {
+    const resolved = await this.resolveWorkspaceRoute(logicalWorkspaceId, machineIdHint);
+    const opType = String(controlReq.type ?? '');
+    const unwrapped: Record<string, unknown> = { ...controlReq };
+    if (LOCAL_PROJECT_NO_WORKSPACE_ID_TYPES.has(opType)) {
+      delete unwrapped.workspaceId;
+    } else if (resolved.realWorkspaceId) {
+      unwrapped.workspaceId = resolved.realWorkspaceId;
+    }
+    if (resolved.isLocal) {
+      return await this.controller.sendLocalProjectControl(unwrapped);
+    }
+    return await this.controller.sendRemoteRpc<Record<string, unknown>>({
+      targetDeviceId: resolved.hostDeviceId,
+      method: 'cli/local-project/control',
+      params: { workspaceId: resolved.realWorkspaceId, request: unwrapped },
+    });
+  }
+
+  private async handleLocalProjectsInvoke(op: string, args: unknown[]): Promise<unknown> {
+    if (
+      op === 'prepareLocalImage' ||
+      op === 'prepareLocalAttachment' ||
+      op === 'sendSessionFileLocal'
+    ) {
+      return { ok: false, error: 'unsupported_in_web' };
+    }
+    if (op === 'resolveLocalImage') {
+      throw new Error('local_image_unavailable');
+    }
+
+    if (op === 'control') {
+      const req = (args[0] ?? {}) as Record<string, unknown>;
+      const logicalWsId = typeof req.workspaceId === 'string' ? req.workspaceId : '';
+      const machineIdHint = typeof req.machineId === 'string' ? req.machineId : undefined;
+      return await this.dispatchLocalProjectControl(logicalWsId, req, machineIdHint);
+    }
+
+    if (op === 'getGitState') {
+      const workspaceId = String(args[0] ?? '');
+      const localProjectId = String(args[1] ?? '');
+      const res = await this.dispatchLocalProjectControl(workspaceId, {
+        type: 'local-project/git-state',
+        workspaceId,
+        localProjectId,
+      });
+      if (!res.ok) return { error: String(res.message ?? res.error ?? 'Failed to get git state') };
+      return res.type === 'local-project/git-state' && 'result' in res ? res.result : res;
+    }
+
+    if (op === 'listBranches') {
+      const workspaceId = String(args[0] ?? '');
+      const localProjectId = String(args[1] ?? '');
+      const opts = (args[2] ?? {}) as { query?: string; limit?: number; cursor?: string };
+      const res = await this.dispatchLocalProjectControl(workspaceId, {
+        type: 'local-project/list-branches',
+        workspaceId,
+        localProjectId,
+        ...(opts.query ? { query: opts.query } : {}),
+        ...(opts.limit !== undefined ? { limit: opts.limit } : {}),
+        ...(opts.cursor ? { cursor: opts.cursor } : {}),
+      });
+      if (!res.ok) return { error: String(res.message ?? res.error ?? 'Failed to list branches') };
+      return res.type === 'local-project/list-branches' && 'result' in res ? res.result : res;
+    }
+
+    if (op === 'listFiles') {
+      const workspaceId = String(args[0] ?? '');
+      const localProjectId = String(args[1] ?? '');
+      const opts = (args[2] ?? {}) as { maxFiles?: number };
+      const res = await this.dispatchLocalProjectControl(workspaceId, {
+        type: 'local-project/list-files',
+        workspaceId,
+        localProjectId,
+        ...(opts.maxFiles !== undefined ? { maxFiles: opts.maxFiles } : {}),
+      });
+      if (!res.ok) {
+        if (res.error === 'daemon_unavailable') throw new Error('cli_not_running');
+        throw new Error(String(res.message ?? res.error ?? 'Failed to list project files'));
+      }
+      return res.type === 'local-project/list-files' && 'result' in res ? res.result : res;
+    }
+
+    if (op === 'listDir') {
+      const workspaceId = String(args[0] ?? '');
+      const localProjectId = String(args[1] ?? '');
+      const relativePath = String(args[2] ?? '');
+      const opts = (args[3] ?? {}) as { limit?: number };
+      const res = await this.dispatchLocalProjectControl(workspaceId, {
+        type: 'local-project/list-dir',
+        workspaceId,
+        localProjectId,
+        relativePath,
+        ...(opts.limit !== undefined ? { limit: opts.limit } : {}),
+      });
+      if (!res.ok) {
+        if (res.error === 'daemon_unavailable') throw new Error('cli_not_running');
+        throw new Error(String(res.message ?? res.error ?? 'Failed to list project directory'));
+      }
+      return res.type === 'local-project/list-dir' && 'result' in res ? res.result : res;
+    }
+
+    if (op === 'readFile') {
+      const workspaceId = String(args[0] ?? '');
+      const localProjectId = String(args[1] ?? '');
+      const relativePath = String(args[2] ?? '');
+      const opts = (args[3] ?? {}) as { maxBytes?: number };
+      const res = await this.dispatchLocalProjectControl(workspaceId, {
+        type: 'local-project/read-file',
+        workspaceId,
+        localProjectId,
+        relativePath,
+        ...(opts.maxBytes !== undefined ? { maxBytes: opts.maxBytes } : {}),
+      });
+      if (!res.ok) return null;
+      return res.type === 'local-project/read-file' && 'result' in res ? res.result : res;
+    }
+
+    if (op === 'checkoutBranch') {
+      const workspaceId = String(args[0] ?? '');
+      const localProjectId = String(args[1] ?? '');
+      const branchName = String(args[2] ?? '');
+      const res = await this.dispatchLocalProjectControl(workspaceId, {
+        type: 'local-project/checkout-branch',
+        workspaceId,
+        localProjectId,
+        branchName,
+      });
+      if (!res.ok) {
+        return { success: false, error: String(res.message ?? res.error ?? 'Failed to checkout branch') };
+      }
+      return res.type === 'local-project/checkout-branch' && 'result' in res ? res.result : res;
+    }
+
+    if (op === 'syncHistory') {
+      const provider = args[0];
+      const workspaceId = String(args[1] ?? '');
+      const localProjectId = String(args[2] ?? '');
+      const res = await this.dispatchLocalProjectControl(workspaceId, {
+        type: 'local-project/sync-history',
+        provider,
+        workspaceId,
+        localProjectId,
+      });
+      if (!res.ok) return { error: String(res.message ?? res.error ?? 'Failed to sync history') };
+      return res.type === 'local-project/sync-history' && 'result' in res ? res.result : res;
+    }
+
+    if (op === 'importHistory') {
+      const provider = args[0];
+      const workspaceId = String(args[1] ?? '');
+      const localProjectId = String(args[2] ?? '');
+      const acpSessionIds = args[3];
+      const res = await this.dispatchLocalProjectControl(workspaceId, {
+        type: 'local-project/import-history',
+        provider,
+        workspaceId,
+        localProjectId,
+        acpSessionIds,
+      });
+      if (!res.ok) return { error: String(res.message ?? res.error ?? 'Failed to import history') };
+      return res.type === 'local-project/import-history' && 'result' in res ? res.result : res;
+    }
+
+    if (op === 'resolveHistoryConflict') {
+      const provider = args[0];
+      const workspaceId = String(args[1] ?? '');
+      const localProjectId = String(args[2] ?? '');
+      const sessionId = args[3];
+      const acpSessionId = args[4];
+      const res = await this.dispatchLocalProjectControl(workspaceId, {
+        type: 'local-project/resolve-history-conflict',
+        provider,
+        workspaceId,
+        localProjectId,
+        sessionId,
+        acpSessionId,
+      });
+      if (!res.ok) {
+        return { error: String(res.message ?? res.error ?? 'Failed to resolve history conflict') };
+      }
+      return res.type === 'local-project/resolve-history-conflict' && 'result' in res ? res.result : res;
+    }
+
+    if (op === 'listSessionWorktreeFiles') {
+      const repoFullName = String(args[0] ?? '');
+      const sessionId = String(args[1] ?? '');
+      const opts = (args[2] ?? {}) as { maxFiles?: number };
+      const res = await this.dispatchLocalProjectControl('', {
+        type: 'worktree/list-files',
+        repoFullName,
+        sessionId,
+        ...(opts.maxFiles !== undefined ? { maxFiles: opts.maxFiles } : {}),
+      });
+      if (!res.ok) {
+        if (res.error === 'daemon_unavailable') throw new Error('cli_not_running');
+        throw new Error(String(res.message ?? res.error ?? 'Failed to list worktree files'));
+      }
+      return res.type === 'worktree/list-files' && 'result' in res ? res.result : res;
+    }
+
+    if (op === 'readSessionWorktreeFile') {
+      const repoFullName = String(args[0] ?? '');
+      const sessionId = String(args[1] ?? '');
+      const relativePath = String(args[2] ?? '');
+      const opts = (args[3] ?? {}) as { maxBytes?: number };
+      const res = await this.dispatchLocalProjectControl('', {
+        type: 'worktree/read-file',
+        repoFullName,
+        sessionId,
+        relativePath,
+        ...(opts.maxBytes !== undefined ? { maxBytes: opts.maxBytes } : {}),
+      });
+      if (!res.ok) return null;
+      return res.type === 'worktree/read-file' && 'result' in res ? res.result : res;
+    }
+
+    if (op === 'list') {
+      const logicalWsId = String(args[0] ?? '');
+      return await this.dispatchLocalProjectControl(logicalWsId, {
+        type: 'local-project/list',
+      });
+    }
+
+    const logicalWsId = String(args[0] ?? '');
+    return await this.dispatchLocalProjectControl(logicalWsId, {
+      type: op,
+      workspaceId: logicalWsId,
+      localProjectId: args[1],
+      extra: args.slice(2),
+    });
   }
 }
