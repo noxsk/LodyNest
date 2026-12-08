@@ -561,4 +561,27 @@ test('E2EE streams admission supports Content v1 frames (upstream #3860) and rej
       }),
     /invalid-snapshot-offset/
   );
+
+  // Encrypted Roost session history stream (`{ws}:sh:{sessionId}`) admits updates and rejects snapshots fail-closed (#3872)
+  const roostAdmitted = admitE2eeUpdateBatchBuffer({
+    genesisHash,
+    resource: 'sh:sess_01',
+    streamId: 'ws1:sh:sess_01',
+    body: updateBatch,
+    expectedDeviceHex: signerDeviceHex,
+  });
+  assert.deepEqual(roostAdmitted, { frameCount: 1, epochs: [3] });
+
+  assert.throws(
+    () =>
+      admitE2eeSnapshotBuffer({
+        genesisHash,
+        resource: 'sh:sess_01',
+        streamId: 'ws1:sh:sess_01',
+        continuationOffset: offsetStr,
+        body: snapBody,
+        expectedDeviceHex: signerDeviceHex,
+      }),
+    /roost streams do not accept snapshots/
+  );
 });

@@ -40,6 +40,22 @@ export async function resolveSystemProxyEnv(
   return proxyEnv;
 }
 
+export async function resolveSystemProxyEnvCached(
+  probeUrls?: readonly string[],
+  options?: Parameters<typeof upstreamSystemProxy.resolveSystemProxyEnvCached>[1]
+): Promise<NodeJS.ProcessEnv> {
+  const hooks = getDesktopRuntimeHooks();
+  const [proxyEnv] = await Promise.all([
+    upstreamSystemProxy.resolveSystemProxyEnvCached(probeUrls, options),
+    hooks?.ensureRuntimeArtifactsRelay?.().catch(() => null),
+  ]);
+  const resolvedProxy = proxyEnv.HTTPS_PROXY ?? proxyEnv.HTTP_PROXY ?? proxyEnv.ALL_PROXY;
+  if (resolvedProxy) {
+    hooks?.setRuntimeArtifactsRelayProxy?.(resolvedProxy);
+  }
+  return proxyEnv;
+}
+
 export function applyProxyEnvFallback(env: NodeJS.ProcessEnv, proxyEnv: NodeJS.ProcessEnv): void {
   upstreamSystemProxy.applyProxyEnvFallback(env, proxyEnv);
 

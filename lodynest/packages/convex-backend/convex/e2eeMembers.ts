@@ -38,6 +38,7 @@ function rowToMemberRequest(row: {
   state: 'pending' | 'admitting' | 'committed' | 'rejected' | 'cancelled';
   expiresAt: number;
   offerJson: string;
+  requestMac?: string;
 }) {
   return {
     id: row.requestId,
@@ -50,6 +51,7 @@ function rowToMemberRequest(row: {
     state: row.state,
     expiresAt: row.expiresAt,
     offer: JSON.parse(row.offerJson),
+    ...(row.requestMac ? { requestMac: row.requestMac } : {}),
   };
 }
 
@@ -173,6 +175,7 @@ export const submit = mutation({
   args: {
     token: v.string(),
     keyPackageHex: v.string(),
+    requestMac: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
     const user = await requireAuthenticatedUser(ctx);
@@ -197,6 +200,7 @@ export const submit = mutation({
     const now = Date.now();
     const requestId = `mr_${randomHex(12)}`;
     const normalizedPkg = args.keyPackageHex.toLowerCase();
+    const normalizedMac = args.requestMac?.trim().toLowerCase();
     const signingPublicKey = normalizedPkg.slice(0, 64).padEnd(64, '0');
     const row = {
       requestId,
@@ -210,6 +214,9 @@ export const submit = mutation({
       applicantName: user.name ?? user.email ?? user.userId,
       applicantEmail: user.email ?? `${user.userId}@lodynest.local`,
       offerJson: inv.offerJson,
+      ...(normalizedMac && /^[0-9a-f]{64}$/.test(normalizedMac)
+        ? { requestMac: normalizedMac }
+        : {}),
       expiresAt: inv.expiresAt,
       createdAt: now,
       updatedAt: now,

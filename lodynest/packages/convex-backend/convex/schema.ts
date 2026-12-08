@@ -440,6 +440,7 @@ export default defineSchema({
     applicantName: v.string(),
     applicantEmail: v.string(),
     offerJson: v.string(),
+    requestMac: v.optional(v.string()),
     expiresAt: v.number(),
     createdAt: v.number(),
     updatedAt: v.number(),
@@ -465,6 +466,7 @@ export default defineSchema({
       v.literal('ready')
     ),
     materialJson: v.optional(v.string()),
+    claimMac: v.optional(v.string()),
     noAdmissionReserved: v.boolean(),
     locationJson: v.optional(v.string()),
     expiresAt: v.number(),

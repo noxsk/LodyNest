@@ -88,14 +88,23 @@ export function buildContentBoundSigningBytes(input: {
   return Buffer.concat([SIG_BOUND_DOMAIN, ctx, aadLen, input.aad, input.unsigned]);
 }
 
+function isRoostStream(streamId: string): boolean {
+  const local = streamId.slice(streamId.indexOf(':') + 1);
+  return local.startsWith('roost:') || local.includes(':roost:') || local.startsWith('sh:');
+}
+
 function inferUpdatePurposes(streamId: string): E2eeContentPurpose[] {
   const local = streamId.slice(streamId.indexOf(':') + 1);
   if (local.startsWith('flock:') || local.includes(':flock:')) return ['flock-update'];
-  if (local.startsWith('roost:') || local.includes(':roost:')) return ['roost-update'];
+  if (isRoostStream(streamId)) return ['roost-update'];
   return ['doc-update', 'flock-update', 'roost-update'];
 }
 
 function inferSnapshotPurposes(streamId: string): E2eeContentPurpose[] {
+  // Upstream #3872: reject Roost snapshot contexts fail-closed (append-only encrypted updates).
+  if (isRoostStream(streamId)) {
+    throw new Error('unsupported-streams-snapshot: roost streams do not accept snapshots');
+  }
   const local = streamId.slice(streamId.indexOf(':') + 1);
   if (local.startsWith('flock:') || local.includes(':flock:')) return ['flock-snapshot'];
   return ['doc-snapshot', 'flock-snapshot'];

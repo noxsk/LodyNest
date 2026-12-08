@@ -9,7 +9,9 @@ const commit = getGitCommitShort(lodyRoot);
 const sha256File = (filePath) =>
   crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
 
-const requiredPatches = ['@loro-dev__sqlite-riverrun@0.3.0.patch'];
+// Upstream Lody upgraded `@loro-dev/sqlite-riverrun` to 0.5.0 (#3960), retiring the
+// legacy `0.3.0` patch. Keep this list ready for any future mirrored upstream patches.
+const requiredPatches = [];
 
 let failed = 0;
 for (const patchName of requiredPatches) {
@@ -44,6 +46,7 @@ const trackedPackages = [
   'better-auth',
   '@convex-dev/better-auth',
   'loro-crdt',
+  '@loro-dev/loro-repo-engine',
   '@loro-dev/streams-client',
   '@loro-dev/streams-crdt',
   'react',

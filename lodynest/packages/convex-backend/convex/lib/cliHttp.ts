@@ -295,6 +295,7 @@ export const claimE2eeMachinePairingHttp = internalMutation({
     pairingSessionId: v.string(),
     token: v.string(),
     materialJson: v.string(),
+    claimMac: v.optional(v.string()),
     locationJson: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
@@ -318,7 +319,10 @@ export const claimE2eeMachinePairingHttp = internalMutation({
     }
     if (row.status !== 'pending') {
       // Another machine already claimed it -> record conflict per RemoteMachineStatus contract
-      if (row.materialJson !== args.materialJson) {
+      if (
+        row.materialJson !== args.materialJson ||
+        (args.claimMac !== undefined && row.claimMac !== undefined && row.claimMac !== args.claimMac)
+      ) {
         await ctx.db.patch(row._id, {
           status: 'conflict',
           noAdmissionReserved: row.status === 'claimed',
@@ -338,6 +342,7 @@ export const claimE2eeMachinePairingHttp = internalMutation({
     await ctx.db.patch(row._id, {
       status: 'claimed',
       materialJson: args.materialJson,
+      ...(args.claimMac ? { claimMac: args.claimMac } : {}),
       locationJson: args.locationJson,
       updatedAt: Date.now(),
     });

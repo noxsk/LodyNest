@@ -62,18 +62,12 @@ import {
   canUseNativeSystemFolderPicker,
   transformUpstreamAddLocalProjectDialog,
 } from '../../web/src/selfhost-native-folder-picker-policy.ts';
-import { transformUpstreamTodayCompanion } from '../src/local-today-companion-policy.ts';
 import {
   parseValidMachineId,
   readLocalFileMachineId,
   readMachineIdFromDataDirSync,
   transformUpstreamCliService,
 } from '../src/local-file-preview-policy.ts';
-import {
-  collectSourceDocumentStyles,
-  mirrorTodayCompanionDocumentStyles,
-  readStyleElementCss,
-} from '../src/local-today-companion-styles.ts';
 import {
   getDesktopMenuCopy,
   readPreferredSystemLanguagesArg,
@@ -946,154 +940,26 @@ test('local-host loopback CA pinning verification passes strict SPKI check', () 
   }
 });
 
-test('local-today-companion transforms real upstream today-companion.tsx and mirrors body entry stylesheets + CSSOM plugin styles', async () => {
-  const upstreamPath = path.resolve(
+test('upstream TodayCompanion uses PopupWindowShell with full-document stylesheet and CSSOM mirroring', () => {
+  const todayCompanionPath = path.resolve(
     import.meta.dirname,
     '../../../../packages/components/src/components/today/today-companion.tsx'
   );
-  const upstreamSource = fs.readFileSync(upstreamPath, 'utf8');
-  const transformed = transformUpstreamTodayCompanion(
-    upstreamSource,
-    '/abs/local-today-companion-styles.ts'
+  const popupPortalPath = path.resolve(
+    import.meta.dirname,
+    '../../../../packages/components/src/lib/popup-window-portal.tsx'
   );
+  const todaySource = fs.readFileSync(todayCompanionPath, 'utf8');
+  const portalSource = fs.readFileSync(popupPortalPath, 'utf8');
 
-  assert.ok(
-    transformed.includes(
-      'import { mirrorTodayCompanionDocumentStyles } from "/abs/local-today-companion-styles.ts";\n'
-    )
-  );
-  assert.ok(transformed.includes('mirrorTodayCompanionDocumentStyles(window.document, document)'));
-  assert.ok(transformed.includes('stylesReadyRef.current'));
-  assert.equal(transformed.includes("source.head.querySelectorAll('link[rel=\"stylesheet\"], style')"), false);
+  assert.ok(todaySource.includes("from '@/lib/popup-window-portal'"));
+  assert.ok(todaySource.includes('<PopupWindowShell'));
 
-  // Idempotent
-  assert.equal(
-    transformUpstreamTodayCompanion(transformed, '/abs/local-today-companion-styles.ts'),
-    transformed
-  );
-
-  // Windows CRLF checkout compatibility
-  const crlfTodaySource = upstreamSource.replaceAll('\r\n', '\n').replaceAll('\n', '\r\n');
-  assert.equal(
-    transformUpstreamTodayCompanion(crlfTodaySource, '/abs/local-today-companion-styles.ts'),
-    transformed
-  );
-
-  // Guardrail fails loudly if upstream refactors anchors
-  assert.throws(
-    () => transformUpstreamTodayCompanion('export function TodayCompanion() {}', '/abs/x.ts'),
-    /today-companion\.tsx/
-  );
-
-  // Unit-verify style collection & CSSOM rule serialization with synthetic DOM stubs
-  type FakeEl = {
-    tagName: string;
-    href?: string;
-    textContent: string | null;
-    sheet?: { cssRules: Array<{ cssText: string }> } | null;
-    attributes: Record<string, string>;
-    listeners: Record<string, Array<() => void>>;
-    removed?: boolean;
-    setAttribute(k: string, v: string): void;
-    getAttribute(k: string): string | null;
-    removeAttribute(k: string): void;
-    addEventListener(type: string, fn: () => void): void;
-    remove(): void;
-  };
-  const makeEl = (tagName: string, extra?: Partial<FakeEl>): FakeEl => {
-    const el: FakeEl = {
-      tagName,
-      textContent: '',
-      attributes: {},
-      listeners: {},
-      setAttribute(k, v) {
-        this.attributes[k] = v;
-      },
-      getAttribute(k) {
-        return k in this.attributes ? this.attributes[k]! : null;
-      },
-      removeAttribute(k) {
-        delete this.attributes[k];
-      },
-      addEventListener(type, fn) {
-        (this.listeners[type] ??= []).push(fn);
-      },
-      remove() {
-        this.removed = true;
-      },
-      ...extra,
-    };
-    return el;
-  };
-
-  const headStyle = makeEl('STYLE', { textContent: 'html, body { margin: 0; }' });
-  const cssomPluginStyle = makeEl('STYLE', {
-    textContent: '',
-    sheet: { cssRules: [{ cssText: '@layer lody-plugin { .aqua { color: blue; } }' }] },
-  });
-  const bodyEntryLink = makeEl('LINK', {
-    href: 'file:///Applications/LodyNest.app/Contents/Resources/app.asar/out/renderer/assets/main-abc.css',
-  });
-
-  const sourceDoc = {
-    documentElement: Object.assign(makeEl('HTML'), {
-      className: 'dark palette-a',
-      style: { cssText: '--accent: red;' },
-      lang: 'zh-CN',
-      dir: 'ltr',
-      attributes: { 'data-theme': 'dark' } as Record<string, string>,
-    }),
-    head: {
-      querySelectorAll: (sel: string) =>
-        sel === 'link[rel="stylesheet"], style' ? [headStyle, cssomPluginStyle] : [],
-    },
-    body: {
-      querySelectorAll: (sel: string) =>
-        sel === ':scope > link[rel="stylesheet"]' ? [bodyEntryLink] : [],
-    },
-    defaultView: {},
-  } as unknown as Document;
-
-  assert.deepEqual(collectSourceDocumentStyles(sourceDoc), [
-    headStyle,
-    cssomPluginStyle,
-    bodyEntryLink,
-  ]);
-  assert.equal(readStyleElementCss(headStyle as unknown as Element), 'html, body { margin: 0; }');
-  assert.equal(
-    readStyleElementCss(cssomPluginStyle as unknown as Element),
-    '@layer lody-plugin { .aqua { color: blue; } }'
-  );
-
-  const appended: FakeEl[] = [];
-  const targetDoc = {
-    documentElement: Object.assign(makeEl('HTML'), {
-      className: '',
-      style: { cssText: '' },
-      lang: '',
-      dir: '',
-    }),
-    head: {
-      append: (el: FakeEl) => {
-        appended.push(el);
-      },
-    },
-    importNode: (orig: FakeEl) =>
-      makeEl(orig.tagName, { textContent: orig.textContent, sheet: null }),
-  } as unknown as Document;
-
-  const mirrored = mirrorTodayCompanionDocumentStyles(sourceDoc, targetDoc, { readyTimeoutMs: 50 });
-  assert.equal(appended.length, 3);
-  assert.equal(appended[0]!.textContent, 'html, body { margin: 0; }');
-  assert.equal(appended[1]!.textContent, '@layer lody-plugin { .aqua { color: blue; } }');
-  assert.equal(appended[2]!.attributes['href'], bodyEntryLink.href);
-  assert.equal(targetDoc.documentElement.className, 'dark palette-a');
-  assert.equal(targetDoc.documentElement.getAttribute('data-theme'), 'dark');
-
-  // Trigger load on the mirrored <link> and verify waitUntilReady resolves promptly
-  for (const fn of appended[2]!.listeners['load'] ?? []) fn();
-  await mirrored.waitUntilReady();
-  mirrored.dispose();
+  // Ensure upstream PopupWindowShell continues mirroring stylesheets across head + body
+  // (where bootShellPlugin relocates entry CSS) and CSSOM sheet.cssRules for plugin themes.
+  assert.ok(portalSource.includes("source.querySelectorAll('link[rel=\"stylesheet\"], style')"));
+  assert.ok(portalSource.includes('element.sheet?.cssRules'));
+  assert.ok(portalSource.includes('bodyStyleObserver.observe(source.body'));
 });
 
 test('mergeLocalAndMeshWorkspaces stays local without remote peers and upgrades in-place to dual mode with zero lw_* migration', () => {

@@ -9,8 +9,8 @@
     "preview": "vite preview"
   },
   "dependencies": {
-    "@better-auth/electron": "1.6.33",
-    "better-auth": "1.6.33",
+    "@better-auth/electron": "1.7.29",
+    "better-auth": "1.7.29",
     "convex": "^1.33.1",
     "effect": "4.0.2",
     "jotai": "^2.16.0",
