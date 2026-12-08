@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import {
   authorizeMeshRequest,
   grantCoversSession,
@@ -31,6 +32,7 @@ export interface LocalWorkspaceDescriptor {
   workspaceId: string;
   name: string;
   slug: string;
+  role?: string;
 }
 
 export interface LocalSessionSummary {
@@ -57,6 +59,10 @@ export interface LocalCliHostAdapter {
     machineId: string;
     cliOnline: boolean;
     workspaces: LocalWorkspaceDescriptor[];
+    localUserId?: string;
+    cliVersion?: string;
+    pid?: number;
+    homeDir?: string;
   }>;
   listSessions(workspaceId: string): Promise<LocalSessionSummary[]>;
   readSessionHistory(workspaceId: string, sessionId: string): Promise<LocalSessionMessage[]>;
@@ -186,18 +192,62 @@ function unixSocketStreamingHttpRequest(input: {
         headers: {
           ...(input.token ? { [LOCAL_IPC_TOKEN_HEADER]: input.token } : {}),
           ...(input.isControlEndpoint ? { [LOCAL_CONTROL_HEADER]: '1' } : {}),
+          Accept: 'application/x-ndjson, application/json',
           'Content-Type': 'application/json',
           'Content-Length': String(Buffer.byteLength(payload)),
         },
         timeout: input.timeoutMs ?? 30_000,
       },
       (res) => {
+        const statusCode = res.statusCode ?? 0;
         const contentType = String(res.headers['content-type'] ?? '').toLowerCase();
         const isNdjson = contentType.includes('application/x-ndjson');
+        const decoder = new StringDecoder('utf8');
         let lineBuffer = '';
         const chunks: Buffer[] = [];
         let totalBytes = 0;
-        let lastParsed: Record<string, unknown> = { ok: (res.statusCode ?? 0) === 200 };
+        const responses: Record<string, unknown>[] = [];
+        let sawEnvelope = false;
+        let sawComplete = false;
+        let streamError: { error: string; status?: number; details?: unknown } | null = null;
+
+        const handleNdjsonLine = (rawLine: string) => {
+          const line = rawLine.trim();
+          if (!line) return;
+          let parsed: Record<string, unknown>;
+          try {
+            parsed = JSON.parse(line) as Record<string, unknown>;
+          } catch {
+            if (!streamError) {
+              streamError = { error: 'invalid_ndjson_frame' };
+            }
+            return;
+          }
+          if (parsed.kind === 'response' && parsed.response && typeof parsed.response === 'object') {
+            sawEnvelope = true;
+            const inner = parsed.response as Record<string, unknown>;
+            responses.push(inner);
+            input.onChunk?.(inner);
+            return;
+          }
+          if (parsed.kind === 'complete') {
+            sawEnvelope = true;
+            sawComplete = true;
+            return;
+          }
+          if (parsed.kind === 'error') {
+            sawEnvelope = true;
+            streamError = {
+              error: typeof parsed.error === 'string' ? parsed.error : 'session_control_error',
+              ...(typeof parsed.status === 'number' ? { status: parsed.status } : {}),
+              ...(parsed.details !== undefined ? { details: parsed.details } : {}),
+            };
+            return;
+          }
+          // Backward compatibility for mocks/legacy servers streaming bare response frames
+          responses.push(parsed);
+          input.onChunk?.(parsed);
+        };
 
         res.on('data', (c: Buffer) => {
           totalBytes += c.length;
@@ -206,19 +256,12 @@ function unixSocketStreamingHttpRequest(input: {
             return;
           }
           if (isNdjson) {
-            lineBuffer += c.toString('utf8');
+            lineBuffer += decoder.write(c);
             let nl: number;
             while ((nl = lineBuffer.indexOf('\n')) !== -1) {
-              const line = lineBuffer.slice(0, nl).trim();
+              const line = lineBuffer.slice(0, nl);
               lineBuffer = lineBuffer.slice(nl + 1);
-              if (!line) continue;
-              try {
-                const parsed = JSON.parse(line) as Record<string, unknown>;
-                lastParsed = parsed;
-                input.onChunk?.(parsed);
-              } catch {
-                // Ignore malformed NDJSON fragment
-              }
+              handleNdjsonLine(line);
             }
           } else {
             chunks.push(c);
@@ -226,17 +269,39 @@ function unixSocketStreamingHttpRequest(input: {
         });
         res.on('end', () => {
           if (isNdjson) {
-            const tail = lineBuffer.trim();
-            if (tail) {
-              try {
-                const parsed = JSON.parse(tail) as Record<string, unknown>;
-                lastParsed = parsed;
-                input.onChunk?.(parsed);
-              } catch {
-                // Ignore tail error
-              }
+            lineBuffer += decoder.end();
+            handleNdjsonLine(lineBuffer);
+            if (streamError) {
+              resolve({
+                status: streamError.status ?? (statusCode === 200 ? 500 : statusCode),
+                body: {
+                  ok: false,
+                  error: streamError.error,
+                  ...(streamError.details !== undefined ? { details: streamError.details } : {}),
+                },
+              });
+              return;
             }
-            resolve({ status: res.statusCode ?? 0, body: lastParsed });
+            if (sawEnvelope && !sawComplete) {
+              resolve({
+                status: 502,
+                body: { ok: false, error: 'stream_incomplete' },
+              });
+              return;
+            }
+            if (statusCode === 200) {
+              resolve({
+                status: 200,
+                body: { ok: true, responses },
+              });
+              return;
+            }
+            resolve({
+              status: statusCode,
+              body: sawEnvelope
+                ? { ok: false, error: `HTTP ${statusCode}` }
+                : (responses[responses.length - 1] ?? { ok: false, error: `HTTP ${statusCode}` }),
+            });
             return;
           }
           const text = Buffer.concat(chunks).toString('utf8');
@@ -246,7 +311,14 @@ function unixSocketStreamingHttpRequest(input: {
           } catch {
             parsed = { raw: text };
           }
-          resolve({ status: res.statusCode ?? 0, body: parsed });
+          if (statusCode === 200 && parsed.ok === true && Array.isArray(parsed.responses)) {
+            for (const item of parsed.responses) {
+              if (item && typeof item === 'object') {
+                input.onChunk?.(item as Record<string, unknown>);
+              }
+            }
+          }
+          resolve({ status: statusCode, body: parsed });
         });
       }
     );
@@ -289,13 +361,90 @@ function validateSafeRelativePreviewPath(relativePath: string): string {
  * Matches `packages/shared/src/node/local-ipc.ts` verbatim with zero upstream edits.
  */
 export class UpstreamLocalCliIpcAdapter implements LocalCliHostAdapter {
+  private readonly localDataDir: string;
   private readonly runFilePath: string;
   private cachedRunFile: UpstreamLocalRunFile | null = null;
   private cachedMachineId: string | null = null;
 
   constructor(options: { localDataDir: string; runFilePath?: string }) {
+    this.localDataDir = options.localDataDir;
     this.runFilePath =
       options.runFilePath ?? path.join(options.localDataDir, 'run', 'daemon.json');
+  }
+
+  private readSafeRegularFile(filePath: string): string | null {
+    try {
+      const stat = fs.lstatSync(filePath);
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > LOCAL_IPC_MAX_RESPONSE_BODY_BYTES) {
+        return null;
+      }
+      if (process.platform !== 'win32' && typeof process.getuid === 'function') {
+        const uid = process.getuid();
+        if (stat.uid !== uid) return null;
+        const dirStat = fs.lstatSync(path.dirname(filePath));
+        if (!dirStat.isDirectory() || dirStat.isSymbolicLink() || dirStat.uid !== uid) {
+          return null;
+        }
+      }
+      return fs.readFileSync(filePath, 'utf8');
+    } catch {
+      return null;
+    }
+  }
+
+  private readLocalMachineIdFallback(): string | null {
+    const raw = this.readSafeRegularFile(path.join(this.localDataDir, 'machine-id'));
+    const trimmed = raw?.trim() ?? '';
+    return trimmed || null;
+  }
+
+  private readLocalWorkspaceCatalog(): {
+    localUserId?: string;
+    machineId?: string;
+    workspaces: LocalWorkspaceDescriptor[];
+  } | null {
+    const raw = this.readSafeRegularFile(path.join(this.localDataDir, 'workspace-catalog.json'));
+    if (!raw) return null;
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(raw) as Record<string, unknown>;
+    } catch {
+      return null;
+    }
+    const identity =
+      parsed.identity && typeof parsed.identity === 'object'
+        ? (parsed.identity as Record<string, unknown>)
+        : null;
+    const machine =
+      parsed.machine && typeof parsed.machine === 'object'
+        ? (parsed.machine as Record<string, unknown>)
+        : null;
+    const localUserId =
+      typeof identity?.userId === 'string' && identity.userId.trim().startsWith('local:')
+        ? identity.userId.trim()
+        : undefined;
+    const machineId =
+      typeof machine?.machineId === 'string' && machine.machineId.trim()
+        ? machine.machineId.trim()
+        : undefined;
+    const rawList = Array.isArray(parsed.workspaces)
+      ? (parsed.workspaces as Array<Record<string, unknown>>)
+      : [];
+    const workspaces: LocalWorkspaceDescriptor[] = rawList
+      .filter((w) => w && typeof w === 'object' && w.state !== 'remote_missing')
+      .map((w) => {
+        const workspaceId = String(w.workspaceId ?? w.id ?? '').trim();
+        const name = typeof w.name === 'string' && w.name.trim() ? w.name.trim() : 'Local';
+        const slug = typeof w.slug === 'string' && w.slug.trim() ? w.slug.trim() : 'local';
+        const role = typeof w.role === 'string' && w.role.trim() ? w.role.trim() : 'owner';
+        return { workspaceId, name, slug, role };
+      })
+      .filter((w) => Boolean(w.workspaceId));
+    return {
+      ...(localUserId ? { localUserId } : {}),
+      ...(machineId ? { machineId } : {}),
+      workspaces,
+    };
   }
 
   private loadRunFile(): UpstreamLocalRunFile {
@@ -362,7 +511,12 @@ export class UpstreamLocalCliIpcAdapter implements LocalCliHostAdapter {
     machineId: string;
     cliOnline: boolean;
     workspaces: LocalWorkspaceDescriptor[];
+    localUserId?: string;
+    cliVersion?: string;
+    pid?: number;
+    homeDir?: string;
   }> {
+    const catalog = this.readLocalWorkspaceCatalog();
     try {
       const rf = this.loadRunFile();
       const health = await unixSocketHttpRequest({
@@ -373,37 +527,97 @@ export class UpstreamLocalCliIpcAdapter implements LocalCliHostAdapter {
         timeoutMs: 3_000,
       });
       const machineId =
-        (typeof health.body.machineId === 'string' && health.body.machineId) ||
+        (typeof health.body.machineId === 'string' && health.body.machineId.trim()) ||
         rf.machineId ||
         this.cachedMachineId ||
+        catalog?.machineId ||
+        this.readLocalMachineIdFallback() ||
         'local-offline';
+      const cliVersion =
+        (typeof health.body.cliVersion === 'string' && health.body.cliVersion.trim()) ||
+        rf.version ||
+        undefined;
+      const pid =
+        typeof health.body.pid === 'number' && health.body.pid > 0
+          ? health.body.pid
+          : rf.pid > 0
+            ? rf.pid
+            : undefined;
+      const homeDir =
+        typeof health.body.homeDir === 'string' && health.body.homeDir.trim()
+          ? health.body.homeDir.trim()
+          : undefined;
       if (health.status !== 200) {
-        return { machineId, cliOnline: false, workspaces: [] };
+        return {
+          machineId,
+          cliOnline: false,
+          workspaces: catalog?.workspaces ?? [],
+          ...(catalog?.localUserId ? { localUserId: catalog.localUserId } : {}),
+        };
       }
       this.cachedMachineId = machineId;
-      const stateRes = await unixSocketHttpRequest({
-        socketPath: rf.socketPath,
-        token: rf.token,
-        method: 'GET',
-        pathname: '/state',
-        timeoutMs: 3_000,
-      });
-      const rawWorkspaces = Array.isArray(stateRes.body.workspaces)
-        ? (stateRes.body.workspaces as Array<{ id?: string; workspaceId?: string; name?: string; slug?: string }>)
-        : [];
-      const workspaces: LocalWorkspaceDescriptor[] = rawWorkspaces
-        .map((w) => ({
-          workspaceId: w.workspaceId ?? w.id ?? '',
-          name: w.name ?? 'Local',
-          slug: w.slug ?? 'local',
-        }))
+      let rawWorkspaces: Array<{
+        id?: string;
+        workspaceId?: string;
+        name?: string;
+        slug?: string | null;
+        role?: string;
+      }> = [];
+      try {
+        const stateRes = await unixSocketHttpRequest({
+          socketPath: rf.socketPath,
+          token: rf.token,
+          method: 'GET',
+          pathname: '/state',
+          timeoutMs: 3_000,
+        });
+        if (stateRes.status === 200) {
+          // Real upstream Lody CLI `CliRuntimeState` exposes `connectedWorkspaces`
+          // (packages/shared/src/electron-ipc.ts); keep `workspaces` fallback for older/mock probes.
+          if (Array.isArray(stateRes.body.connectedWorkspaces)) {
+            rawWorkspaces = stateRes.body.connectedWorkspaces as typeof rawWorkspaces;
+          } else if (Array.isArray(stateRes.body.workspaces)) {
+            rawWorkspaces = stateRes.body.workspaces as typeof rawWorkspaces;
+          }
+        }
+      } catch {
+        // Fall through to workspace-catalog.json fallback below
+      }
+      const catalogById = new Map((catalog?.workspaces ?? []).map((w) => [w.workspaceId, w]));
+      const fromState: LocalWorkspaceDescriptor[] = rawWorkspaces
+        .map((w) => {
+          const workspaceId = String(w.workspaceId ?? w.id ?? '').trim();
+          const cat = catalogById.get(workspaceId);
+          const name =
+            (typeof w.name === 'string' && w.name.trim()) || cat?.name || 'Local';
+          const slug =
+            (typeof w.slug === 'string' && w.slug.trim()) || cat?.slug || 'local';
+          const role =
+            (typeof w.role === 'string' && w.role.trim()) || cat?.role || 'owner';
+          return { workspaceId, name, slug, role };
+        })
         .filter((w) => Boolean(w.workspaceId));
-      return { machineId, cliOnline: true, workspaces };
+      const workspaces = fromState.length > 0 ? fromState : (catalog?.workspaces ?? []);
+      return {
+        machineId,
+        cliOnline: true,
+        workspaces,
+        ...(catalog?.localUserId ? { localUserId: catalog.localUserId } : {}),
+        ...(cliVersion ? { cliVersion } : {}),
+        ...(pid !== undefined ? { pid } : {}),
+        ...(homeDir ? { homeDir } : {}),
+      };
     } catch {
       return {
-        machineId: this.cachedMachineId ?? this.cachedRunFile?.machineId ?? 'local-offline',
+        machineId:
+          this.cachedMachineId ??
+          this.cachedRunFile?.machineId ??
+          catalog?.machineId ??
+          this.readLocalMachineIdFallback() ??
+          'local-offline',
         cliOnline: false,
-        workspaces: [],
+        workspaces: catalog?.workspaces ?? [],
+        ...(catalog?.localUserId ? { localUserId: catalog.localUserId } : {}),
       };
     }
   }
@@ -576,6 +790,7 @@ export class UpstreamLocalCliIpcAdapter implements LocalCliHostAdapter {
       const sock = net.createConnection(sockPath);
       socket = sock;
       let authenticated = false;
+      const decoder = new StringDecoder('utf8');
       let buffer = '';
 
       sock.on('connect', () => {
@@ -589,7 +804,7 @@ export class UpstreamLocalCliIpcAdapter implements LocalCliHostAdapter {
 
       sock.on('data', (chunk: Buffer) => {
         lastInboundAt = Date.now();
-        buffer += chunk.toString('utf8');
+        buffer += decoder.write(chunk);
         if (Buffer.byteLength(buffer, 'utf8') > DATA_PLANE_MAX_LINE_BYTES) {
           sock.destroy(new Error('Local Data Plane line exceeds frame limit'));
           return;
@@ -687,7 +902,7 @@ export class UpstreamLocalCliIpcAdapter implements LocalCliHostAdapter {
   ): Promise<Record<string, unknown>> {
     const rf = this.loadRunFile();
     const machineId = await this.resolveMachineId(rf);
-    const body = { machineId, ...request };
+    const body = { ...request, machineId };
     const res = await unixSocketStreamingHttpRequest({
       socketPath: rf.controlSocketPath,
       token: rf.token,
@@ -697,10 +912,17 @@ export class UpstreamLocalCliIpcAdapter implements LocalCliHostAdapter {
       onChunk: onResponse,
       timeoutMs: 30_000,
     });
-    if (res.status !== 200) {
-      return { ok: false, error: `Local CLI /session-control failed (HTTP ${res.status})`, details: res.body };
+    if (res.status !== 200 || res.body.ok === false) {
+      return {
+        ok: false,
+        error:
+          typeof res.body.error === 'string' && res.body.error
+            ? res.body.error
+            : `Local CLI /session-control failed (HTTP ${res.status})`,
+        details: res.body,
+      };
     }
-    return res.body;
+    return Array.isArray(res.body.responses) ? res.body : { ok: true, responses: [] };
   }
 
   async sendRawAutomationControl(request: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -712,11 +934,17 @@ export class UpstreamLocalCliIpcAdapter implements LocalCliHostAdapter {
       method: 'POST',
       pathname: '/automation-control',
       isControlEndpoint: true,
-      body: { machineId, ...request },
+      body: { ...request, machineId },
       timeoutMs: 30_000,
     });
     if (res.status !== 200) {
-      return { ok: false, error: `Local CLI /automation-control failed (HTTP ${res.status})` };
+      return {
+        ok: false,
+        error:
+          typeof res.body.error === 'string' && res.body.error
+            ? res.body.error
+            : `Local CLI /automation-control failed (HTTP ${res.status})`,
+      };
     }
     return res.body;
   }
@@ -724,17 +952,28 @@ export class UpstreamLocalCliIpcAdapter implements LocalCliHostAdapter {
   async sendRawMachineRpc(request: Record<string, unknown>): Promise<Record<string, unknown>> {
     const rf = this.loadRunFile();
     const machineId = await this.resolveMachineId(rf);
+    const timeoutMs =
+      typeof request.timeoutMs === 'number' && Number.isFinite(request.timeoutMs) && request.timeoutMs > 0
+        ? request.timeoutMs
+        : 30_000;
     const res = await unixSocketHttpRequest({
       socketPath: rf.controlSocketPath,
       token: rf.token,
       method: 'POST',
       pathname: '/machine-rpc',
       isControlEndpoint: true,
-      body: { machineId, ...request },
-      timeoutMs: 30_000,
+      body: { ...request, machineId },
+      timeoutMs,
     });
     if (res.status !== 200) {
-      return { ok: false, error: `Local CLI /machine-rpc failed (HTTP ${res.status})`, details: res.body };
+      return {
+        ok: false,
+        error:
+          typeof res.body.error === 'string' && res.body.error
+            ? res.body.error
+            : `Local CLI /machine-rpc failed (HTTP ${res.status})`,
+        details: res.body,
+      };
     }
     return res.body;
   }
@@ -748,11 +987,19 @@ export class UpstreamLocalCliIpcAdapter implements LocalCliHostAdapter {
       method: 'POST',
       pathname: '/local-project-control',
       isControlEndpoint: true,
-      body: { machineId, ...request },
+      body: { ...request, machineId },
       timeoutMs: 30_000,
     });
     if (res.status !== 200) {
-      return { ok: false, error: `Local CLI /local-project-control failed (HTTP ${res.status})` };
+      return {
+        ok: false,
+        ...(typeof request.type === 'string' ? { type: request.type } : {}),
+        error:
+          typeof res.body.error === 'string' && res.body.error
+            ? res.body.error
+            : `Local CLI /local-project-control failed (HTTP ${res.status})`,
+        ...(typeof res.body.message === 'string' ? { message: res.body.message } : {}),
+      };
     }
     return res.body;
   }
@@ -826,6 +1073,31 @@ const READ_ONLY_LOCAL_PROJECT_OPS = new Set([
   'readFile',
   'stat',
   'list',
+  'local-project/list',
+  'local-project/list-roots',
+  'local-project/browse-dir',
+  'local-project/removal-preflight',
+  'local-project/git-state',
+  'local-project/list-branches',
+  'local-project/list-files',
+  'local-project/search-files',
+  'local-project/list-dir',
+  'local-project/list-skills',
+  'local-project/list-global-skills',
+  'local-project/read-file',
+  'local-project/get-worktree-setup',
+  'local-project/get-worktree-cleanup',
+  'worktree/list-files',
+  'worktree/read-file',
+]);
+
+/** Upstream `.strict()` LocalProjectControlRequest variants that forbid a top-level `workspaceId` field. */
+const LOCAL_PROJECT_NO_WORKSPACE_ID_TYPES = new Set([
+  'local-project/list',
+  'local-project/list-roots',
+  'local-project/add',
+  'worktree/list-files',
+  'worktree/read-file',
 ]);
 
 function extractSessionIdFromDataPlaneRoom(room: unknown): string | null {
@@ -1192,7 +1464,9 @@ export class MeshHostCliSidecar {
             workspaceId: ws.workspaceId,
             action: 'read',
           });
-          const sessions = await this.deps.localHostAdapter.listSessions(ws.workspaceId);
+          const sessions = info.cliOnline
+            ? await this.deps.localHostAdapter.listSessions(ws.workspaceId).catch(() => [])
+            : [];
           result.push({
             ...ws,
             hostDeviceId,
@@ -1220,7 +1494,9 @@ export class MeshHostCliSidecar {
           workspaceId: ws.workspaceId,
           action: 'read',
         });
-        const allSessions = await this.deps.localHostAdapter.listSessions(ws.workspaceId);
+        const allSessions = info.cliOnline
+          ? await this.deps.localHostAdapter.listSessions(ws.workspaceId).catch(() => [])
+          : [];
         const visibleSessions = allSessions.filter((s) =>
           wsGrants.some((g) => grantCoversSession(g, ws.workspaceId, s.sessionId))
         );
@@ -1627,7 +1903,13 @@ export class MeshHostCliSidecar {
         err.code = 'unsupported';
         throw err;
       }
-      const sanitizedCmd = sessionId ? pinVerifiedSessionId(command, sessionId) : { ...command };
+      const sanitizedCmd =
+        sessionId && cmdType !== 'cancel' && cmdType !== 'show'
+          ? pinVerifiedSessionId(command, sessionId)
+          : { ...command };
+      if (cmdType === 'cancel' || cmdType === 'show') {
+        delete sanitizedCmd.sessionId;
+      }
       return await this.deps.localHostAdapter.sendRawAutomationControl({
         workspaceId,
         command: {
@@ -1797,9 +2079,13 @@ export class MeshHostCliSidecar {
         throw err;
       }
       const sanitizedCtrl = sessionId ? pinVerifiedSessionId(controlReq, sessionId) : { ...controlReq };
+      if (LOCAL_PROJECT_NO_WORKSPACE_ID_TYPES.has(opType)) {
+        delete sanitizedCtrl.workspaceId;
+      } else if (workspaceId) {
+        sanitizedCtrl.workspaceId = workspaceId;
+      }
       return await this.deps.localHostAdapter.sendRawLocalProjectControl({
         ...sanitizedCtrl,
-        workspaceId,
         ...(requireOwnerToolApproval ? { requireOwnerToolApproval: true } : {}),
       });
     }
