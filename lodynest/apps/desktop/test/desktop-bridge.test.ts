@@ -47,6 +47,12 @@ import {
   shouldShowLodyNestLocalInterconnectGuide,
 } from '../../web/src/selfhost-daemon-installation.ts';
 import {
+  formatCompactFilePath,
+  formatWebSessionTimestamp,
+  isInvalidPasskeyRpIdInput,
+  parseWebSessionUserAgent,
+} from '../../web/src/selfhost-mesh-web-format.ts';
+import {
   buildLodyNestAboutLinks,
   LODYNEST_DOCKER_URL,
   LODYNEST_ISSUES_URL,
@@ -1414,4 +1420,69 @@ test('local-file-preview-policy transforms real upstream cli-service.ts cleanly 
     () => transformUpstreamCliService('export class CliService {}', '/abs/x.ts'),
     /cli-service\.ts/
   );
+});
+
+test('selfhost-mesh-web-format parses browser sessions, validates Passkey RP IDs, and formats compact paths/timestamps', () => {
+  // User-Agent parsing across desktop, mobile, and non-browser clients
+  assert.deepEqual(
+    parseWebSessionUserAgent(
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+    ),
+    { label: 'Chrome · macOS', browser: 'Chrome', os: 'macOS', deviceKind: 'desktop' }
+  );
+  assert.deepEqual(
+    parseWebSessionUserAgent(
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1'
+    ),
+    { label: 'Safari · iOS', browser: 'Safari', os: 'iOS', deviceKind: 'mobile' }
+  );
+  assert.deepEqual(
+    parseWebSessionUserAgent(
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0'
+    ),
+    { label: 'Edge · Windows', browser: 'Edge', os: 'Windows', deviceKind: 'desktop' }
+  );
+  assert.deepEqual(
+    parseWebSessionUserAgent(
+      'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36'
+    ),
+    { label: 'Chrome · Android', browser: 'Chrome', os: 'Android', deviceKind: 'mobile' }
+  );
+  assert.deepEqual(parseWebSessionUserAgent('curl/8.7.1'), {
+    label: 'curl/8.7.1',
+    browser: null,
+    os: null,
+    deviceKind: 'unknown',
+  });
+  assert.deepEqual(parseWebSessionUserAgent(''), {
+    label: 'Browser',
+    browser: null,
+    os: null,
+    deviceKind: 'unknown',
+  });
+
+  // Passkey RP ID validation aligns with backend WebAuthn rules
+  assert.equal(isInvalidPasskeyRpIdInput(''), false);
+  assert.equal(isInvalidPasskeyRpIdInput('my-mac.tailnet.ts.net'), false);
+  assert.equal(isInvalidPasskeyRpIdInput('localhost'), false);
+  assert.equal(isInvalidPasskeyRpIdInput('192.168.0.31'), true);
+  assert.equal(isInvalidPasskeyRpIdInput('::1'), true);
+  assert.equal(isInvalidPasskeyRpIdInput('https://lody.example.com'), true);
+  assert.equal(isInvalidPasskeyRpIdInput('lody.example.com:8787'), true);
+  assert.equal(isInvalidPasskeyRpIdInput('*.example.com'), true);
+
+  // Compact file path formatting preserves parent directory and filename
+  assert.equal(
+    formatCompactFilePath('/etc/letsencrypt/live/lody.example.com/fullchain.pem', 34),
+    '…/lody.example.com/fullchain.pem'
+  );
+  assert.equal(formatCompactFilePath('/etc/ssl/cert.pem', 34), '/etc/ssl/cert.pem');
+
+  // Same-day vs different-day timestamp formatting (deterministic injected clock)
+  const sameDayNow = new Date(2026, 11, 8, 20, 15, 0).getTime();
+  const sameDayTarget = new Date(2026, 11, 8, 9, 5, 0).getTime();
+  const prevDayTarget = new Date(2026, 11, 7, 23, 45, 0).getTime();
+  assert.equal(formatWebSessionTimestamp(sameDayTarget, sameDayNow), '09:05');
+  assert.equal(formatWebSessionTimestamp(prevDayTarget, sameDayNow), '12-07 23:45');
+  assert.equal(formatWebSessionTimestamp(null, sameDayNow), '');
 });

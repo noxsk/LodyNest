@@ -2,13 +2,16 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   AlertCircle,
+  ArrowUpRight,
   Check,
   ChevronDown,
   ChevronRight,
   Copy,
+  Fingerprint,
   Globe,
   KeyRound,
   Laptop,
+  Lock,
   Network,
   Play,
   Plus,
@@ -17,6 +20,7 @@ import {
   ShieldAlert,
   ShieldBan,
   ShieldCheck,
+  Smartphone,
   Square,
   Trash2,
   UserPlus,
@@ -37,6 +41,7 @@ import {
 } from '@lody/ui/tokens/scales.stylex';
 import { Button } from '@lody/ui/button';
 import { Input } from '@lody/ui/input';
+import { PasswordInput } from '@lody/ui/password-input';
 import { Spinner } from '@lody/ui/spinner';
 import { Switch } from '@lody/ui/switch';
 import {
@@ -46,11 +51,18 @@ import {
 } from '@/components/settings/compact-layout';
 import { SettingsPageLead } from '@/components/settings/settings-page-header';
 import { settingContainerClass } from '@/components/settings';
+import { openExternalUrl } from '@/lib/native-browser';
 import {
   getDesktopBridge,
   type DesktopMeshStateSnapshot,
 } from './desktop-bridge';
 import { ensureLodyNestI18nOverlay } from './lodynest-i18n';
+import {
+  formatCompactFilePath,
+  formatWebSessionTimestamp,
+  isInvalidPasskeyRpIdInput,
+  parseWebSessionUserAgent,
+} from './selfhost-mesh-web-format';
 
 ensureLodyNestI18nOverlay();
 
@@ -572,6 +584,145 @@ const styles = stylex.create({
     lineHeight: uiText.captionLeading,
     color: colors.tertiaryLabel,
   },
+  webSectionWrap: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[1.5],
+  },
+  sectionFooterNote: {
+    margin: 0,
+    paddingInline: space[1],
+    fontSize: uiText.captionSize,
+    lineHeight: uiText.captionLeading,
+    color: colors.tertiaryLabel,
+  },
+  deviceIconBadgeActive: {
+    backgroundColor: `color-mix(in oklab, ${colors.success} 12%, transparent)`,
+    borderColor: `color-mix(in oklab, ${colors.success} 28%, transparent)`,
+    color: colors.success,
+  },
+  compactList: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[1.5],
+  },
+  urlKindTag: {
+    minWidth: '58px',
+    justifyContent: 'center',
+    flexShrink: 0,
+  },
+  urlActions: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: space[1],
+    flexShrink: 0,
+  },
+  attachedPanelWrap: {
+    paddingInline: space[4],
+    paddingBottom: space[3],
+    paddingTop: 0,
+  },
+  subPanel: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[3],
+    padding: space[3],
+    borderRadius: radius.medium,
+    cornerShape: corner.shape,
+    backgroundColor: `color-mix(in oklab, transparent, ${colors.label} 3%)`,
+  },
+  subPanelDivider: {
+    paddingTop: space[3],
+    borderTopWidth: '1px',
+    borderTopStyle: 'solid',
+    borderTopColor: colors.separator,
+  },
+  subPanelRow: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[3],
+  },
+  subPanelRowText: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '2px',
+    minWidth: 0,
+    flex: 1,
+  },
+  subPanelRowTitle: {
+    margin: 0,
+    fontSize: uiText.subheadlineSize,
+    lineHeight: uiText.subheadlineLeading,
+    fontWeight: 500,
+    color: colors.label,
+  },
+  subPanelRowTitleDisabled: {
+    color: colors.tertiaryLabel,
+  },
+  sectionSubHeading: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: space[1.5],
+    fontSize: uiText.subheadlineSize,
+    lineHeight: uiText.subheadlineLeading,
+    fontWeight: 600,
+    color: colors.label,
+  },
+  recordList: {
+    display: 'flex',
+    flexDirection: 'column',
+  },
+  recordRow: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[3],
+    paddingBlock: space[2],
+    minWidth: 0,
+  },
+  recordRowRuled: {
+    borderTopWidth: '1px',
+    borderTopStyle: 'solid',
+    borderTopColor: colors.separator,
+  },
+  recordIdentity: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[3],
+    minWidth: 0,
+    flex: 1,
+  },
+  recordText: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '2px',
+    minWidth: 0,
+    flex: 1,
+  },
+  recordTitleRow: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: space[1.5],
+    minWidth: 0,
+  },
+  recordTitle: {
+    margin: 0,
+    fontSize: uiText.subheadlineSize,
+    lineHeight: uiText.subheadlineLeading,
+    fontWeight: 500,
+    color: colors.label,
+  },
+  recordSub: {
+    margin: 0,
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    color: colors.secondaryLabel,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
   icon14: {
     width: '14px',
     height: '14px',
@@ -633,13 +784,20 @@ export function LodyNestMeshSettingsBody(): React.ReactElement {
   const [grantRelayOnly, setGrantRelayOnly] = useState(true);
   const [grantIncludeFuture, setGrantIncludeFuture] = useState(false);
 
-  // LodyNest Web (8787 Mesh Native Web) form state
-  const [showWebPanel, setShowWebPanel] = useState(false);
+  // LodyNest Web (HTTPS Mesh Native Web) form & progressive-disclosure state
+  const [showWebSetup, setShowWebSetup] = useState(false);
+  const [webSetupMode, setWebSetupMode] = useState<'password' | 'passkey-only'>('password');
+  const [editingWebPassword, setEditingWebPassword] = useState(false);
+  const [showPasskeyPanel, setShowPasskeyPanel] = useState(false);
+  const [showRestorePasswordForm, setShowRestorePasswordForm] = useState(false);
+  const [showCustomTlsForm, setShowCustomTlsForm] = useState(false);
   const [webPasswordInput, setWebPasswordInput] = useState('');
+  const [webRestorePasswordInput, setWebRestorePasswordInput] = useState('');
   const [webRpIdInput, setWebRpIdInput] = useState('');
   const [webCertPathInput, setWebCertPathInput] = useState('');
   const [webKeyPathInput, setWebKeyPathInput] = useState('');
   const [generatedEnrollUrl, setGeneratedEnrollUrl] = useState<string | null>(null);
+  const [generatedEnrollExpiresAt, setGeneratedEnrollExpiresAt] = useState<number | null>(null);
   const [confirmWebReset, setConfirmWebReset] = useState(false);
 
   useEffect(() => {
@@ -663,7 +821,6 @@ export function LodyNestMeshSettingsBody(): React.ReactElement {
         setWebRpIdInput(s.web.passkeyRpId ?? '');
         setWebCertPathInput(s.web.customTlsCertPath ?? '');
         setWebKeyPathInput(s.web.customTlsKeyPath ?? '');
-        if (s.web.enabled) setShowWebPanel(true);
       }
     });
     const unsub = bridge.onMeshStateChange?.((next) => {
@@ -674,6 +831,42 @@ export function LodyNestMeshSettingsBody(): React.ReactElement {
       unsub?.();
     };
   }, [bridge]);
+
+  // Keep Passkey RP ID and Custom TLS inputs in sync with live snapshots when their editors are closed
+  useEffect(() => {
+    const web = snap?.web;
+    if (!web) return;
+    if (!showPasskeyPanel && !showWebSetup) {
+      setWebRpIdInput(web.passkeyRpId ?? '');
+    }
+    if (!showCustomTlsForm) {
+      setWebCertPathInput(web.customTlsCertPath ?? '');
+      setWebKeyPathInput(web.customTlsKeyPath ?? '');
+    }
+  }, [
+    snap?.web?.passkeyRpId,
+    snap?.web?.customTlsCertPath,
+    snap?.web?.customTlsKeyPath,
+    showPasskeyPanel,
+    showWebSetup,
+    showCustomTlsForm,
+  ]);
+
+  // Clear expired Passkey enroll links automatically once expiresAt passes
+  useEffect(() => {
+    if (!generatedEnrollUrl || !generatedEnrollExpiresAt) return undefined;
+    const remainingMs = generatedEnrollExpiresAt - Date.now();
+    if (remainingMs <= 0) {
+      setGeneratedEnrollUrl(null);
+      setGeneratedEnrollExpiresAt(null);
+      return undefined;
+    }
+    const timer = setTimeout(() => {
+      setGeneratedEnrollUrl(null);
+      setGeneratedEnrollExpiresAt(null);
+    }, remainingMs + 250);
+    return () => clearTimeout(timer);
+  }, [generatedEnrollUrl, generatedEnrollExpiresAt]);
 
   // Clear expired activePairing banners automatically once expiresAt passes
   useEffect(() => {
@@ -1085,215 +1278,362 @@ export function LodyNestMeshSettingsBody(): React.ReactElement {
   const renderWebAccessSection = () => {
     const web = snap?.web;
     if (!web) return null;
+
     const verifiedPasskeys = web.passkeys.filter((p) => p.verifiedAssertion);
+    const canQuickEnable =
+      web.hasPassword ||
+      (web.authMode === 'passkey-only' &&
+        (verifiedPasskeys.length > 0 || web.hasPendingEnrollToken));
     const canTogglePasskeyOnly = web.authMode === 'passkey-only' || verifiedPasskeys.length > 0;
-    const isIpRpId = /^(\d{1,3}\.){3}\d{1,3}$/.test(webRpIdInput.trim()) || webRpIdInput.includes(':');
+    const isInvalidRpId = isInvalidPasskeyRpIdInput(webRpIdInput);
+    const webRpIdDirty = webRpIdInput.trim().toLowerCase() !== (web.passkeyRpId ?? '').toLowerCase();
+    const webTlsDirty =
+      webCertPathInput.trim() !== (web.customTlsCertPath ?? '') ||
+      webKeyPathInput.trim() !== (web.customTlsKeyPath ?? '');
+    const webPort = web.listenPort ?? snap?.listenPort ?? snap?.preferences.port ?? 8787;
+
+    const authModeLabel =
+      web.authMode === 'passkey-only'
+        ? t('settings.mesh.webAuthModePasskeyOnly')
+        : web.passkeys.length > 0 || web.authMode === 'password-and-passkey'
+          ? t('settings.mesh.webAuthModePasswordAndPasskey')
+          : t('settings.mesh.webAuthModePassword');
+
+    const passkeyConfigured = web.passkeys.length > 0 || Boolean(web.passkeyRpId);
+    const passkeySummaryParts: string[] = [];
+    if (web.passkeyRpId) {
+      passkeySummaryParts.push(web.passkeyRpId);
+    }
+    if (web.authMode === 'passkey-only') {
+      passkeySummaryParts.push(t('settings.mesh.webAuthModePasskeyOnly'));
+    } else if (web.passkeys.length > 0) {
+      passkeySummaryParts.push(t('settings.mesh.webAuthModePasswordAndPasskey'));
+    }
+    const passkeyHelperText =
+      passkeySummaryParts.length > 0
+        ? passkeySummaryParts.join(' · ')
+        : t('settings.mesh.webPasskeyUnconfiguredHelper');
+
+    const hasCredentials = web.hasPassword || web.passkeys.length > 0;
+    const showTlsRow = web.enabled || Boolean(web.customTlsCertPath);
+    const showEmergencyResetRow = web.enabled || hasCredentials;
+
+    const handleDisableWeb = () =>
+      void runAction('web-disable', async () => {
+        const next = await bridge?.disableMeshWeb?.();
+        if (next) setSnap(next);
+        setGeneratedEnrollUrl(null);
+        setGeneratedEnrollExpiresAt(null);
+        setEditingWebPassword(false);
+        setShowRestorePasswordForm(false);
+        setConfirmWebReset(false);
+        setNotice(t('settings.mesh.webSavedNotice'));
+      });
+
+    const handleQuickEnableWeb = () =>
+      void runAction('web-enable', async () => {
+        const res = await bridge?.enableMeshWeb?.({});
+        if (res?.snapshot) setSnap(res.snapshot);
+        setNotice(t('settings.mesh.webSavedNotice'));
+      });
 
     return (
-      <CompactSection title={t('settings.mesh.webSection')} boxed>
-        <div {...stylex.props(styles.sectionBlock)}>
-          <div {...stylex.props(styles.fieldHeader)}>
-            <button
-              type="button"
-              onClick={() => setShowWebPanel((v) => !v)}
-              {...stylex.props(styles.disclosureBtn)}
-            >
-              {showWebPanel ? (
-                <ChevronDown {...stylex.props(styles.icon14)} />
-              ) : (
-                <ChevronRight {...stylex.props(styles.icon14)} />
-              )}
-              <Globe {...stylex.props(styles.icon14)} aria-hidden="true" />
-              {t('settings.mesh.webToggleLabel')}
-            </button>
+      <div {...stylex.props(styles.webSectionWrap)}>
+        <CompactSection
+          title={t('settings.mesh.webSection')}
+          headerRight={
             <span
               {...stylex.props(
                 styles.modeBadge,
                 web.enabled ? styles.modeBadgeActive : undefined
               )}
             >
+              <span
+                {...stylex.props(
+                  styles.statusDot,
+                  web.enabled ? styles.dotRunning : styles.dotStopped
+                )}
+              />
               {web.enabled
                 ? t('settings.mesh.webEnabledBadge')
                 : t('settings.mesh.webDisabledBadge')}
             </span>
+          }
+          boxed
+        >
+          {/* 1. Primary Toggle & Guided Initial Setup */}
+          <div key="web-toggle">
+            <CompactRow
+              leading={
+                <span
+                  {...stylex.props(
+                    styles.deviceIconBadge,
+                    web.enabled && styles.deviceIconBadgeActive
+                  )}
+                >
+                  <Globe {...stylex.props(styles.icon14)} aria-hidden="true" />
+                </span>
+              }
+              label={t('settings.mesh.webToggleLabel')}
+              helper={
+                web.enabled
+                  ? `HTTPS :${webPort} · ${authModeLabel}`
+                  : t('settings.mesh.webLead')
+              }
+            >
+              {web.enabled || canQuickEnable ? (
+                <Switch
+                  checked={web.enabled}
+                  disabled={
+                    busy || (web.enabled ? !bridge?.disableMeshWeb : !bridge?.enableMeshWeb)
+                  }
+                  onCheckedChange={(checked) => {
+                    if (checked) {
+                      handleQuickEnableWeb();
+                    } else {
+                      handleDisableWeb();
+                    }
+                  }}
+                />
+              ) : (
+                <Button
+                  size="small"
+                  variant={showWebSetup ? 'ghost' : 'primary'}
+                  disabled={busy || !bridge?.enableMeshWeb}
+                  onClick={() => {
+                    setShowWebSetup((v) => !v);
+                    setWebPasswordInput('');
+                  }}
+                >
+                  {showWebSetup
+                    ? t('settings.mesh.webResetCancelButton')
+                    : t('settings.mesh.webEnableButton')}
+                </Button>
+              )}
+            </CompactRow>
+
+            {!web.enabled && showWebSetup ? (
+              <div {...stylex.props(styles.attachedPanelWrap)}>
+                <div {...stylex.props(styles.subPanel)}>
+                  <div {...stylex.props(styles.segmentedTrack2)} role="tablist">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={webSetupMode === 'password'}
+                      onClick={() => setWebSetupMode('password')}
+                      {...stylex.props(
+                        styles.segmentedItem,
+                        webSetupMode === 'password' && styles.segmentedItemActive
+                      )}
+                    >
+                      <Lock {...stylex.props(styles.icon14)} aria-hidden="true" />
+                      {t('settings.mesh.webSetupModePassword')}
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={webSetupMode === 'passkey-only'}
+                      onClick={() => setWebSetupMode('passkey-only')}
+                      {...stylex.props(
+                        styles.segmentedItem,
+                        webSetupMode === 'passkey-only' && styles.segmentedItemActive
+                      )}
+                    >
+                      <Fingerprint {...stylex.props(styles.icon14)} aria-hidden="true" />
+                      {t('settings.mesh.webSetupModePasskeyOnly')}
+                    </button>
+                  </div>
+
+                  {webSetupMode === 'password' ? (
+                    <div {...stylex.props(styles.formStack)}>
+                      <div {...stylex.props(styles.fieldGroup)}>
+                        <label {...stylex.props(styles.fieldLabel)}>
+                          {t('settings.mesh.webPasswordLabel')}
+                        </label>
+                        <PasswordInput
+                          size="small"
+                          className={stylex.props(styles.inputFull).className}
+                          placeholder={t('settings.mesh.webPasswordPlaceholder')}
+                          value={webPasswordInput}
+                          onChange={(e) => setWebPasswordInput(e.target.value)}
+                        />
+                      </div>
+                      <p {...stylex.props(styles.panelDesc)}>
+                        {t('settings.mesh.webToggleHelper')}
+                      </p>
+                      <div {...stylex.props(styles.cardFooterEnd)}>
+                        <Button
+                          size="small"
+                          variant="ghost"
+                          disabled={busy}
+                          onClick={() => {
+                            setShowWebSetup(false);
+                            setWebPasswordInput('');
+                          }}
+                        >
+                          {t('settings.mesh.webResetCancelButton')}
+                        </Button>
+                        <Button
+                          size="small"
+                          variant="primary"
+                          disabled={busy || webPasswordInput.length < 8 || !bridge?.enableMeshWeb}
+                          onClick={() =>
+                            void runAction('web-enable', async () => {
+                              const res = await bridge?.enableMeshWeb?.({
+                                password: webPasswordInput,
+                              });
+                              if (res?.snapshot) setSnap(res.snapshot);
+                              setWebPasswordInput('');
+                              setShowWebSetup(false);
+                              setNotice(t('settings.mesh.webSavedNotice'));
+                            })
+                          }
+                        >
+                          {busyAction === 'web-enable' ? <Spinner size="small" /> : null}
+                          {t('settings.mesh.webEnableButton')}
+                        </Button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div {...stylex.props(styles.formStack)}>
+                      <div {...stylex.props(styles.fieldGroup)}>
+                        <label {...stylex.props(styles.fieldLabel)}>
+                          {t('settings.mesh.webPasskeyRpIdLabel')}
+                        </label>
+                        <Input
+                          size="small"
+                          xstyle={styles.inputFull}
+                          placeholder={t('settings.mesh.webPasskeyRpIdPlaceholder')}
+                          value={webRpIdInput}
+                          onChange={(e) => setWebRpIdInput(e.target.value)}
+                        />
+                      </div>
+                      {isInvalidRpId ? (
+                        <div {...stylex.props(styles.alertBanner, styles.alertWarning)}>
+                          <div {...stylex.props(styles.alertLeft)}>
+                            <ShieldAlert {...stylex.props(styles.icon16)} aria-hidden="true" />
+                            <span>{t('settings.mesh.webPasskeyRpIdHint')}</span>
+                          </div>
+                        </div>
+                      ) : (
+                        <p {...stylex.props(styles.panelDesc)}>
+                          {t('settings.mesh.webPasskeyRpIdHint')}
+                        </p>
+                      )}
+                      <div {...stylex.props(styles.cardFooterEnd)}>
+                        <Button
+                          size="small"
+                          variant="ghost"
+                          disabled={busy}
+                          onClick={() => setShowWebSetup(false)}
+                        >
+                          {t('settings.mesh.webResetCancelButton')}
+                        </Button>
+                        <Button
+                          size="small"
+                          variant="primary"
+                          disabled={
+                            busy ||
+                            !webRpIdInput.trim() ||
+                            isInvalidRpId ||
+                            !bridge?.enableMeshWeb
+                          }
+                          onClick={() =>
+                            void runAction('web-enable-passkey-only', async () => {
+                              const res = await bridge?.enableMeshWeb?.({
+                                passkeyOnly: true,
+                                rpId: webRpIdInput.trim(),
+                              });
+                              if (res?.snapshot) setSnap(res.snapshot);
+                              if (res?.enrollUrl) {
+                                setGeneratedEnrollUrl(res.enrollUrl);
+                                setGeneratedEnrollExpiresAt(
+                                  res.enrollTokenExpiresAt ?? Date.now() + 5 * 60_000
+                                );
+                                setShowPasskeyPanel(true);
+                              }
+                              setShowWebSetup(false);
+                              setNotice(t('settings.mesh.webSavedNotice'));
+                            })
+                          }
+                        >
+                          {busyAction === 'web-enable-passkey-only' ? (
+                            <Spinner size="small" />
+                          ) : null}
+                          {t('settings.mesh.webPasskeyOnlyInitialButton')}
+                        </Button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+            ) : null}
           </div>
 
-          <p {...stylex.props(styles.panelDesc)}>{t('settings.mesh.webLead')}</p>
-
-          {showWebPanel ? (
-            <div {...stylex.props(styles.formStack)}>
-              {/* Enable / Disable + Password */}
-              <div {...stylex.props(styles.formGrid2)}>
-                <div {...stylex.props(styles.fieldGroup)}>
-                  <label {...stylex.props(styles.fieldLabel)}>
-                    {t('settings.mesh.webPasswordLabel')}
-                  </label>
-                  <Input
-                    size="small"
-                    type="password"
-                    xstyle={styles.inputFull}
-                    placeholder={t('settings.mesh.webPasswordPlaceholder')}
-                    value={webPasswordInput}
-                    onChange={(e) => setWebPasswordInput(e.target.value)}
-                  />
-                </div>
-                <div {...stylex.props(styles.fieldGroup)}>
-                  <label {...stylex.props(styles.fieldLabel)}>
-                    {t('settings.mesh.webPasskeyRpIdLabel')}
-                  </label>
-                  <Input
-                    size="small"
-                    xstyle={styles.inputFull}
-                    placeholder={t('settings.mesh.webPasskeyRpIdPlaceholder')}
-                    value={webRpIdInput}
-                    onChange={(e) => setWebRpIdInput(e.target.value)}
-                  />
-                </div>
-              </div>
-
-              {isIpRpId ? (
-                <div {...stylex.props(styles.alertBanner, styles.alertWarning)}>
-                  <div {...stylex.props(styles.alertLeft)}>
-                    <ShieldAlert {...stylex.props(styles.icon16)} aria-hidden="true" />
-                    <span>{t('settings.mesh.webPasskeyRpIdHint')}</span>
-                  </div>
-                </div>
-              ) : (
-                <p {...stylex.props(styles.panelDesc)}>{t('settings.mesh.webPasskeyRpIdHint')}</p>
-              )}
-
-              <div {...stylex.props(styles.cardFooterEnd)}>
-                {web.enabled ? (
-                  <>
-                    <Button
-                      size="small"
-                      variant="secondary"
-                      disabled={busy || webPasswordInput.length < 8 || !bridge?.setMeshWebPassword}
-                      onClick={() =>
-                        void runAction('web-password', async () => {
-                          const next = await bridge?.setMeshWebPassword?.(webPasswordInput);
-                          if (next) setSnap(next);
-                          setWebPasswordInput('');
-                          setNotice(t('settings.mesh.webSavedNotice'));
-                        })
-                      }
-                    >
-                      {t('settings.mesh.webUpdatePasswordButton')}
-                    </Button>
-                    <Button
-                      size="small"
-                      variant="secondary"
-                      disabled={busy || isIpRpId || !bridge?.setMeshWebPasskeyRpConfig}
-                      onClick={() =>
-                        void runAction('web-rpid', async () => {
-                          const next = await bridge?.setMeshWebPasskeyRpConfig?.({
-                            rpId: webRpIdInput.trim() || null,
-                          });
-                          if (next) setSnap(next);
-                          setNotice(t('settings.mesh.webSavedNotice'));
-                        })
-                      }
-                    >
-                      {t('settings.mesh.webSaveRpIdButton')}
-                    </Button>
-                    <Button
-                      size="small"
-                      variant="ghost"
-                      tone="destructive"
-                      disabled={busy || !bridge?.disableMeshWeb}
-                      onClick={() =>
-                        void runAction('web-disable', async () => {
-                          const next = await bridge?.disableMeshWeb?.();
-                          if (next) setSnap(next);
-                          setGeneratedEnrollUrl(null);
-                          setNotice(t('settings.mesh.webSavedNotice'));
-                        })
-                      }
-                    >
-                      {t('settings.mesh.webDisableButton')}
-                    </Button>
-                  </>
-                ) : (
-                  <>
-                    <Button
-                      size="small"
-                      variant="secondary"
-                      disabled={
-                        busy ||
-                        !webRpIdInput.trim() ||
-                        isIpRpId ||
-                        !bridge?.enableMeshWeb
-                      }
-                      onClick={() =>
-                        void runAction('web-enable-passkey-only', async () => {
-                          const res = await bridge?.enableMeshWeb?.({
-                            passkeyOnly: true,
-                            rpId: webRpIdInput.trim(),
-                          });
-                          if (res?.snapshot) setSnap(res.snapshot);
-                          if (res?.enrollUrl) setGeneratedEnrollUrl(res.enrollUrl);
-                          setNotice(t('settings.mesh.webSavedNotice'));
-                        })
-                      }
-                    >
-                      {t('settings.mesh.webPasskeyOnlyInitialButton')}
-                    </Button>
-                    <Button
-                      size="small"
-                      variant="primary"
-                      disabled={
-                        busy ||
-                        (!web.hasPassword && webPasswordInput.length < 8) ||
-                        !bridge?.enableMeshWeb
-                      }
-                      onClick={() =>
-                        void runAction('web-enable', async () => {
-                          const res = await bridge?.enableMeshWeb?.({
-                            ...(webPasswordInput ? { password: webPasswordInput } : {}),
-                            ...(webRpIdInput.trim() && !isIpRpId ? { rpId: webRpIdInput.trim() } : {}),
-                          });
-                          if (res?.snapshot) setSnap(res.snapshot);
-                          setWebPasswordInput('');
-                          setNotice(t('settings.mesh.webSavedNotice'));
-                        })
-                      }
-                    >
-                      {t('settings.mesh.webEnableButton')}
-                    </Button>
-                  </>
-                )}
-              </div>
-
-              {/* Web URLs + Bootstrap CA URL */}
-              {web.enabled && web.urls.length > 0 ? (
-                <div {...stylex.props(styles.fieldGroup)}>
-                  <span {...stylex.props(styles.fieldLabel)}>
-                    {t('settings.mesh.webUrlsLabel')}
-                  </span>
-                  {web.urls.map((url) => (
+          {/* 2. Access URLs + Root CA Trust Page */}
+          {web.enabled && (web.urls.length > 0 || web.bootstrapUrl) ? (
+            <div key="web-urls" {...stylex.props(styles.sectionBlock)}>
+              <span {...stylex.props(styles.fieldLabel)}>{t('settings.mesh.webUrlsLabel')}</span>
+              <div {...stylex.props(styles.compactList)}>
+                {web.urls.map((url) => {
+                  const copyKey = `web-url-${url}`;
+                  return (
                     <div key={url} {...stylex.props(styles.monoBoxRow)}>
-                      <span {...stylex.props(styles.monoBoxText)}>{url}</span>
-                      <Button
-                        size="mini"
-                        variant="secondary"
-                        onClick={() => void copyValue(`web-url-${url}`, url)}
-                      >
-                        {copiedKey === `web-url-${url}` ? (
-                          <Check {...stylex.props(styles.icon14)} />
-                        ) : (
-                          <Copy {...stylex.props(styles.icon14)} />
+                      <span
+                        {...stylex.props(
+                          styles.modeBadge,
+                          styles.modeBadgeActive,
+                          styles.urlKindTag
                         )}
-                      </Button>
-                    </div>
-                  ))}
-                  {web.bootstrapUrl ? (
-                    <div {...stylex.props(styles.monoBoxRow)}>
-                      <span {...stylex.props(styles.monoBoxText)}>
-                        {t('settings.mesh.webBootstrapLabel')}: {web.bootstrapUrl}
+                      >
+                        HTTPS
                       </span>
+                      <span {...stylex.props(styles.monoBoxText)}>{url}</span>
+                      <div {...stylex.props(styles.urlActions)}>
+                        <Button
+                          size="mini"
+                          variant="secondary"
+                          icon
+                          title={t('settings.mesh.webCopyUrlAction')}
+                          aria-label={t('settings.mesh.webCopyUrlAction')}
+                          onClick={() => void copyValue(copyKey, url)}
+                        >
+                          {copiedKey === copyKey ? (
+                            <Check {...stylex.props(styles.icon14)} />
+                          ) : (
+                            <Copy {...stylex.props(styles.icon14)} />
+                          )}
+                        </Button>
+                        <Button
+                          size="mini"
+                          variant="ghost"
+                          icon
+                          title={t('settings.mesh.webOpenUrlAction')}
+                          aria-label={t('settings.mesh.webOpenUrlAction')}
+                          onClick={() => void openExternalUrl(url)}
+                        >
+                          <ArrowUpRight {...stylex.props(styles.icon14)} />
+                        </Button>
+                      </div>
+                    </div>
+                  );
+                })}
+                {web.bootstrapUrl ? (
+                  <div {...stylex.props(styles.monoBoxRow)}>
+                    <span
+                      {...stylex.props(styles.modeBadge, styles.urlKindTag)}
+                      title={t('settings.mesh.webBootstrapLabel')}
+                    >
+                      Root CA
+                    </span>
+                    <span {...stylex.props(styles.monoBoxText)}>{web.bootstrapUrl}</span>
+                    <div {...stylex.props(styles.urlActions)}>
                       <Button
                         size="mini"
                         variant="secondary"
+                        icon
+                        title={t('settings.mesh.webCopyUrlAction')}
+                        aria-label={t('settings.mesh.webCopyUrlAction')}
                         onClick={() => void copyValue('web-bootstrap', web.bootstrapUrl!)}
                       >
                         {copiedKey === 'web-bootstrap' ? (
@@ -1302,326 +1642,738 @@ export function LodyNestMeshSettingsBody(): React.ReactElement {
                           <Copy {...stylex.props(styles.icon14)} />
                         )}
                       </Button>
-                    </div>
-                  ) : null}
-                </div>
-              ) : null}
-
-              {/* Passkeys & Passkey-Only Enforcement */}
-              {web.enabled ? (
-                <div {...stylex.props(styles.disclosurePanel)}>
-                  <div {...stylex.props(styles.formStack)}>
-                    <div {...stylex.props(styles.fieldHeader)}>
-                      <span {...stylex.props(styles.fieldLabel)}>
-                        {t('settings.mesh.webPasskeySection')} ({web.passkeys.length})
-                      </span>
                       <Button
                         size="mini"
-                        variant="secondary"
-                        disabled={busy || !bridge?.createMeshWebEnrollLink}
+                        variant="ghost"
+                        icon
+                        title={t('settings.mesh.webOpenUrlAction')}
+                        aria-label={t('settings.mesh.webOpenUrlAction')}
+                        onClick={() => void openExternalUrl(web.bootstrapUrl!)}
+                      >
+                        <ArrowUpRight {...stylex.props(styles.icon14)} />
+                      </Button>
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+              {web.bootstrapUrl && !web.customTlsCertPath ? (
+                <p {...stylex.props(styles.panelDesc)}>{t('settings.mesh.webBootstrapHint')}</p>
+              ) : null}
+            </div>
+          ) : null}
+
+          {/* 3. Independent Web Access Password */}
+          {web.enabled ? (
+            <div key="web-password">
+              <CompactRow
+                leading={
+                  <span {...stylex.props(styles.deviceIconBadge)}>
+                    <Lock {...stylex.props(styles.icon14)} aria-hidden="true" />
+                  </span>
+                }
+                label={t('settings.mesh.webPasswordLabel')}
+                helper={
+                  web.authMode === 'passkey-only'
+                    ? t('settings.mesh.webPasswordDisabledHelper')
+                    : t('settings.mesh.webPasswordConfiguredHelper')
+                }
+                disabled={web.authMode === 'passkey-only'}
+              >
+                {web.authMode === 'passkey-only' ? (
+                  <span {...stylex.props(styles.modeBadge)}>
+                    {t('settings.mesh.webDisabledBadge')}
+                  </span>
+                ) : (
+                  <Button
+                    size="small"
+                    variant={editingWebPassword ? 'ghost' : 'secondary'}
+                    disabled={busy || !bridge?.setMeshWebPassword}
+                    onClick={() => {
+                      setEditingWebPassword((v) => !v);
+                      setWebPasswordInput('');
+                    }}
+                  >
+                    {editingWebPassword
+                      ? t('settings.mesh.webResetCancelButton')
+                      : t('settings.mesh.webUpdatePasswordButton')}
+                  </Button>
+                )}
+              </CompactRow>
+
+              {editingWebPassword && web.authMode !== 'passkey-only' ? (
+                <div {...stylex.props(styles.attachedPanelWrap)}>
+                  <div {...stylex.props(styles.subPanel)}>
+                    <div {...stylex.props(styles.inlineInputRow)}>
+                      <div {...stylex.props(styles.flexGrow)}>
+                        <PasswordInput
+                          size="small"
+                          className={stylex.props(styles.inputFull).className}
+                          placeholder={t('settings.mesh.webPasswordPlaceholder')}
+                          value={webPasswordInput}
+                          onChange={(e) => setWebPasswordInput(e.target.value)}
+                        />
+                      </div>
+                      <Button
+                        size="small"
+                        variant="primary"
+                        disabled={busy || webPasswordInput.length < 8 || !bridge?.setMeshWebPassword}
                         onClick={() =>
-                          void runAction('web-enroll-link', async () => {
-                            const res = await bridge?.createMeshWebEnrollLink?.({
-                              rpId: webRpIdInput.trim() || undefined,
-                            });
-                            if (res?.snapshot) setSnap(res.snapshot);
-                            if (res?.enrollUrl) setGeneratedEnrollUrl(res.enrollUrl);
+                          void runAction('web-password', async () => {
+                            const next = await bridge?.setMeshWebPassword?.(webPasswordInput);
+                            if (next) setSnap(next);
+                            setWebPasswordInput('');
+                            setEditingWebPassword(false);
+                            setNotice(t('settings.mesh.webSavedNotice'));
                           })
                         }
                       >
-                        <Plus {...stylex.props(styles.icon14)} aria-hidden="true" />
-                        {t('settings.mesh.webCreateEnrollLinkButton')}
+                        {busyAction === 'web-password' ? <Spinner size="small" /> : null}
+                        {t('settings.mesh.webSavePasswordButton')}
                       </Button>
                     </div>
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
 
-                    {generatedEnrollUrl ? (
-                      <div {...stylex.props(styles.fieldGroup)}>
-                        <span {...stylex.props(styles.fieldLabel)}>
-                          {t('settings.mesh.webEnrollLinkLabel')}
-                        </span>
-                        <div {...stylex.props(styles.monoBoxRow)}>
-                          <span {...stylex.props(styles.monoBoxText)}>{generatedEnrollUrl}</span>
-                          <Button
-                            size="mini"
-                            variant="secondary"
-                            onClick={() => void copyValue('web-enroll', generatedEnrollUrl)}
-                          >
-                            {copiedKey === 'web-enroll' ? (
-                              <Check {...stylex.props(styles.icon14)} />
-                            ) : (
-                              <Copy {...stylex.props(styles.icon14)} />
-                            )}
-                          </Button>
+          {/* 4. Passkeys (WebAuthn) — RP ID, Enrollment, Registered Keys & Enforcement */}
+          {web.enabled ? (
+            <div key="web-passkeys">
+              <CompactRow
+                leading={
+                  <span {...stylex.props(styles.deviceIconBadge)}>
+                    <Fingerprint {...stylex.props(styles.icon14)} aria-hidden="true" />
+                  </span>
+                }
+                label={t('settings.mesh.webPasskeySection')}
+                helper={passkeyHelperText}
+              >
+                <div {...stylex.props(styles.inlineRow)}>
+                  {web.passkeys.length > 0 ? (
+                    <span
+                      {...stylex.props(
+                        styles.modeBadge,
+                        verifiedPasskeys.length > 0 ? styles.modeBadgeActive : undefined
+                      )}
+                    >
+                      {web.passkeys.length}
+                    </span>
+                  ) : null}
+                  <Button
+                    size="small"
+                    variant="secondary"
+                    onClick={() => setShowPasskeyPanel((v) => !v)}
+                  >
+                    {passkeyConfigured
+                      ? t('settings.mesh.webPasskeyManageButton')
+                      : t('settings.mesh.webPasskeyConfigureButton')}
+                    {showPasskeyPanel ? (
+                      <ChevronDown {...stylex.props(styles.icon14)} aria-hidden="true" />
+                    ) : (
+                      <ChevronRight {...stylex.props(styles.icon14)} aria-hidden="true" />
+                    )}
+                  </Button>
+                </div>
+              </CompactRow>
+
+              {showPasskeyPanel ? (
+                <div {...stylex.props(styles.attachedPanelWrap)}>
+                  <div {...stylex.props(styles.subPanel)}>
+                    {/* 4a. Passkey Domain (RP ID) */}
+                    <div {...stylex.props(styles.fieldGroup)}>
+                      <label {...stylex.props(styles.fieldLabel)}>
+                        {t('settings.mesh.webPasskeyRpIdLabel')}
+                      </label>
+                      <div {...stylex.props(styles.inlineInputRow)}>
+                        <div {...stylex.props(styles.flexGrow)}>
+                          <Input
+                            size="small"
+                            xstyle={styles.inputFull}
+                            placeholder={t('settings.mesh.webPasskeyRpIdPlaceholder')}
+                            value={webRpIdInput}
+                            onChange={(e) => setWebRpIdInput(e.target.value)}
+                          />
                         </div>
+                        <Button
+                          size="small"
+                          variant="secondary"
+                          disabled={
+                            busy ||
+                            isInvalidRpId ||
+                            !webRpIdDirty ||
+                            !bridge?.setMeshWebPasskeyRpConfig
+                          }
+                          onClick={() =>
+                            void runAction('web-rpid', async () => {
+                              const next = await bridge?.setMeshWebPasskeyRpConfig?.({
+                                rpId: webRpIdInput.trim() || null,
+                              });
+                              if (next) {
+                                setSnap(next);
+                                setWebRpIdInput(next.web?.passkeyRpId ?? '');
+                              }
+                              setNotice(t('settings.mesh.webSavedNotice'));
+                            })
+                          }
+                        >
+                          {busyAction === 'web-rpid' ? <Spinner size="small" /> : null}
+                          {t('settings.mesh.webSaveRpIdButton')}
+                        </Button>
                       </div>
-                    ) : null}
+                      {isInvalidRpId ? (
+                        <div {...stylex.props(styles.alertBanner, styles.alertWarning)}>
+                          <div {...stylex.props(styles.alertLeft)}>
+                            <ShieldAlert {...stylex.props(styles.icon16)} aria-hidden="true" />
+                            <span>{t('settings.mesh.webPasskeyRpIdHint')}</span>
+                          </div>
+                        </div>
+                      ) : (
+                        <p {...stylex.props(styles.panelDesc)}>
+                          {t('settings.mesh.webPasskeyRpIdHint')}
+                        </p>
+                      )}
+                    </div>
 
-                    <div {...stylex.props(styles.switchList)}>
-                      <CompactRow
-                        inset={false}
-                        label={t('settings.mesh.webPasskeyOnlyLabel')}
-                        helper={t('settings.mesh.webPasskeyOnlyHelper')}
-                      >
+                    {/* 4b. Registered Passkeys + One-Time Enroll Link */}
+                    <div {...stylex.props(styles.formStack, styles.subPanelDivider)}>
+                      <div {...stylex.props(styles.fieldHeader)}>
+                        <span {...stylex.props(styles.sectionSubHeading)}>
+                          {t('settings.mesh.webPasskeyListHeading')}
+                          <span {...stylex.props(styles.modeBadge)}>{web.passkeys.length}</span>
+                        </span>
+                        <Button
+                          size="mini"
+                          variant="secondary"
+                          disabled={busy || isInvalidRpId || !bridge?.createMeshWebEnrollLink}
+                          onClick={() =>
+                            void runAction('web-enroll-link', async () => {
+                              const res = await bridge?.createMeshWebEnrollLink?.({
+                                rpId: webRpIdInput.trim() || undefined,
+                              });
+                              if (res?.snapshot) setSnap(res.snapshot);
+                              if (res?.enrollUrl) {
+                                setGeneratedEnrollUrl(res.enrollUrl);
+                                setGeneratedEnrollExpiresAt(
+                                  res.expiresAt ?? Date.now() + 5 * 60_000
+                                );
+                              }
+                            })
+                          }
+                        >
+                          {busyAction === 'web-enroll-link' ? (
+                            <Spinner size="small" />
+                          ) : (
+                            <Plus {...stylex.props(styles.icon14)} aria-hidden="true" />
+                          )}
+                          {t('settings.mesh.webCreateEnrollLinkButton')}
+                        </Button>
+                      </div>
+
+                      {generatedEnrollUrl ? (
+                        <div {...stylex.props(styles.fieldGroup)}>
+                          <div {...stylex.props(styles.fieldHeader)}>
+                            <span {...stylex.props(styles.fieldLabel)}>
+                              {t('settings.mesh.webEnrollLinkLabel')}
+                            </span>
+                            <Button
+                              size="mini"
+                              variant="ghost"
+                              icon
+                              aria-label={t('common.close')}
+                              onClick={() => {
+                                setGeneratedEnrollUrl(null);
+                                setGeneratedEnrollExpiresAt(null);
+                              }}
+                            >
+                              <X {...stylex.props(styles.icon14)} />
+                            </Button>
+                          </div>
+                          <div {...stylex.props(styles.monoBoxRow)}>
+                            <span {...stylex.props(styles.monoBoxText)}>{generatedEnrollUrl}</span>
+                            <div {...stylex.props(styles.urlActions)}>
+                              <Button
+                                size="mini"
+                                variant="secondary"
+                                icon
+                                title={t('settings.mesh.webCopyUrlAction')}
+                                aria-label={t('settings.mesh.webCopyUrlAction')}
+                                onClick={() => void copyValue('web-enroll', generatedEnrollUrl)}
+                              >
+                                {copiedKey === 'web-enroll' ? (
+                                  <Check {...stylex.props(styles.icon14)} />
+                                ) : (
+                                  <Copy {...stylex.props(styles.icon14)} />
+                                )}
+                              </Button>
+                              <Button
+                                size="mini"
+                                variant="ghost"
+                                icon
+                                title={t('settings.mesh.webOpenUrlAction')}
+                                aria-label={t('settings.mesh.webOpenUrlAction')}
+                                onClick={() => void openExternalUrl(generatedEnrollUrl)}
+                              >
+                                <ArrowUpRight {...stylex.props(styles.icon14)} />
+                              </Button>
+                            </div>
+                          </div>
+                        </div>
+                      ) : null}
+
+                      {web.passkeys.length === 0 ? (
+                        <p {...stylex.props(styles.panelDesc)}>
+                          {t('settings.mesh.webNoPasskeysHint')}
+                        </p>
+                      ) : (
+                        <div {...stylex.props(styles.recordList)}>
+                          {web.passkeys.map((pk, idx) => {
+                            const lastUsedText = formatWebSessionTimestamp(pk.lastUsedAt);
+                            return (
+                              <div
+                                key={pk.credentialId}
+                                {...stylex.props(
+                                  styles.recordRow,
+                                  idx > 0 && styles.recordRowRuled
+                                )}
+                              >
+                                <div {...stylex.props(styles.recordText)}>
+                                  <div {...stylex.props(styles.recordTitleRow)}>
+                                    <span {...stylex.props(styles.recordTitle)}>{pk.label}</span>
+                                    <span
+                                      {...stylex.props(
+                                        styles.modeBadge,
+                                        pk.verifiedAssertion ? styles.modeBadgeActive : undefined
+                                      )}
+                                    >
+                                      {pk.verifiedAssertion
+                                        ? t('settings.mesh.webPasskeyVerifiedBadge')
+                                        : t('settings.mesh.webPasskeyPendingBadge')}
+                                    </span>
+                                    {pk.backedUp ? (
+                                      <span {...stylex.props(styles.modeBadge)}>
+                                        {t('settings.mesh.webPasskeySyncedBadge')}
+                                      </span>
+                                    ) : null}
+                                  </div>
+                                  <p {...stylex.props(styles.recordSub)}>
+                                    {pk.rpId}
+                                    {lastUsedText
+                                      ? ` · ${t('settings.mesh.webSessionLastActive')} ${lastUsedText}`
+                                      : ''}
+                                  </p>
+                                </div>
+                                <Button
+                                  size="mini"
+                                  variant="ghost"
+                                  tone="destructive"
+                                  icon
+                                  title={t('settings.mesh.webPasskeyRevokeAction')}
+                                  aria-label={t('settings.mesh.webPasskeyRevokeAction')}
+                                  disabled={
+                                    busy ||
+                                    (web.authMode === 'passkey-only' &&
+                                      pk.verifiedAssertion &&
+                                      verifiedPasskeys.length <= 1) ||
+                                    !bridge?.revokeMeshWebPasskey
+                                  }
+                                  onClick={() =>
+                                    void runAction(`revoke-pk-${pk.credentialId}`, async () => {
+                                      const next = await bridge?.revokeMeshWebPasskey?.(
+                                        pk.credentialId
+                                      );
+                                      if (next) setSnap(next);
+                                    })
+                                  }
+                                >
+                                  <Trash2 {...stylex.props(styles.icon14)} aria-hidden="true" />
+                                </Button>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* 4c. Passkey-Only Enforcement Switch */}
+                    <div {...stylex.props(styles.formStack, styles.subPanelDivider)}>
+                      <div {...stylex.props(styles.subPanelRow)}>
+                        <div {...stylex.props(styles.subPanelRowText)}>
+                          <p
+                            {...stylex.props(
+                              styles.subPanelRowTitle,
+                              !canTogglePasskeyOnly && styles.subPanelRowTitleDisabled
+                            )}
+                          >
+                            {t('settings.mesh.webPasskeyOnlyLabel')}
+                          </p>
+                          <p {...stylex.props(styles.panelDesc)}>
+                            {t('settings.mesh.webPasskeyOnlyHelper')}
+                          </p>
+                        </div>
                         <Switch
                           checked={web.authMode === 'passkey-only'}
                           disabled={busy || !canTogglePasskeyOnly || !bridge?.setMeshWebAuthMode}
                           onCheckedChange={(checked) => {
                             if (checked) {
+                              setShowRestorePasswordForm(false);
                               void runAction('web-passkey-only-on', async () => {
                                 const next = await bridge?.setMeshWebAuthMode?.({
                                   mode: 'passkey-only',
                                 });
                                 if (next) setSnap(next);
-                                setNotice(t('settings.mesh.webSavedNotice'));
-                              });
-                            } else if (webPasswordInput.length >= 8) {
-                              void runAction('web-passkey-only-off', async () => {
-                                const next = await bridge?.setMeshWebAuthMode?.({
-                                  mode: 'password-and-passkey',
-                                  newPassword: webPasswordInput,
-                                });
-                                if (next) setSnap(next);
-                                setWebPasswordInput('');
+                                setEditingWebPassword(false);
                                 setNotice(t('settings.mesh.webSavedNotice'));
                               });
                             } else {
-                              setError(t('settings.mesh.webPasswordPlaceholder'));
+                              setShowRestorePasswordForm(true);
+                              setWebRestorePasswordInput('');
                             }
                           }}
                         />
-                      </CompactRow>
-                    </div>
+                      </div>
 
-                    {web.passkeys.length === 0 ? (
-                      <p {...stylex.props(styles.panelDesc)}>
-                        {t('settings.mesh.webNoPasskeysHint')}
-                      </p>
-                    ) : (
-                      (() => {
-                        const verifiedPasskeyCount = web.passkeys.filter(
-                          (item) => item.verifiedAssertion
-                        ).length;
-                        return web.passkeys.map((pk) => (
-                          <CompactRow
-                            key={pk.credentialId}
-                            inset={false}
-                            label={pk.label}
-                            helper={`${pk.rpId} · ${
-                              pk.verifiedAssertion
-                                ? t('settings.mesh.webPasskeyVerifiedBadge')
-                                : t('settings.mesh.webPasskeyPendingBadge')
-                            }${pk.backedUp ? ` · ${t('settings.mesh.webPasskeySyncedBadge')}` : ''}`}
-                          >
+                      {showRestorePasswordForm && web.authMode === 'passkey-only' ? (
+                        <div {...stylex.props(styles.formStack)}>
+                          <p {...stylex.props(styles.panelDesc)}>
+                            {t('settings.mesh.webRestorePasswordHint')}
+                          </p>
+                          <div {...stylex.props(styles.inlineInputRow)}>
+                            <div {...stylex.props(styles.flexGrow)}>
+                              <PasswordInput
+                                size="small"
+                                className={stylex.props(styles.inputFull).className}
+                                placeholder={t('settings.mesh.webPasswordPlaceholder')}
+                                value={webRestorePasswordInput}
+                                onChange={(e) => setWebRestorePasswordInput(e.target.value)}
+                              />
+                            </div>
                             <Button
-                              size="mini"
-                              variant="ghost"
-                              tone="destructive"
+                              size="small"
+                              variant="primary"
                               disabled={
                                 busy ||
-                                (web.authMode === 'passkey-only' &&
-                                  pk.verifiedAssertion &&
-                                  verifiedPasskeyCount <= 1) ||
-                                !bridge?.revokeMeshWebPasskey
+                                webRestorePasswordInput.length < 8 ||
+                                !bridge?.setMeshWebAuthMode
                               }
                               onClick={() =>
-                                void runAction(`revoke-pk-${pk.credentialId}`, async () => {
-                                  const next = await bridge?.revokeMeshWebPasskey?.(
-                                    pk.credentialId
-                                  );
+                                void runAction('web-passkey-only-off', async () => {
+                                  const next = await bridge?.setMeshWebAuthMode?.({
+                                    mode: 'password-and-passkey',
+                                    newPassword: webRestorePasswordInput,
+                                  });
                                   if (next) setSnap(next);
-                                })
-                              }
-                            >
-                              <Trash2 {...stylex.props(styles.icon14)} aria-hidden="true" />
-                            </Button>
-                          </CompactRow>
-                        ));
-                      })()
-                    )}
-                  </div>
-                </div>
-              ) : null}
-
-              {/* Custom HTTPS TLS Cert */}
-              <div {...stylex.props(styles.disclosurePanel)}>
-                <div {...stylex.props(styles.formStack)}>
-                  <span {...stylex.props(styles.fieldLabel)}>
-                    {t('settings.mesh.webTlsSection')}
-                  </span>
-                  <p {...stylex.props(styles.panelDesc)}>
-                    {t('settings.mesh.webTlsDefaultHint')}
-                  </p>
-                  <div {...stylex.props(styles.formGrid2)}>
-                    <Input
-                      size="small"
-                      xstyle={styles.inputFull}
-                      placeholder={t('settings.mesh.webTlsCertPlaceholder')}
-                      value={webCertPathInput}
-                      onChange={(e) => setWebCertPathInput(e.target.value)}
-                    />
-                    <Input
-                      size="small"
-                      xstyle={styles.inputFull}
-                      placeholder={t('settings.mesh.webTlsKeyPlaceholder')}
-                      value={webKeyPathInput}
-                      onChange={(e) => setWebKeyPathInput(e.target.value)}
-                    />
-                  </div>
-                  <div {...stylex.props(styles.cardFooterEnd)}>
-                    {web.customTlsCertPath ? (
-                      <Button
-                        size="small"
-                        variant="ghost"
-                        disabled={busy || !bridge?.setMeshWebCustomTlsCert}
-                        onClick={() =>
-                          void runAction('web-cert-reset', async () => {
-                            const next = await bridge?.setMeshWebCustomTlsCert?.({
-                              certPath: null,
-                              keyPath: null,
-                            });
-                            if (next) setSnap(next);
-                            setWebCertPathInput('');
-                            setWebKeyPathInput('');
-                            setNotice(t('settings.mesh.webSavedNotice'));
-                          })
-                        }
-                      >
-                        {t('settings.mesh.webTlsResetButton')}
-                      </Button>
-                    ) : null}
-                    <Button
-                      size="small"
-                      variant="secondary"
-                      disabled={
-                        busy ||
-                        !webCertPathInput.trim() ||
-                        !webKeyPathInput.trim() ||
-                        !bridge?.setMeshWebCustomTlsCert
-                      }
-                      onClick={() =>
-                        void runAction('web-cert-set', async () => {
-                          const next = await bridge?.setMeshWebCustomTlsCert?.({
-                            certPath: webCertPathInput.trim(),
-                            keyPath: webKeyPathInput.trim(),
-                          });
-                          if (next) setSnap(next);
-                          setNotice(t('settings.mesh.webSavedNotice'));
-                        })
-                      }
-                    >
-                      {t('settings.mesh.webTlsSaveButton')}
-                    </Button>
-                  </div>
-                </div>
-              </div>
-
-              {/* Active Browser Sessions & Emergency Reset */}
-              {web.enabled ? (
-                <div {...stylex.props(styles.disclosurePanel)}>
-                  <div {...stylex.props(styles.formStack)}>
-                    <div {...stylex.props(styles.fieldHeader)}>
-                      <span {...stylex.props(styles.fieldLabel)}>
-                        {t('settings.mesh.webSessionsSection')} ({web.activeSessions.length})
-                      </span>
-                      <div {...stylex.props(styles.cardFooterEnd)}>
-                        {web.activeSessions.length > 0 ? (
-                          <Button
-                            size="mini"
-                            variant="ghost"
-                            tone="destructive"
-                            disabled={busy || !bridge?.revokeAllMeshWebSessions}
-                            onClick={() =>
-                              void runAction('web-revoke-all-sessions', async () => {
-                                const res = await bridge?.revokeAllMeshWebSessions?.();
-                                if (res?.snapshot) setSnap(res.snapshot);
-                              })
-                            }
-                          >
-                            {t('settings.mesh.webRevokeAllSessionsButton')}
-                          </Button>
-                        ) : null}
-                        {confirmWebReset ? (
-                          <>
-                            <Button
-                              size="mini"
-                              variant="secondary"
-                              tone="destructive"
-                              disabled={busy || !bridge?.resetMeshWebAuth}
-                              onClick={() =>
-                                void runAction('web-reset-auth', async () => {
-                                  const next = await bridge?.resetMeshWebAuth?.({});
-                                  if (next) setSnap(next);
-                                  setConfirmWebReset(false);
-                                  setGeneratedEnrollUrl(null);
+                                  setWebRestorePasswordInput('');
+                                  setShowRestorePasswordForm(false);
                                   setNotice(t('settings.mesh.webSavedNotice'));
                                 })
                               }
                             >
-                              {t('settings.mesh.webResetConfirmButton')}
+                              {busyAction === 'web-passkey-only-off' ? (
+                                <Spinner size="small" />
+                              ) : null}
+                              {t('settings.mesh.webRestorePasswordButton')}
                             </Button>
                             <Button
-                              size="mini"
+                              size="small"
                               variant="ghost"
                               disabled={busy}
-                              onClick={() => setConfirmWebReset(false)}
+                              onClick={() => {
+                                setShowRestorePasswordForm(false);
+                                setWebRestorePasswordInput('');
+                              }}
                             >
                               {t('settings.mesh.webResetCancelButton')}
                             </Button>
-                          </>
-                        ) : (
-                          <Button
-                            size="mini"
-                            variant="ghost"
-                            tone="destructive"
-                            disabled={busy || !bridge?.resetMeshWebAuth}
-                            onClick={() => setConfirmWebReset(true)}
-                          >
-                            {t('settings.mesh.webResetAuthButton')}
-                          </Button>
-                        )}
-                      </div>
+                          </div>
+                        </div>
+                      ) : null}
                     </div>
-
-                    {web.activeSessions.length === 0 ? (
-                      <p {...stylex.props(styles.panelDesc)}>
-                        {t('settings.mesh.webNoSessionsHint')}
-                      </p>
-                    ) : (
-                      web.activeSessions.map((sess) => (
-                        <CompactRow
-                          key={sess.sessionId}
-                          inset={false}
-                          label={`${sess.authMethod.toUpperCase()} · ${sess.remoteIp || 'local'}`}
-                          helper={sess.userAgent.slice(0, 72)}
-                        >
-                          <Button
-                            size="mini"
-                            variant="ghost"
-                            tone="destructive"
-                            disabled={busy || !bridge?.revokeMeshWebSession}
-                            onClick={() =>
-                              void runAction(`revoke-sess-${sess.sessionId}`, async () => {
-                                const next = await bridge?.revokeMeshWebSession?.(sess.sessionId);
-                                if (next) setSnap(next);
-                              })
-                            }
-                          >
-                            <X {...stylex.props(styles.icon14)} aria-hidden="true" />
-                          </Button>
-                        </CompactRow>
-                      ))
-                    )}
                   </div>
                 </div>
               ) : null}
-
-              <p {...stylex.props(styles.footerAttribution)}>
-                {t('settings.mesh.webSecurityNote')}
-              </p>
             </div>
           ) : null}
-        </div>
-      </CompactSection>
+
+          {/* 5. Active Browser Sessions */}
+          {web.enabled ? (
+            <div key="web-sessions" {...stylex.props(styles.sectionBlock)}>
+              <div {...stylex.props(styles.fieldHeader)}>
+                <span {...stylex.props(styles.sectionSubHeading)}>
+                  {t('settings.mesh.webSessionsSection')}
+                  <span {...stylex.props(styles.modeBadge)}>{web.activeSessions.length}</span>
+                </span>
+                {web.activeSessions.length > 0 ? (
+                  <Button
+                    size="mini"
+                    variant="ghost"
+                    tone="destructive"
+                    disabled={busy || !bridge?.revokeAllMeshWebSessions}
+                    onClick={() =>
+                      void runAction('web-revoke-all-sessions', async () => {
+                        const res = await bridge?.revokeAllMeshWebSessions?.();
+                        if (res?.snapshot) setSnap(res.snapshot);
+                      })
+                    }
+                  >
+                    {t('settings.mesh.webRevokeAllSessionsButton')}
+                  </Button>
+                ) : null}
+              </div>
+
+              {web.activeSessions.length === 0 ? (
+                <p {...stylex.props(styles.panelDesc)}>
+                  {t('settings.mesh.webNoSessionsHint')}
+                </p>
+              ) : (
+                <div {...stylex.props(styles.recordList)}>
+                  {web.activeSessions.map((sess, idx) => {
+                    const client = parseWebSessionUserAgent(sess.userAgent);
+                    const lastActive = formatWebSessionTimestamp(sess.lastSeenAt);
+                    const authLabel =
+                      sess.authMethod === 'passkey'
+                        ? t('settings.mesh.webSessionAuthPasskey')
+                        : t('settings.mesh.webSessionAuthPassword');
+                    return (
+                      <div
+                        key={sess.sessionId}
+                        {...stylex.props(styles.recordRow, idx > 0 && styles.recordRowRuled)}
+                      >
+                        <div {...stylex.props(styles.recordIdentity)}>
+                          <span {...stylex.props(styles.deviceIconBadge)}>
+                            {client.deviceKind === 'mobile' ? (
+                              <Smartphone {...stylex.props(styles.icon14)} aria-hidden="true" />
+                            ) : client.deviceKind === 'desktop' ? (
+                              <Laptop {...stylex.props(styles.icon14)} aria-hidden="true" />
+                            ) : (
+                              <Globe {...stylex.props(styles.icon14)} aria-hidden="true" />
+                            )}
+                          </span>
+                          <div {...stylex.props(styles.recordText)}>
+                            <div {...stylex.props(styles.recordTitleRow)}>
+                              <span {...stylex.props(styles.recordTitle)}>{client.label}</span>
+                              <span
+                                {...stylex.props(
+                                  styles.modeBadge,
+                                  sess.authMethod === 'passkey'
+                                    ? styles.modeBadgeAccent
+                                    : undefined
+                                )}
+                              >
+                                {authLabel}
+                              </span>
+                            </div>
+                            <p {...stylex.props(styles.recordSub)} title={sess.userAgent}>
+                              {sess.remoteIp || 'local'}
+                              {lastActive
+                                ? ` · ${t('settings.mesh.webSessionLastActive')} ${lastActive}`
+                                : ''}
+                            </p>
+                          </div>
+                        </div>
+                        <Button
+                          size="mini"
+                          variant="ghost"
+                          tone="destructive"
+                          icon
+                          title={t('settings.mesh.webSessionRevokeAction')}
+                          aria-label={t('settings.mesh.webSessionRevokeAction')}
+                          disabled={busy || !bridge?.revokeMeshWebSession}
+                          onClick={() =>
+                            void runAction(`revoke-sess-${sess.sessionId}`, async () => {
+                              const next = await bridge?.revokeMeshWebSession?.(sess.sessionId);
+                              if (next) setSnap(next);
+                            })
+                          }
+                        >
+                          <X {...stylex.props(styles.icon14)} aria-hidden="true" />
+                        </Button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          ) : null}
+
+          {/* 6. HTTPS Certificate (Collapsed summary by default) */}
+          {showTlsRow ? (
+            <div key="web-tls">
+              <CompactRow
+                leading={
+                  <span {...stylex.props(styles.deviceIconBadge)}>
+                    <ShieldCheck {...stylex.props(styles.icon14)} aria-hidden="true" />
+                  </span>
+                }
+                label={t('settings.mesh.webTlsSection')}
+                helper={
+                  web.customTlsCertPath ? (
+                    <span title={web.customTlsCertPath}>
+                      {t('settings.mesh.webTlsCustomActiveLabel')} ·{' '}
+                      {formatCompactFilePath(web.customTlsCertPath)}
+                    </span>
+                  ) : (
+                    t('settings.mesh.webTlsDefaultHint')
+                  )
+                }
+              >
+                <Button
+                  size="small"
+                  variant="secondary"
+                  onClick={() => setShowCustomTlsForm((v) => !v)}
+                >
+                  {t('settings.mesh.webTlsConfigureButton')}
+                  {showCustomTlsForm ? (
+                    <ChevronDown {...stylex.props(styles.icon14)} aria-hidden="true" />
+                  ) : (
+                    <ChevronRight {...stylex.props(styles.icon14)} aria-hidden="true" />
+                  )}
+                </Button>
+              </CompactRow>
+
+              {showCustomTlsForm ? (
+                <div {...stylex.props(styles.attachedPanelWrap)}>
+                  <div {...stylex.props(styles.subPanel)}>
+                    <div {...stylex.props(styles.formGrid2)}>
+                      <div {...stylex.props(styles.fieldGroup)}>
+                        <label {...stylex.props(styles.fieldLabel)}>
+                          {t('settings.mesh.webTlsCertLabel')}
+                        </label>
+                        <Input
+                          size="small"
+                          xstyle={styles.inputFull}
+                          placeholder={t('settings.mesh.webTlsCertPlaceholder')}
+                          value={webCertPathInput}
+                          onChange={(e) => setWebCertPathInput(e.target.value)}
+                        />
+                      </div>
+                      <div {...stylex.props(styles.fieldGroup)}>
+                        <label {...stylex.props(styles.fieldLabel)}>
+                          {t('settings.mesh.webTlsKeyLabel')}
+                        </label>
+                        <Input
+                          size="small"
+                          xstyle={styles.inputFull}
+                          placeholder={t('settings.mesh.webTlsKeyPlaceholder')}
+                          value={webKeyPathInput}
+                          onChange={(e) => setWebKeyPathInput(e.target.value)}
+                        />
+                      </div>
+                    </div>
+                    <div {...stylex.props(styles.cardFooterEnd)}>
+                      {web.customTlsCertPath ? (
+                        <Button
+                          size="small"
+                          variant="ghost"
+                          disabled={busy || !bridge?.setMeshWebCustomTlsCert}
+                          onClick={() =>
+                            void runAction('web-cert-reset', async () => {
+                              const next = await bridge?.setMeshWebCustomTlsCert?.({
+                                certPath: null,
+                                keyPath: null,
+                              });
+                              if (next) setSnap(next);
+                              setWebCertPathInput('');
+                              setWebKeyPathInput('');
+                              setShowCustomTlsForm(false);
+                              setNotice(t('settings.mesh.webSavedNotice'));
+                            })
+                          }
+                        >
+                          {t('settings.mesh.webTlsResetButton')}
+                        </Button>
+                      ) : null}
+                      <Button
+                        size="small"
+                        variant="primary"
+                        disabled={
+                          busy ||
+                          !webCertPathInput.trim() ||
+                          !webKeyPathInput.trim() ||
+                          !webTlsDirty ||
+                          !bridge?.setMeshWebCustomTlsCert
+                        }
+                        onClick={() =>
+                          void runAction('web-cert-set', async () => {
+                            const next = await bridge?.setMeshWebCustomTlsCert?.({
+                              certPath: webCertPathInput.trim(),
+                              keyPath: webKeyPathInput.trim(),
+                            });
+                            if (next) setSnap(next);
+                            setShowCustomTlsForm(false);
+                            setNotice(t('settings.mesh.webSavedNotice'));
+                          })
+                        }
+                      >
+                        {busyAction === 'web-cert-set' ? <Spinner size="small" /> : null}
+                        {t('settings.mesh.webTlsSaveButton')}
+                      </Button>
+                    </div>
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
+          {/* 7. Isolated Emergency Auth Reset (Danger Zone) */}
+          {showEmergencyResetRow ? (
+            <CompactRow
+              key="web-reset-auth"
+              label={t('settings.mesh.webResetAuthButton')}
+              helper={t('settings.mesh.webResetAuthHelper')}
+            >
+              {confirmWebReset ? (
+                <div {...stylex.props(styles.inlineRow)}>
+                  <Button
+                    size="small"
+                    variant="ghost"
+                    disabled={busy}
+                    onClick={() => setConfirmWebReset(false)}
+                  >
+                    {t('settings.mesh.webResetCancelButton')}
+                  </Button>
+                  <Button
+                    size="small"
+                    variant="destructive"
+                    disabled={busy || !bridge?.resetMeshWebAuth}
+                    onClick={() =>
+                      void runAction('web-reset-auth', async () => {
+                        const next = await bridge?.resetMeshWebAuth?.({});
+                        if (next) setSnap(next);
+                        setConfirmWebReset(false);
+                        setShowWebSetup(false);
+                        setEditingWebPassword(false);
+                        setShowPasskeyPanel(false);
+                        setShowRestorePasswordForm(false);
+                        setWebPasswordInput('');
+                        setWebRestorePasswordInput('');
+                        setGeneratedEnrollUrl(null);
+                        setGeneratedEnrollExpiresAt(null);
+                        setNotice(t('settings.mesh.webSavedNotice'));
+                      })
+                    }
+                  >
+                    {busyAction === 'web-reset-auth' ? <Spinner size="small" /> : null}
+                    {t('settings.mesh.webResetConfirmButton')}
+                  </Button>
+                </div>
+              ) : (
+                <Button
+                  size="small"
+                  variant="ghost"
+                  tone="destructive"
+                  disabled={busy || !bridge?.resetMeshWebAuth}
+                  onClick={() => setConfirmWebReset(true)}
+                >
+                  {t('settings.mesh.webResetActionButton')}
+                </Button>
+              )}
+            </CompactRow>
+          ) : null}
+        </CompactSection>
+
+        <p {...stylex.props(styles.sectionFooterNote)}>{t('settings.mesh.webSecurityNote')}</p>
+      </div>
     );
   };
 
