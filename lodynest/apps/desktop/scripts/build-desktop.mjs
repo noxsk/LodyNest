@@ -55,9 +55,9 @@ function readUpstreamElectronVersion() {
     const pkg = JSON.parse(
       fs.readFileSync(path.join(lodyRoot, 'apps/electron/package.json'), 'utf8')
     );
-    return String(pkg.devDependencies?.electron ?? '44.9.3').replace(/^[^0-9]*/, '');
+    return String(pkg.devDependencies?.electron ?? '44.12.1').replace(/^[^0-9]*/, '');
   } catch {
-    return '44.9.3';
+    return '44.12.1';
   }
 }
 
@@ -374,7 +374,7 @@ async function buildAndStageLocalEngine({
   console.log(
     `[build:desktop] Staging embedded Local CLI runtime dependencies (${process.platform}-${process.arch})...`
   );
-  nativeDeps.stageCliRuntimePackages();
+  await nativeDeps.stageCliRuntimePackages();
   if (typeof nativeDeps.installSorbetTargetBinaries === 'function') {
     nativeDeps.installSorbetTargetBinaries({ platform: process.platform, arch: process.arch });
   }

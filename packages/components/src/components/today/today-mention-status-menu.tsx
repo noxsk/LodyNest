@@ -47,6 +47,12 @@ export type TodayMentionStatusActions = {
 
 /** The status menu wired to `useSessionActions`, as the sidebar's row menu is. */
 export function TodayMentionStatusMenuHost() {
+  const state = useTodayMentionMenuState();
+  if (!state.target && !state.mobileTarget && !state.custom) return null;
+  return <TodayMentionStatusMenuWired state={state} />;
+}
+
+function TodayMentionStatusMenuWired(props: { state: TodayMentionMenuState }) {
   const actions = useSessionActions();
   const wired = useMemo<TodayMentionStatusActions>(
     () => ({
@@ -58,7 +64,7 @@ export function TodayMentionStatusMenuHost() {
     }),
     [actions]
   );
-  return <TodayMentionStatusMenu actions={wired} />;
+  return <TodayMentionStatusMenuView state={props.state} actions={wired} />;
 }
 
 /**
@@ -68,6 +74,11 @@ export function TodayMentionStatusMenuHost() {
  * mentions).
  */
 export function TodayMentionStatusMenu(props: { actions: TodayMentionStatusActions }) {
+  const state = useTodayMentionMenuState();
+  return <TodayMentionStatusMenuView state={state} actions={props.actions} />;
+}
+
+function useTodayMentionMenuState() {
   const controller = useTodayEditor();
   const mobile = useContext(TodayMobileContext);
   const [target, setTarget] = useState<{
@@ -111,6 +122,34 @@ export function TodayMentionStatusMenu(props: { actions: TodayMentionStatusActio
       controller.onSessionMentionTap = null;
     };
   }, [controller, mobile]);
+  return {
+    controller,
+    mobile,
+    target,
+    setTarget,
+    mobileTarget,
+    setMobileTarget,
+    custom,
+    setCustom,
+  };
+}
+
+type TodayMentionMenuState = ReturnType<typeof useTodayMentionMenuState>;
+
+function TodayMentionStatusMenuView(props: {
+  state: TodayMentionMenuState;
+  actions: TodayMentionStatusActions;
+}) {
+  const {
+    controller,
+    mobile,
+    target,
+    setTarget,
+    mobileTarget,
+    setMobileTarget,
+    custom,
+    setCustom,
+  } = props.state;
   if (mobile) {
     return mobileTarget ? (
       <TodayMobileSessionMentionHost

@@ -32,6 +32,8 @@ const DISABLED_EXACT = new Set([
   'app.revealTodayWindow',
   'app.updateTodayCompanion',
   'app.setActiveTodayWorkspace',
+  'app.prepareDetachedPanelWindow',
+  'app.updateDetachedPanelWindow',
 ]);
 
 function isDisabledChannel(channel: string): boolean {

@@ -1014,6 +1014,13 @@ export class AgentClient {
       this.applyConfigOptionsState(notification.update.configOptions, true);
     }
 
+    if (notification.update.sessionUpdate === 'current_mode_update') {
+      const modeOption = this.findConfigOptionByCategory('mode');
+      if (modeOption) {
+        this.retainLegacyConfigOptionValue(modeOption.id, notification.update.currentModeId);
+      }
+    }
+
     this.handleGoalSessionInfoUpdate(notification);
     this.handleCodexWarningSessionInfoUpdate(notification);
     this.handleAgentSessionTitleUpdate(notification);
@@ -2100,6 +2107,7 @@ export class AgentClient {
     const v1InitRequest: acp.InitializeRequest = {
       protocolVersion: acp.PROTOCOL_VERSION,
       ...(grokClientIdentifier ? { _meta: { clientIdentifier: grokClientIdentifier } } : {}),
+      clientInfo: { name: 'lody', title: 'Lody', version: '1' },
       clientCapabilities: {
         terminal: this.terminalEnabled,
         plan: {},
@@ -3580,6 +3588,10 @@ export class AgentClient {
         ),
       'setSessionMode'
     );
+    const legacyModeOption = this.findConfigOptionByCategory('mode');
+    if (legacyModeOption) {
+      this.retainLegacyConfigOptionValue(legacyModeOption.id, modeId);
+    }
     this.logger.debug(`[${this.options.sessionId}] ACP session mode set: ${modeId}`);
   }
 
@@ -3658,6 +3670,10 @@ export class AgentClient {
     );
     if (!switched) return;
     this.currentModel = this.resolveModelInfo(modelId);
+    const legacyModelOption = this.findConfigOptionByCategory('model');
+    if (legacyModelOption) {
+      this.retainLegacyConfigOptionValue(legacyModelOption.id, modelId);
+    }
     this.logger.debug(
       `[${this.options.sessionId}] ACP session model set via legacy session/set_model: ${modelId}`
     );

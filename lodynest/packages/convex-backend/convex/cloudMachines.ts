@@ -1,7 +1,7 @@
 import { action, mutation, query } from './_generated/server';
 import { ConvexError, v } from 'convex/values';
 
-// --- CloudApi `cloudMachines` namespace (10 public functions — managed Cloud Machines disabled in self-hosted mode) ---
+// --- CloudApi `cloudMachines` namespace (11 public functions — managed Cloud Machines disabled in self-hosted mode) ---
 
 const cloudMachineShapeValidator = v.union(v.literal('m-4'), v.literal('m-8'), v.literal('b-16'));
 
@@ -20,6 +20,8 @@ export const getWorkspaceAccess = query({
     status: 'none' as const,
     maxMachines: 0,
     activeMachineCount: 0,
+    readyMachineCount: 0,
+    provisioningMachineCount: 0,
     defaultShape: 'm-4' as const,
     allowedShapes: [] as Array<'m-4' | 'm-8' | 'b-16'>,
     region: '',
@@ -38,6 +40,15 @@ export const redeemAccessSignature = mutation({
 });
 
 export const provision = action({
+  args: {
+    workspaceId: v.string(),
+    displayName: v.optional(v.string()),
+    shape: v.optional(cloudMachineShapeValidator),
+  },
+  handler: async () => cloudMachinesUnavailable(),
+});
+
+export const startProvision = action({
   args: {
     workspaceId: v.string(),
     displayName: v.optional(v.string()),

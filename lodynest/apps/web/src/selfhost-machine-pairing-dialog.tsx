@@ -26,6 +26,7 @@ import type { SettingsTabId } from '@/components/settings/settings-tabs';
 import type {
   MachinePairingCloudProvisionConfig,
   MachinePairingDialogProps,
+  PairingMethod,
 } from '@lody-upstream/components/chat/machine-pairing-dialog';
 import { ensureLodyNestI18nOverlay } from './lodynest-i18n';
 import {
@@ -39,7 +40,7 @@ import {
 
 ensureLodyNestI18nOverlay();
 
-export type { MachinePairingCloudProvisionConfig, MachinePairingDialogProps };
+export type { MachinePairingCloudProvisionConfig, MachinePairingDialogProps, PairingMethod };
 
 const MONO = 'var(--font-mono, ui-monospace, monospace)';
 

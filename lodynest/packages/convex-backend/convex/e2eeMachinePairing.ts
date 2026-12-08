@@ -55,6 +55,7 @@ function toPairingStatus(row: {
     | 'ready';
   expiresAt: number;
   materialJson?: string;
+  claimMac?: string;
   noAdmissionReserved: boolean;
   locationJson?: string;
 }) {
@@ -65,6 +66,7 @@ function toPairingStatus(row: {
     status: effectiveStatus,
     expiresAt: row.expiresAt,
     material: row.materialJson ? JSON.parse(row.materialJson) : null,
+    ...(row.claimMac ? { claimMac: row.claimMac } : {}),
     noAdmissionReserved: row.noAdmissionReserved,
     location: row.locationJson ? JSON.parse(row.locationJson) : null,
   };

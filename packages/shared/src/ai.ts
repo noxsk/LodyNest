@@ -46,6 +46,7 @@ export const BUILTIN_AGENTS = [
   { agentType: 'deepseek', displayName: 'DeepSeek Harness' },
   { agentType: 'bub', displayName: 'Bub' },
   { agentType: 'dimcode', displayName: 'Dimcode' },
+  { agentType: 'minimax', displayName: 'MiniMax Code' },
   { agentType: 'sorbet', displayName: 'Lody Agent' },
 ] as const;
 
@@ -77,6 +78,7 @@ const BUILTIN_ACP_TITLE_OWNERSHIP: Record<BuiltinAgentType, 'none' | 'untagged'>
   // keeps running its isolated title agent.
   bub: 'none',
   dimcode: 'none',
+  minimax: 'none',
   sorbet: 'none',
 };
 
@@ -784,6 +786,7 @@ export const supportsBuiltinProviderSetup = (agentType: string): agentType is Bu
   isManagedBuiltinAgentType(agentType) ||
   agentType === 'bub' ||
   agentType === 'dimcode' ||
+  agentType === 'minimax' ||
   agentType === 'sorbet';
 
 export const getManagedBuiltinRuntimeByAgentType = (
@@ -2205,5 +2208,7 @@ export type SessionTurnInputConfig = Partial<ACPTurnConfig> & {
   _lodyAutomation?: import('./automations/contracts').AutomationOrigin;
   /** An accepted steer has no independently editable provider turn boundary. */
   _lodyDeliveryKind?: import('./message-schemas').SessionHistoryDeliveryKind;
+  /** Standalone fire-and-forget creation: no completion receipt returns to the creator, so completion alerts the human. */
+  _lodyStandaloneCreate?: true;
 };
 import type { OperationCompletionContent, OperationProgressContent } from './session-orchestration';

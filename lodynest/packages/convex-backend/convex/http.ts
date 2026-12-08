@@ -297,14 +297,21 @@ http.route({
       pairingSessionId?: string;
       token?: string;
       material?: unknown;
+      claimMac?: unknown;
     } | null;
     if (!body?.pairingSessionId || !body?.token || !body?.material) {
       return jsonResponse({ error: 'invalid_claim_payload' }, 400);
+    }
+    const rawClaimMac =
+      typeof body.claimMac === 'string' ? body.claimMac.trim().toLowerCase() : undefined;
+    if (rawClaimMac !== undefined && !/^[0-9a-f]{64}$/.test(rawClaimMac)) {
+      return jsonResponse({ error: 'invalid_claim_mac' }, 400);
     }
     const result = await ctx.runMutation(internal.lib.cliHttp.claimE2eeMachinePairingHttp, {
       pairingSessionId: body.pairingSessionId,
       token: body.token,
       materialJson: JSON.stringify(body.material),
+      ...(rawClaimMac ? { claimMac: rawClaimMac } : {}),
     });
     if (!result.ok) {
       return jsonResponse({ error: result.error }, result.status);

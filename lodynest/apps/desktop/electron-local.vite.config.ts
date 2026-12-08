@@ -34,7 +34,6 @@ import { bootShellPlugin } from '../../../packages/components/vite-boot-shell';
 import { preservePdfWorkerExports } from '../../../packages/components/vite-pdf-worker';
 import { transformUpstreamDesktopSettingsModal } from '../web/src/selfhost-settings-tabs-policy.ts';
 import { transformUpstreamAddLocalProjectDialog } from '../web/src/selfhost-native-folder-picker-policy.ts';
-import { transformUpstreamTodayCompanion } from './src/local-today-companion-policy.ts';
 import { transformUpstreamCliService } from './src/local-file-preview-policy.ts';
 
 const desktopDir = path.dirname(fileURLToPath(import.meta.url));
@@ -214,8 +213,6 @@ function lodynestLocalRendererFusionPlugin(): Plugin {
   const localOnboardingOverlay = resolve(desktopDir, 'src/local-onboarding-overlay.tsx');
   const upstreamLoroSidebar = resolve(componentsDir, 'src/components/loro-sidebar.tsx');
   const localSidebarBrand = resolve(desktopDir, 'src/local-sidebar-brand.tsx');
-  const upstreamTodayCompanion = resolve(componentsDir, 'src/components/today/today-companion.tsx');
-  const localTodayCompanionStyles = resolve(desktopDir, 'src/local-today-companion-styles.ts');
   const upstreamMacPaddedIcon = resolve(electronDir, 'build/icon-mac.padded.png');
   const lodynestMacPaddedIcon = resolve(lodyNestRoot, 'assets/icons/icon-mac.padded.png');
 
@@ -292,12 +289,6 @@ function lodynestLocalRendererFusionPlugin(): Plugin {
           map: null,
         };
       }
-      if (cleanId === upstreamTodayCompanion) {
-        return {
-          code: transformUpstreamTodayCompanion(code, localTodayCompanionStyles),
-          map: null,
-        };
-      }
       return null;
     },
   };
@@ -325,6 +316,7 @@ export default defineConfig(() => {
 
   const stylexConfig = {
     ...componentsStylexOptions,
+    cssInjectionTarget: (fileName: string) => /(^|\/)main(?:-[^/]+)?\.css$/.test(fileName),
     unstable_moduleResolution: {
       ...componentsStylexOptions.unstable_moduleResolution,
       rootDir: lodyRoot,
