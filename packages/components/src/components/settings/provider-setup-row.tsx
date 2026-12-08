@@ -22,6 +22,7 @@ import { writeTextToClipboard } from '@/lib/clipboard';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { useMachineAcpBinaryProgress } from '@/hooks/use-machine-acp-binary-progress';
 import { useMachineOnlineStatus } from '@/hooks/use-machine-online-status';
+import { MachineSettingsLink } from './machine-settings-link';
 import { AcpAuthenticationPanel } from './acp-authentication-panel';
 import { labelForAgent } from './provider-row';
 import { ProviderProgressButton } from './provider-progress-button';
@@ -31,6 +32,7 @@ import { settingsCatalog as catalog } from './surface';
 /** Where the agent's text column starts: the mark, its gap, and the row's inset. */
 const TEXT_INSET = '52px';
 const DIMCODE_INSTALL_COMMAND = 'npm install -g dimcode';
+const MINIMAX_INSTALL_COMMAND = 'npm install -g @minimax-ai/code';
 
 const styles = stylex.create({
   root: { minWidth: 0 },
@@ -127,15 +129,21 @@ export function ProviderSetupRow({
   const config = setup.config;
   const isBubSetup = config.cliType === 'builtin' && config.agentType === 'bub';
   const isDimcodeSetup = config.cliType === 'builtin' && config.agentType === 'dimcode';
+  const isMinimaxSetup = config.cliType === 'builtin' && config.agentType === 'minimax';
   const installDocsUrl = isBubSetup ? BUB_ACP_INSTALL_DOCS_URL : undefined;
   const showDimcodeInstallCommand =
     isDimcodeSetup && setup.status === 'failed' && setup.failureCode === 'runtime-unavailable';
+  const showMinimaxInstallCommand =
+    isMinimaxSetup && setup.status === 'failed' && setup.failureCode === 'runtime-unavailable';
   const showBubInstallCommand =
     isBubSetup && setup.status === 'failed' && setup.failureCode === 'runtime-unavailable';
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const runtimeProgress = useMachineAcpBinaryProgress(runtime, setup.machineId, config.agentType);
   const machineOnline = useMachineOnlineStatus(setup.machineId) === 'online';
   const supportsSetupProtocol = machineSupportsProviderSetupProtocol(machine);
+  const machineSettingsActionVisible =
+    setup.status === 'queued' &&
+    (!machineOnline || (machine !== undefined && !supportsSetupProtocol));
   const active =
     setup.status === 'queued' ||
     setup.status === 'preparing-runtime' ||
@@ -322,11 +330,29 @@ export function ProviderSetupRow({
               }}
             />
           </p>
+        ) : showMinimaxInstallCommand ? (
+          <p {...stylex.props(styles.installCommand)}>
+            <Trans
+              t={t}
+              i18nKey="settings.agent.setup.minimaxInstallHint"
+              defaults="MiniMax Code CLI (mcode) not detected. Install it with <command>{{command}}</command><copy/>."
+              values={{ command: MINIMAX_INSTALL_COMMAND }}
+              components={{
+                command: <code {...stylex.props(styles.command)} />,
+                copy: <MinimaxInstallCopyButton />,
+              }}
+            />
+          </p>
         ) : (
           <p {...stylex.props(styles.status, setup.status === 'failed' && styles.statusFailed)}>
             {statusText}
           </p>
         )}
+        {machineSettingsActionVisible ? (
+          <div>
+            <MachineSettingsLink machineId={setup.machineId} size="small" />
+          </div>
+        ) : null}
         {showBubInstallCommand ? (
           <BubInstallGuide />
         ) : setup.status === 'failed' && installDocsUrl ? (
@@ -364,6 +390,14 @@ export function ProviderSetupRow({
 // Keep the Trans slot childless: a self-closing slot with JSX children gets a
 // new wrapper type on every Trans render, remounting the button during a press.
 function DimcodeInstallCopyButton() {
+  return <InstallCommandCopyButton command={DIMCODE_INSTALL_COMMAND} />;
+}
+
+function MinimaxInstallCopyButton() {
+  return <InstallCommandCopyButton command={MINIMAX_INSTALL_COMMAND} />;
+}
+
+function InstallCommandCopyButton({ command }: { command: string }) {
   const { t } = useTranslation();
   const [copied, setCopied] = useState(false);
   return (
@@ -374,7 +408,7 @@ function DimcodeInstallCopyButton() {
       icon
       aria-label={copied ? t('common.copied', 'Copied') : t('common.copy', 'Copy')}
       onClick={() => {
-        void writeTextToClipboard(DIMCODE_INSTALL_COMMAND).then(setCopied);
+        void writeTextToClipboard(command).then(setCopied);
       }}
     >
       {copied ? (

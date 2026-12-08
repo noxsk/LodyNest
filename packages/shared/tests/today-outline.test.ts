@@ -376,7 +376,6 @@ describe('Today outline structure', () => {
   it('unbinding legacy mention-only nodes falls back to live title or clears cleanly when deleted', () => {
     const { outline, ids } = build('root\n  child');
     const rootId = idOf(ids, 'root');
-    // Simulate a legacy converted node (no convertedFrom stored in node.data).
     const text = outline.getText(rootId)!;
     text.delete(0, text.length);
     outline.insertMention(rootId, 0, 0, session('legacy-alive'));
@@ -392,7 +391,6 @@ describe('Today outline structure', () => {
       collapsed: false,
     });
 
-    // Simulate a legacy converted node whose session was deleted (no fallback title).
     const text2 = outline.getText(rootId)!;
     text2.delete(0, text2.length);
     outline.insertMention(rootId, 0, 0, session('legacy-deleted'));
@@ -430,7 +428,6 @@ describe('Today outline structure', () => {
     expect(render(outline)).toBe('@s9 prompt!');
     expect(outline.unbindSessions([id])).toEqual({ changed: true, focus: null });
     expect(render(outline)).toBe('prompt!');
-    // Calling unbind again on an unbound node is a no-op.
     expect(outline.unbindSessions([id])).toEqual({ changed: false, focus: null });
   });
 
@@ -440,7 +437,6 @@ describe('Today outline structure', () => {
     const snapshot = readTodayText(outline.getText(firstId)!);
     outline.convertToMention(firstId, session('s1'), snapshot);
 
-    // Merging with next produces `\uFFFCworld`; unbinding inserts a word space between restored text and `world`.
     outline.mergeWithNext(firstId);
     expect(outline.unbindSessionMention(firstId, { sessionId: 's1' })).toEqual({
       changed: true,
@@ -448,7 +444,6 @@ describe('Today outline structure', () => {
     });
     expect(outline.getNode(firstId)?.text).toBe('Ship login world');
 
-    // Manual deletion + pruneStaleConvertedOrigin prevents resurrecting stale text when s1 is mentioned later.
     const snap2 = readTodayText(outline.getText(firstId)!);
     outline.convertToMention(firstId, session('s1'), snap2);
     outline.getText(firstId)!.delete(0, 1);
@@ -471,14 +466,12 @@ describe('Today outline structure', () => {
     a.getText(id)!.insert(1, ' and ');
     a.insertMention(id, 6, 0, session('s1'));
 
-    // Unbinding only the second occurrence leaves the first + convertedFrom intact.
     a.unbindSessionMention(id, { sessionId: 's1', start: 6 });
     expect(a.getNode(id)).toMatchObject({
       text: `${TODAY_MENTION_CHAR} and`,
       mentions: [{ start: 0, kind: 'session', id: 's1' }],
     });
 
-    // Sync to peer B, rebind to s2, unbind on B, then sync back to A.
     docB.import(docA.export({ mode: 'snapshot' }));
     const b = openTodayOutline(docB);
     expect(b.replaceSessionMention(id, { sessionId: 's1', start: 0 }, 's2')).toBe(true);
@@ -1024,5 +1017,30 @@ describe('Today move between days', () => {
     history.record(yesterday, today);
     expect(history.step(other, 'undo')).toBeNull();
     expect(history.step(today, 'redo')).toBeNull();
+  });
+
+  it('tracks isEmpty accurately across collapsed subtrees with hidden text', () => {
+    const emptyDoc = new LoroDoc();
+    const emptyOutline = openTodayOutline(emptyDoc);
+    const emptyRoot = (emptyOutline.insertFirst('') as { nodeId: TodayNodeId }).nodeId;
+    const emptyChild = (emptyOutline.split(emptyRoot, 0) as { nodeId: TodayNodeId }).nodeId;
+    emptyOutline.indent([emptyChild]);
+    emptyOutline.setCollapsed(emptyRoot, true);
+    expect(emptyOutline.getSnapshot().isEmpty).toBe(true);
+
+    const hiddenDoc = new LoroDoc();
+    const hiddenOutline = openTodayOutline(hiddenDoc);
+    const hiddenRoot = (hiddenOutline.insertFirst('') as { nodeId: TodayNodeId }).nodeId;
+    const hiddenChild = (hiddenOutline.split(hiddenRoot, 0) as { nodeId: TodayNodeId }).nodeId;
+    hiddenOutline.indent([hiddenChild]);
+    hiddenOutline.getText(hiddenChild)!.insert(0, 'deep note');
+    hiddenDoc.commit();
+    hiddenOutline.setCollapsed(hiddenRoot, true);
+    const reopened = openTodayOutline(hiddenDoc);
+    reopened.setCollapsed(hiddenRoot, true);
+    expect(reopened.getSnapshot().visible.map((row) => row.id)).toEqual([hiddenRoot]);
+    expect(reopened.getSnapshot().isEmpty).toBe(false);
+    reopened.setCollapsed(hiddenRoot, false);
+    expect(reopened.getSnapshot().visible.map((row) => row.text)).toEqual(['', 'deep note']);
   });
 });

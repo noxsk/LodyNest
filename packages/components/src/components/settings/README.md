@@ -23,6 +23,8 @@ Preferences. Members (`people`) and General (`workspace`) render the same
 the research behind the grouping:
 [settings navigation](../../../../../.agents/notes/implemented/feature/2026-12-03-settings-navigation.md).
 
+Cross-links use `useOpenSettings().openSettings`, whose options are typed per tab (the `action` must match the tab; `projectKey` belongs to Projects/GitHub; `machineOwnerUserId` to Machines) and which rewrites all context through the single `settingsContextAtom` writer on every call, clearing it when no target is supplied. When no `machineId` is passed, it defaults from the action's machine. Its optional `action` mints a `settingsActionIntentAtom` intent consumed by Agents (`configId`; editors open only on owned machines), Agent Roles (`roleId`), MCP (`serverId`), Projects, and Prompt shortcuts. MCP and Memory seed their machine selectors from `settingsSelectedMachineIdAtom`; the GitHub sub-page seeds repository search from a `github:<owner/repo>` project key. Machines also accepts an owner filter through mobile `?owner=` or `machineOwnerUserId`.
+
 ## Loading settings
 
 Component-only settings routes use TanStack `.lazy.tsx` files. Search validation
@@ -121,10 +123,13 @@ without creating another endpoint.
 Preparation, failure and retry stay in the current Provider section; they never
 replace the wizard with another setup page. Switching workspace
 or machine resets local action state without discarding durable tasks.
-Skipping the wizard does not mark it complete. Review retains its progressive
-check display, but completion also requires an online device, a published config,
-a readable connected provider and an available selected model. Optional MCP
-synchronization remains visible without blocking completion.
+Skipping the wizard does not mark it complete. Opening a fresh browser session
+against a machine that already has a published Sorbet config and at least one
+saved credential marks local setup complete and enters Settings directly. Review
+retains its progressive check display, but completion also requires an online
+device, a published config, a readable connected provider and an available
+selected model. Optional MCP synchronization remains visible without blocking
+completion.
 
 **Open chat** opens the workspace composer (the new-chat sheet on narrow screens)
 without sending. An empty draft can use the configured machine and Agent once,
@@ -143,16 +148,20 @@ initial setup is awaiting authentication, using the pending config on the target
 machine. Completing authentication lets the daemon resume verification; only a
 successful verification publishes the Agent config. Runtime preparation and
 verification do not mount connection-management probes. Selecting a sign-in method
-opens a dialog for its progress, input and errors. A custom endpoint offers the
+opens a dialog for its progress, input and errors; connected rows retain that
+action for re-authentication or API-key rotation. A custom endpoint offers the
 API key action advertised by the machine; the daemon validates that method
 before requesting credentials.
 
 Connection management uses the target machine’s local capabilities for same-machine
 IPC. Remote access requires the operation's encrypted `Remote` capability or its
 ordinary capability together with `sorbetRemoteRpc`. The existing transport retains
-its workspace, machine and authorization checks. Credentials protocol v2 allows
-catalog discovery without a published config; credential reads for an existing
-config and mutations still validate their target.
+its workspace, machine and authorization checks; `machine/sorbet-control` result
+envelopes allow up to 512 KiB of base64url ciphertext for multi-provider model and
+authentication catalogs while keeping request envelopes bounded at 16 KiB. Credentials
+protocol v2 allows catalog discovery without a published config; credential reads for
+an existing config and mutations still validate their target across a single Sorbet
+Control session.
 A custom endpoint row lists the models Sorbet discovered for it (`sorbet/models-list`),
 refreshes discovery for that endpoint alone, and edits its name, protocol and base URL
 through `sorbet/providers-update` (Providers protocol v3). The daemon applies an edit
@@ -184,16 +193,25 @@ the default; `readAgentStartDefaults` lets them win over the device's last-used 
 configuration when a conversation starts; and the daemon fills whatever a turn leaves
 unset from them, which covers CLI and MCP sessions. A write re-probes each written
 machine. Device-level settings such as the subagent model are editable only when
-supported by the selected machine. The Plugins page toggles the
-workspace MCP servers' `enabledByDefault`, which is workspace-wide, and lists Sorbet's
-built-in plugins, which Sorbet configures per conversation.
+supported by the selected machine. The Plugins page toggles the selected
+machine's `mcpDefault` row in device scope (or workspace `enabledByDefault` in
+profile scope), and lists Sorbet's built-in plugins, which Sorbet configures per
+conversation.
 
 ## MCP server rows
 
 Every MCP row, official or custom, shows the same three things: which of the
 viewer's machines loaded the server (`MachineStack`), this machine's next step
-(`LocalAction`) and the quick actions. An official entry only swaps its
-transport and address for the template's logo and description; the first
+(`LocalAction`, hidden when viewing another machine's default tab) and the quick
+actions. When a workspace has multiple machines, Settings → MCP offers a machine
+selector (defaulting to the local machine) whose default switches write that
+machine's Machine Flock `mcpDefault` row (`project > machine > workspace`);
+non-owners view shared machines read-only. `useMachineMcpDefault` gates reads on
+local Machine Flock readiness (never treating an unopened document as "inherits
+workspace defaults"), and `useScopedMcpDefaults` owns both Settings → MCP and
+Harness → Plugins default writes with single-flight serialization so rapid
+toggles cannot clobber a whole-list replacement. An official entry only swaps
+its transport and address for the template's logo and description; the first
 entry made from each template is the one shown as that service.
 
 - `mcp-row-state.ts` is the one place that decides a row's state. What this
