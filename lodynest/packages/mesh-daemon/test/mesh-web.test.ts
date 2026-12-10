@@ -2231,6 +2231,66 @@ test('T11: Real upstream CLI protocol conformance — connectedWorkspaces, works
     );
     assert.equal(imgPrep.ok, false);
     assert.equal(imgPrep.error, 'unsupported_in_web');
+
+    // 7e. Built-in public favicon fallback returns 200 SVG even without webDistDir favicon.ico
+    const favRes = await httpsReq({
+      port: portA,
+      method: 'GET',
+      pathname: '/favicon.ico',
+    });
+    assert.equal(favRes.status, 200);
+    assert.match(String(favRes.headers['content-type'] ?? ''), /image\/svg\+xml/i);
+
+    // 7f. Benign browser shell IPCs used during boot and Settings About never fail as unsupported
+    assert.equal(await rpc.invoke('app.consumePendingLocalClear'), null);
+    assert.deepEqual(await rpc.invoke('app.getDefaultLinkHandler'), { isDefault: false });
+    assert.deepEqual(await rpc.invoke('app.getAppIconState'), {
+      supported: false,
+      current: 'default',
+      available: [],
+    });
+    assert.equal(await rpc.invoke('app.isOnboardingCompleted'), true);
+
+    // 7g. Complete zero-network auth stub surface prevents sidebar useWorkspaceMembers TypeError
+    const { webMeshAuthClient } = await import('../../../apps/web-mesh/src/web-mesh-auth-stub.ts');
+    assert.equal(typeof webMeshAuthClient.useSession, 'function');
+    assert.equal(typeof webMeshAuthClient.useActiveOrganization, 'function');
+    assert.equal(typeof webMeshAuthClient.useListOrganizations, 'function');
+    assert.equal(webMeshAuthClient.useActiveOrganization().data, null);
+    assert.deepEqual(webMeshAuthClient.useListOrganizations().data, []);
+    assert.equal(typeof webMeshAuthClient.organization.setActive, 'function');
+    assert.equal(typeof webMeshAuthClient.$store.atoms.session.get, 'function');
+
+    // 7h. Offline paired Mesh peer must NOT stall localPlatform.getSnapshot() past bounded discovery timeout
+    await nodeB.stop();
+    const offlineStart = Date.now();
+    const offlineSnap = await rpc.invoke<{ workspaces: Array<{ logicalId: string }> } | null>(
+      'localPlatform.getSnapshot'
+    );
+    const offlineElapsed = Date.now() - offlineStart;
+    assert.ok(offlineSnap && offlineSnap.workspaces.length >= 1);
+    assert.ok(
+      offlineElapsed < 8_000,
+      `localPlatform.getSnapshot with offline peer took ${offlineElapsed}ms (must stay well below 30s boot gate)`
+    );
+
+    // 7i. resolveDefaultMeshDataDir respects LODYNEST_HOME isolation and prefers LODYNEST_MESH_DATA_DIR
+    const { resolveDefaultMeshDataDir } = await import('../src/mesh-node.ts');
+    const prevMeshEnv = process.env.LODYNEST_MESH_DATA_DIR;
+    const prevHomeEnv = process.env.LODYNEST_HOME;
+    try {
+      delete process.env.LODYNEST_MESH_DATA_DIR;
+      process.env.LODYNEST_HOME = path.join(tmpDir, 'isolated-home');
+      assert.equal(resolveDefaultMeshDataDir(), path.join(tmpDir, 'isolated-home', 'mesh'));
+      process.env.LODYNEST_MESH_DATA_DIR = path.join(tmpDir, 'explicit-mesh');
+      assert.equal(resolveDefaultMeshDataDir(), path.join(tmpDir, 'explicit-mesh'));
+      assert.equal(resolveDefaultMeshDataDir(path.join(tmpDir, 'arg-mesh')), path.join(tmpDir, 'arg-mesh'));
+    } finally {
+      if (prevMeshEnv === undefined) delete process.env.LODYNEST_MESH_DATA_DIR;
+      else process.env.LODYNEST_MESH_DATA_DIR = prevMeshEnv;
+      if (prevHomeEnv === undefined) delete process.env.LODYNEST_HOME;
+      else process.env.LODYNEST_HOME = prevHomeEnv;
+    }
   } finally {
     ws?.close();
     await nodeB.stop();

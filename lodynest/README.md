@@ -28,7 +28,7 @@ It provides full multi-device collaboration, zero-knowledge E2EE sync & recovery
 
 ```bash
 # Install on Debian / Ubuntu
-curl -fsSL https://raw.githubusercontent.com/noxsk/LodyNest/main/lodynest/scripts/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/snwct/LodyNest/main/lodynest/scripts/install.sh | sudo bash
 
 # Create and start a personal Mesh node on port 8787
 lodynest mesh create --mode personal --name "My Mesh"

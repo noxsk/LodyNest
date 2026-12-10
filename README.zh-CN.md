@@ -1,30 +1,30 @@
 <p align="center">
-    <a href="https://github.com/noxsk/LodyNest/releases">
+    <a href="https://github.com/snwct/LodyNest/releases">
         <img src="https://img.shields.io/badge/Releases-Download-24292F?logo=github&logoColor=white"/>
     </a>
-    <a href="https://github.com/noxsk/LodyNest/releases">
+    <a href="https://github.com/snwct/LodyNest/releases">
         <img src="https://img.shields.io/badge/macOS-000000?logo=apple&logoColor=F0F0F0"/>
     </a>
-    <a href="https://github.com/noxsk/LodyNest/releases">
+    <a href="https://github.com/snwct/LodyNest/releases">
         <img src="https://custom-icon-badges.demolab.com/badge/Windows-0078D6?logo=windows11&logoColor=white"/>
     </a>
-    <a href="https://github.com/noxsk/LodyNest/releases">
+    <a href="https://github.com/snwct/LodyNest/releases">
         <img src="https://img.shields.io/badge/Linux-FCC624?logo=linux&logoColor=black"/>
     </a>
-    <a href="https://github.com/noxsk/LodyNest/pkgs/container/lodynest">
+    <a href="https://github.com/snwct/LodyNest/pkgs/container/lodynest">
         <img src="https://img.shields.io/badge/Docker-GHCR-2496ED?logo=docker&logoColor=white"/>
     </a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/noxsk/LodyNest">
+  <a href="https://github.com/snwct/LodyNest">
     <picture>
       <img src="./lodynest/assets/icons/icon-mac.png" width="128"/>
     </picture>
   </a>
 </p>
 <h1 align="center">
-  <a href="https://github.com/noxsk/LodyNest">LodyNest</a>
+  <a href="https://github.com/snwct/LodyNest">LodyNest</a>
 </h1>
 <p align="center">
   <a href="./README.md">English</a> | <b>简体中文</b>
@@ -33,7 +33,7 @@
   <b>基于 <a href="https://github.com/LodyAI/Lody">Lody</a> 的自建云端服务端与配套客户端。</b>
 </p>
 <p align="center">
-  <a href="https://github.com/noxsk/LodyNest/releases"><b>下载安装</b></a>
+  <a href="https://github.com/snwct/LodyNest/releases"><b>下载安装</b></a>
   |
   <a href="./lodynest/docs/cli-install.zh-CN.md"><b>CLI 安装与 Mesh 指南</b></a>
   |
@@ -89,12 +89,12 @@
 
 ## 安装与快速上手
 
-可在 **[GitHub Releases](https://github.com/noxsk/LodyNest/releases)** 下载编译好的各平台文件：
+可在 **[GitHub Releases](https://github.com/snwct/LodyNest/releases)** 下载编译好的各平台文件：
 
 - **桌面端安装包**：支持 macOS（`.dmg` / `.zip`，arm64 & x64）、Windows（`.exe`，x64）、Linux（`.AppImage` / `.deb`，x64 & arm64），同时提供支持多服务器的 `LodyNest` 版与原版纯本地 `LodyOSS` 版
 - **单文件版服务端与 CLI（`lodynest-standalone-*`）**：内置 Web 前端静态资源，无需宿主机安装 Node 即可直接运行
 - **便携压缩包（`lodynest-server-cli-*`）**：适合已有 Node 环境的服务器或开发机
-- **Docker 镜像（`linux/amd64`、`linux/arm64`）**：`docker pull ghcr.io/noxsk/lodynest:latest`
+- **Docker 镜像（`linux/amd64`、`linux/arm64`）**：`docker pull ghcr.io/snwct/lodynest:latest`
 
 > macOS 桌面包未使用 Apple 开发者证书公证，首次打开若提示已损坏或无法验证，可执行 `xattr -dr com.apple.quarantine /Applications/LodyNest.app` 解除隔离标记。
 
@@ -102,10 +102,10 @@
 
 ```bash
 # 安装到当前用户目录（~/.local/bin/lodynest，无需 sudo 与 Node.js）
-curl -fsSL https://raw.githubusercontent.com/noxsk/LodyNest/main/lodynest/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/snwct/LodyNest/main/lodynest/scripts/install.sh | bash
 
 # 或安装到系统目录（/usr/local/bin/lodynest）
-curl -fsSL https://raw.githubusercontent.com/noxsk/LodyNest/main/lodynest/scripts/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/snwct/LodyNest/main/lodynest/scripts/install.sh | sudo bash
 ```
 
 脚本参数、其他系统手动安装、`systemd` 后台服务以及 `lodynest mesh` / `lodynest team` 命令说明，见 **[CLI 安装与 Mesh 组网指南](./lodynest/docs/cli-install.zh-CN.md)**（[English](./lodynest/docs/cli-install.md)）。

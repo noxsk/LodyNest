@@ -28,6 +28,32 @@ import { logoutLodyNestWeb, webMeshAuthClient } from './web-mesh-auth-stub';
 // so Desktop-only Electron controls stay hidden (matching official Lody Web UX).
 (window as unknown as { __LODYNEST_WEB_MESH__?: boolean }).__LODYNEST_WEB_MESH__ = true;
 
+// Upstream `avatar-cache.ts` uses `fetch(url, { credentials: 'omit' })` for external avatar URLs.
+// Because LodyNest Web protects `/assets/*` and `/web/v1/resource/*` behind our HttpOnly session
+// cookie, promote `credentials: 'omit'` to `'same-origin'` strictly for same-origin bundled assets
+// and session-scoped resource URLs (never for third-party/cross-origin URLs).
+if (typeof window !== 'undefined' && typeof window.fetch === 'function') {
+  const nativeFetch = window.fetch.bind(window);
+  window.fetch = (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    if (init?.credentials === 'omit') {
+      const rawUrl =
+        typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      try {
+        const parsed = new URL(rawUrl, window.location.origin);
+        if (
+          parsed.origin === window.location.origin &&
+          (parsed.pathname.startsWith('/assets/') || parsed.pathname.startsWith('/web/v1/resource/'))
+        ) {
+          return nativeFetch(input, { ...init, credentials: 'same-origin' });
+        }
+      } catch {
+        // Leave malformed URLs untouched
+      }
+    }
+    return nativeFetch(input, init);
+  };
+}
+
 const stopDiagnostics = installClientLog();
 import.meta.hot?.dispose(stopDiagnostics);
 installResizeObserverLoopErrorHandler();

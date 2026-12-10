@@ -4,7 +4,7 @@
  * strictly for `@lodynest/web-mesh`.
  */
 import type { LocalLoroDataPlaneConnection } from '@lody/shared/local-loro-transport';
-import { getIpcServices, onIpcEvent, sendIpc } from '@/lib/electron-ipc-client';
+import { getIpcServices, onIpcEvent, sendIpc } from './mesh-web-ipc-client';
 
 export function createLocalLoroDataPlaneConnection(): {
   connection: LocalLoroDataPlaneConnection;

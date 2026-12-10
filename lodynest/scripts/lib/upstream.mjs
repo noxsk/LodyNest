@@ -16,7 +16,7 @@ export function resolveUpstreamLodyRoot() {
     return explicit;
   }
 
-  // Default inside `noxsk/LodyNest` fork: `lodynest/` sits directly under the fork root (`..`).
+  // Default inside `snwct/LodyNest` fork: `lodynest/` sits directly under the fork root (`..`).
   const parentRepo = path.resolve(LODYNEST_ROOT, '..');
   if (fs.existsSync(path.join(parentRepo, 'packages/cloud-api/src/index.ts'))) {
     return parentRepo;

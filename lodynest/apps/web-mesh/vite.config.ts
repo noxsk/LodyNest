@@ -121,21 +121,28 @@ function lodynestWebMeshFusionPlugin(): Plugin {
   const webMeshProbe = resolve(webMeshDir, 'src/mesh-web-probe.ts');
   const webMeshIpcClient = resolve(webMeshDir, 'src/mesh-web-ipc-client.ts');
 
-  const wrapperFiles = new Set([
-    selfhostAbout,
-    selfhostSettingsTabs,
-    selfhostSettingsCode,
-    selfhostDesktopSettingsModal,
-    selfhostMeshSetting,
-    selfhostMigrationSetting,
-    selfhostMachinePairingDialog,
-    selfhostDaemonInstallation,
-    localSidebarBrand,
-    localOnboardingOverlay,
-    webMeshPlatform,
-    webMeshDataPlane,
-    webMeshProbe,
-    webMeshIpcClient,
+  const upstreamToWrapper = new Map<string, string>([
+    [upstreamLocalPlatformProvider, webMeshPlatform],
+    [upstreamLocalDataPlaneConn, webMeshDataPlane],
+    [upstreamLocalProbe, webMeshProbe],
+    [upstreamElectronIpcClient, webMeshIpcClient],
+    [upstreamAbout, selfhostAbout],
+    [upstreamSettingsTabs, selfhostSettingsTabs],
+    [upstreamSettingsCode, selfhostSettingsCode],
+    [upstreamDesktopSettingsModal, selfhostDesktopSettingsModal],
+    [upstreamMachinePairingDialog, selfhostMachinePairingDialog],
+    [upstreamDaemonInstallation, selfhostDaemonInstallation],
+    [upstreamLoroSidebar, localSidebarBrand],
+    [upstreamOnboardingOverlay, localOnboardingOverlay],
+  ]);
+
+  // Core runtime seams must NEVER leak their upstream implementations into web-mesh,
+  // even when imported via `@lody-upstream/` from shared desktop wrappers (e.g. local-onboarding-overlay).
+  const strictRuntimeSeams = new Map<string, string>([
+    [upstreamLocalPlatformProvider, webMeshPlatform],
+    [upstreamLocalDataPlaneConn, webMeshDataPlane],
+    [upstreamLocalProbe, webMeshProbe],
+    [upstreamElectronIpcClient, webMeshIpcClient],
   ]);
 
   return {
@@ -143,12 +150,18 @@ function lodynestWebMeshFusionPlugin(): Plugin {
     enforce: 'pre',
     async resolveId(source, importer, options) {
       if (!importer) return null;
-      if (source.startsWith('@lody-upstream/')) return null;
       const cleanImporter = path.resolve(importer.split('?')[0]!);
-      if (wrapperFiles.has(cleanImporter)) {
-        // Inside webMeshDataPlane, let `@/lib/electron-ipc-client` resolve to our virtual IPC client
-        if (cleanImporter === webMeshDataPlane && source === '@/lib/electron-ipc-client') {
-          return webMeshIpcClient;
+
+      // Explicitly resolve `@lody-upstream/` only when targeting a non-runtime wrapper's own base file.
+      if (source.startsWith('@lody-upstream/')) {
+        const resolvedUpstream = await this.resolve(source, importer, { ...options, skipSelf: true });
+        if (!resolvedUpstream) return null;
+        const rawUpstreamId = resolvedUpstream.id.split('?')[0] ?? '';
+        if (!rawUpstreamId || rawUpstreamId.startsWith('\0')) return null;
+        const cleanUpstreamId = path.resolve(rawUpstreamId);
+        const strictRedirect = strictRuntimeSeams.get(cleanUpstreamId);
+        if (strictRedirect && strictRedirect !== cleanImporter) {
+          return strictRedirect;
         }
         return null;
       }
@@ -159,19 +172,10 @@ function lodynestWebMeshFusionPlugin(): Plugin {
       if (!rawCleanId || rawCleanId.startsWith('\0')) return null;
       const cleanId = path.resolve(rawCleanId);
 
-      if (cleanId === upstreamLocalPlatformProvider) return webMeshPlatform;
-      if (cleanId === upstreamLocalDataPlaneConn) return webMeshDataPlane;
-      if (cleanId === upstreamLocalProbe) return webMeshProbe;
-      if (cleanId === upstreamElectronIpcClient) return webMeshIpcClient;
-
-      if (cleanId === upstreamAbout) return selfhostAbout;
-      if (cleanId === upstreamSettingsTabs) return selfhostSettingsTabs;
-      if (cleanId === upstreamSettingsCode) return selfhostSettingsCode;
-      if (cleanId === upstreamDesktopSettingsModal) return selfhostDesktopSettingsModal;
-      if (cleanId === upstreamMachinePairingDialog) return selfhostMachinePairingDialog;
-      if (cleanId === upstreamDaemonInstallation) return selfhostDaemonInstallation;
-      if (cleanId === upstreamLoroSidebar) return localSidebarBrand;
-      if (cleanId === upstreamOnboardingOverlay) return localOnboardingOverlay;
+      const redirect = upstreamToWrapper.get(cleanId);
+      if (redirect && redirect !== cleanImporter) {
+        return redirect;
+      }
       return null;
     },
     transform(code, id) {

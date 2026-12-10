@@ -41,6 +41,7 @@ export function renderMeshWebLoginHtml(): string {
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="referrer" content="no-referrer" />
   <title>LodyNest Web — Sign In</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
   <link rel="stylesheet" href="/web/v1/assets/login.css" />
 </head>
 <body>
@@ -73,6 +74,7 @@ export function renderMeshWebLoginHtml(): string {
       <div id="divider" class="divider hidden"><span>or use password</span></div>
 
       <form id="password-form" class="stack hidden" novalidate>
+        <input type="text" name="username" autocomplete="username" value="lodynest-web" class="hidden" aria-hidden="true" tabindex="-1" readonly />
         <label class="field">
           <span>Web Access Password</span>
           <input id="password-input" type="password" autocomplete="current-password" required placeholder="Enter Web access password" />

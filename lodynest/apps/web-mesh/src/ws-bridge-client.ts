@@ -17,6 +17,7 @@ interface PendingInvoke {
 
 const DEFAULT_INVOKE_TIMEOUT_MS = 35_000;
 const PING_INTERVAL_MS = 25_000;
+const PONG_TIMEOUT_MS = 8_000;
 const MAX_RECONNECT_DELAY_MS = 10_000;
 
 export class MeshWebBridgeClient {
@@ -27,13 +28,57 @@ export class MeshWebBridgeClient {
   private stateListeners = new Set<(state: BridgeConnectionState) => void>();
   private openWaiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
   private pingTimer: ReturnType<typeof setInterval> | null = null;
+  private pongTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempts = 0;
   private disposed = false;
-  private subscribedChannels = new Set<string>();
+  private subscribedChannels = new Map<string, unknown>();
+  private authProbeInFlight = false;
+  private lifecycleBound = false;
+
+  private readonly handleVisibilityOrOnline = (): void => {
+    if (this.disposed || this.state === 'unauthorized') return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    if (this.ws?.readyState === WebSocket.OPEN) {
+      this.sendPing();
+      return;
+    }
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+      this.reconnectAttempts = 0;
+      this.connect();
+    } else if (!this.ws) {
+      this.reconnectAttempts = 0;
+      this.connect();
+    }
+  };
+
+  private bindLifecycleListeners(): void {
+    if (this.lifecycleBound) return;
+    this.lifecycleBound = true;
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', this.handleVisibilityOrOnline);
+    }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('online', this.handleVisibilityOrOnline);
+    }
+  }
+
+  private unbindLifecycleListeners(): void {
+    if (!this.lifecycleBound) return;
+    this.lifecycleBound = false;
+    if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+      document.removeEventListener('visibilitychange', this.handleVisibilityOrOnline);
+    }
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('online', this.handleVisibilityOrOnline);
+    }
+  }
 
   start(): void {
     if (this.disposed) return;
+    this.bindLifecycleListeners();
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
       return;
     }
@@ -84,28 +129,32 @@ export class MeshWebBridgeClient {
     }
     this.ws = ws;
 
+    let opened = false;
     ws.addEventListener('open', () => {
       if (this.ws !== ws) return;
+      opened = true;
       this.reconnectAttempts = 0;
       this.setState('connected');
       this.resolveOpenWaiters();
-      // Re-subscribe stateful push channels after reconnect
-      for (const ch of this.subscribedChannels) {
-        this.rawSend({ t: 'ipc_send', channel: ch, payload: null });
+      // Re-subscribe stateful push channels with their latest payload after connect/reconnect
+      for (const [ch, payload] of this.subscribedChannels) {
+        this.rawSend({ t: 'ipc_send', channel: ch, payload });
       }
       this.pingTimer = setInterval(() => {
-        if (this.ws?.readyState === WebSocket.OPEN) {
-          this.rawSend({ t: 'ping', id: String(Date.now()) });
-        }
+        this.sendPing();
       }, PING_INTERVAL_MS);
     });
 
     ws.addEventListener('message', (evt) => {
+      this.clearPongTimer();
       if (typeof evt.data !== 'string') return;
       let msg: Record<string, unknown>;
       try {
         msg = JSON.parse(evt.data) as Record<string, unknown>;
       } catch {
+        return;
+      }
+      if (msg.t === 'pong') {
         return;
       }
       if (msg.t === 'ipc_result' && typeof msg.id === 'string') {
@@ -134,13 +183,15 @@ export class MeshWebBridgeClient {
       this.rejectOpenWaiters(err);
 
       if (evt.code === 4001) {
-        this.setState('unauthorized');
-        // Session revoked or Web disabled — reload Login Gate cleanly
-        try {
-          window.location.replace('/');
-        } catch {
-          // Ignore in non-browser tests
-        }
+        this.handleUnauthorized();
+        return;
+      }
+
+      // Browsers report HTTP 401/403/404 WebSocket handshake failures (e.g. expired cookie
+      // after sleeping/idle tab restore) as close code 1006 with `!opened`. Verify session
+      // liveness so the user is sent cleanly to the Login Gate instead of hanging forever.
+      if (!this.disposed && !opened) {
+        void this.probeSessionOrReconnect();
         return;
       }
 
@@ -154,6 +205,43 @@ export class MeshWebBridgeClient {
     });
   }
 
+  private handleUnauthorized(): void {
+    this.clearTimers();
+    this.setState('unauthorized');
+    try {
+      window.location.replace('/');
+    } catch {
+      // Ignore in non-browser tests
+    }
+  }
+
+  private async probeSessionOrReconnect(): Promise<void> {
+    if (this.disposed) return;
+    if (this.authProbeInFlight || typeof fetch !== 'function') {
+      this.scheduleReconnect();
+      return;
+    }
+    this.authProbeInFlight = true;
+    try {
+      const res = await fetch('/web/v1/auth/sessions', {
+        method: 'GET',
+        credentials: 'same-origin',
+        cache: 'no-store',
+      });
+      if (res.status === 401 || res.status === 403 || res.status === 404) {
+        this.handleUnauthorized();
+        return;
+      }
+    } catch {
+      // Network error / server restarting -> fall through to reconnect backoff
+    } finally {
+      this.authProbeInFlight = false;
+    }
+    if (!this.disposed) {
+      this.scheduleReconnect();
+    }
+  }
+
   private scheduleReconnect(): void {
     if (this.disposed || this.reconnectTimer) return;
     this.reconnectAttempts += 1;
@@ -165,7 +253,33 @@ export class MeshWebBridgeClient {
     }, delay);
   }
 
+  private sendPing(): void {
+    const ws = this.ws;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    this.rawSend({ t: 'ping', id: String(Date.now()) });
+    if (!this.pongTimer) {
+      this.pongTimer = setTimeout(() => {
+        this.pongTimer = null;
+        if (this.ws === ws && ws.readyState === WebSocket.OPEN) {
+          try {
+            ws.close(4000, 'ping_timeout');
+          } catch {
+            // Ignore close errors on dead sockets
+          }
+        }
+      }, PONG_TIMEOUT_MS);
+    }
+  }
+
+  private clearPongTimer(): void {
+    if (this.pongTimer) {
+      clearTimeout(this.pongTimer);
+      this.pongTimer = null;
+    }
+  }
+
   private clearPingTimer(): void {
+    this.clearPongTimer();
     if (this.pingTimer) {
       clearInterval(this.pingTimer);
       this.pingTimer = null;
@@ -263,14 +377,17 @@ export class MeshWebBridgeClient {
   }
 
   send(channel: string, payload: unknown): void {
-    if (channel === 'loro.subscribe' || channel === 'cli.subscribe') {
-      this.subscribedChannels.add(channel);
+    const isSubscription = channel === 'loro.subscribe' || channel === 'cli.subscribe';
+    if (isSubscription) {
+      this.subscribedChannels.set(channel, payload);
     }
     if (this.ws?.readyState === WebSocket.OPEN) {
       this.rawSend({ t: 'ipc_send', channel, payload });
       return;
     }
     this.start();
+    // Subscriptions are automatically flushed in the `open` handler with their latest payload.
+    if (isSubscription) return;
     void this.waitUntilOpen(10_000)
       .then(() => {
         this.rawSend({ t: 'ipc_send', channel, payload });
@@ -293,6 +410,7 @@ export class MeshWebBridgeClient {
 
   dispose(): void {
     this.disposed = true;
+    this.unbindLifecycleListeners();
     this.clearTimers();
     this.rejectAllPending(new Error('Web bridge disposed'));
     this.rejectOpenWaiters(new Error('Web bridge disposed'));

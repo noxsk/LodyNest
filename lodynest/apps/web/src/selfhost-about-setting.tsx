@@ -806,7 +806,7 @@ export function AboutSettingsComponent() {
         <CompactLinkRow
           data-about-link="lodynest-repo"
           label={t('settings.about.lodyNestRepo', 'LodyNest GitHub Repository')}
-          detail="github.com/noxsk/LodyNest"
+          detail="github.com/snwct/LodyNest"
           onClick={() => openUrl(links.lodyNest.repo)}
         />
         <CompactRow label={t('settings.about.lodyNestDownloads', 'Download LodyNest')}>
@@ -838,7 +838,7 @@ export function AboutSettingsComponent() {
         <CompactLinkRow
           data-about-link="lodynest-issues"
           label={t('settings.about.lodyNestIssues', 'Issues & Feedback')}
-          detail="github.com/noxsk/LodyNest/issues"
+          detail="github.com/snwct/LodyNest/issues"
           onClick={() => openUrl(links.lodyNest.issues)}
         />
         <OpenSourceAttributionsDialog

@@ -37,7 +37,7 @@ This guide covers installing the `lodynest` CLI and setting up Mesh networking o
 
 ## 1. Choosing a Package
 
-[GitHub Releases](https://github.com/noxsk/LodyNest/releases) provides two CLI packages:
+[GitHub Releases](https://github.com/snwct/LodyNest/releases) provides two CLI packages:
 
 | Package | Filename | Node.js Requirement | Contents | When to Use |
 | --- | --- | --- | --- | --- |
@@ -57,19 +57,19 @@ Supported systems: Debian 10+, Ubuntu 20.04+, WSL2 Ubuntu, and compatible deriva
 
 ```bash
 # User install (~/.local/share/lodynest and ~/.local/bin/lodynest, no sudo)
-curl -fsSL https://raw.githubusercontent.com/noxsk/LodyNest/main/lodynest/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/snwct/LodyNest/main/lodynest/scripts/install.sh | bash
 
 # System-wide install (/usr/local/lib/lodynest and /usr/local/bin/lodynest)
-curl -fsSL https://raw.githubusercontent.com/noxsk/LodyNest/main/lodynest/scripts/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/snwct/LodyNest/main/lodynest/scripts/install.sh | sudo bash
 
 # Portable bundle (requires a supported Node.js version)
-curl -fsSL https://raw.githubusercontent.com/noxsk/LodyNest/main/lodynest/scripts/install.sh | sudo bash -s -- --mode portable
+curl -fsSL https://raw.githubusercontent.com/snwct/LodyNest/main/lodynest/scripts/install.sh | sudo bash -s -- --mode portable
 ```
 
 To review the script before running it:
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/noxsk/LodyNest/main/lodynest/scripts/install.sh
+curl -fsSLO https://raw.githubusercontent.com/snwct/LodyNest/main/lodynest/scripts/install.sh
 less install.sh
 chmod +x install.sh
 sudo ./install.sh
@@ -103,14 +103,14 @@ Pass flags via `bash -s -- <flags>` or set environment variables:
 | `--no-apt` | — | Do not run `apt-get` to install missing `curl`, `tar`, `gzip`, or `ca-certificates` |
 | `--uninstall` | — | Remove the CLI (leaves `~/.lodynest` user data intact) |
 | — | `GITHUB_TOKEN` | Optional token to avoid anonymous GitHub API rate limits on shared IPs |
-| — | `LODYNEST_REPO` | Optional custom repository (default: `noxsk/LodyNest`) |
+| — | `LODYNEST_REPO` | Optional custom repository (default: `snwct/LodyNest`) |
 
 The installer verifies downloaded archives against the release's `SHA256SUMS.txt` before extracting into a temporary directory and swapping the target path, rolling back if replacement fails.
 
 Example with a pinned version and custom path:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/noxsk/LodyNest/main/lodynest/scripts/install.sh \
+curl -fsSL https://raw.githubusercontent.com/snwct/LodyNest/main/lodynest/scripts/install.sh \
   | sudo bash -s -- --version 0.1.0-beta.2 --install-dir /opt/lodynest --bin-dir /usr/local/bin
 ```
 
@@ -119,17 +119,17 @@ curl -fsSL https://raw.githubusercontent.com/noxsk/LodyNest/main/lodynest/script
 Re-run the install command to update in place without touching `~/.lodynest`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/noxsk/LodyNest/main/lodynest/scripts/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/snwct/LodyNest/main/lodynest/scripts/install.sh | sudo bash
 ```
 
 Uninstall:
 
 ```bash
 # System-wide
-curl -fsSL https://raw.githubusercontent.com/noxsk/LodyNest/main/lodynest/scripts/install.sh | sudo bash -s -- --uninstall
+curl -fsSL https://raw.githubusercontent.com/snwct/LodyNest/main/lodynest/scripts/install.sh | sudo bash -s -- --uninstall
 
 # User-local
-curl -fsSL https://raw.githubusercontent.com/noxsk/LodyNest/main/lodynest/scripts/install.sh | bash -s -- --uninstall
+curl -fsSL https://raw.githubusercontent.com/snwct/LodyNest/main/lodynest/scripts/install.sh | bash -s -- --uninstall
 ```
 
 ---
@@ -145,7 +145,7 @@ VERSION="0.1.0-beta.2"
 TAG="lodynest-v${VERSION}"
 ARCH="x64"   # use arm64 on aarch64
 ASSET="lodynest-standalone-${VERSION}-linux-${ARCH}.tar.gz"
-BASE="https://github.com/noxsk/LodyNest/releases/download/${TAG}"
+BASE="https://github.com/snwct/LodyNest/releases/download/${TAG}"
 
 curl --proto '=https' --tlsv1.2 -fsSLO "${BASE}/${ASSET}"
 curl --proto '=https' --tlsv1.2 -fsSLO "${BASE}/SHA256SUMS.txt"
@@ -165,7 +165,7 @@ For the **Portable** bundle (requires Node.js `22.23.4+`, `24.22.1+`, or `26.12.
 VERSION="0.1.0-beta.2"
 TAG="lodynest-v${VERSION}"
 ASSET="lodynest-server-cli-${VERSION}.tar.gz"
-BASE="https://github.com/noxsk/LodyNest/releases/download/${TAG}"
+BASE="https://github.com/snwct/LodyNest/releases/download/${TAG}"
 
 curl --proto '=https' --tlsv1.2 -fsSLO "${BASE}/${ASSET}"
 curl --proto '=https' --tlsv1.2 -fsSLO "${BASE}/SHA256SUMS.txt"
@@ -186,14 +186,14 @@ lodynest --version
 
 ### 3.2 macOS
 
-Download `darwin-arm64` (Apple Silicon) or `darwin-x64` (Intel) from [GitHub Releases](https://github.com/noxsk/LodyNest/releases):
+Download `darwin-arm64` (Apple Silicon) or `darwin-x64` (Intel) from [GitHub Releases](https://github.com/snwct/LodyNest/releases):
 
 ```bash
 VERSION="0.1.0-beta.2"
 TAG="lodynest-v${VERSION}"
 ARCH="$(uname -m | sed 's/x86_64/x64/')"
 ASSET="lodynest-standalone-${VERSION}-darwin-${ARCH}.tar.gz"
-BASE="https://github.com/noxsk/LodyNest/releases/download/${TAG}"
+BASE="https://github.com/snwct/LodyNest/releases/download/${TAG}"
 
 curl --proto '=https' --tlsv1.2 -fsSLO "${BASE}/${ASSET}"
 curl --proto '=https' --tlsv1.2 -fsSLO "${BASE}/SHA256SUMS.txt"
@@ -217,7 +217,7 @@ Download and verify `lodynest-standalone-<ver>-win32-x64.zip` in PowerShell:
 $Version = "0.1.0-beta.2"
 $Tag = "lodynest-v$Version"
 $Asset = "lodynest-standalone-$Version-win32-x64.zip"
-$Base = "https://github.com/noxsk/LodyNest/releases/download/$Tag"
+$Base = "https://github.com/snwct/LodyNest/releases/download/$Tag"
 
 Invoke-WebRequest "$Base/$Asset" -OutFile $Asset
 Invoke-WebRequest "$Base/SHA256SUMS.txt" -OutFile SHA256SUMS.txt
@@ -237,8 +237,8 @@ Add `$env:LOCALAPPDATA\LodyNest\lodynest-standalone-<ver>-win32-x64` to your use
 Docker image (`linux/amd64` and `linux/arm64`):
 
 ```bash
-docker pull ghcr.io/noxsk/lodynest:0.1.0-beta.2
-docker run --rm ghcr.io/noxsk/lodynest:0.1.0-beta.2 --version
+docker pull ghcr.io/snwct/lodynest:0.1.0-beta.2
+docker run --rm ghcr.io/snwct/lodynest:0.1.0-beta.2 --version
 ```
 
 See [`lodynest/deploy/docker-compose.yml`](../deploy/docker-compose.yml) for a Compose setup.
@@ -246,7 +246,7 @@ See [`lodynest/deploy/docker-compose.yml`](../deploy/docker-compose.yml) for a C
 From source (requires Node.js matching `lodynest/package.json`):
 
 ```bash
-git clone https://github.com/noxsk/LodyNest.git
+git clone https://github.com/snwct/LodyNest.git
 cd LodyNest/lodynest
 node packages/cli/bin/lodynest.mjs --version
 

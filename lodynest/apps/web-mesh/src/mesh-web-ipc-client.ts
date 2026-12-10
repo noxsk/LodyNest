@@ -67,7 +67,7 @@ function handleLocalBrowserChannel(channel: string, args: unknown[]): { handled:
   if (channel === 'notifications.openSystemSettings') {
     return { handled: true, value: Promise.resolve({ opened: false, platform: 'web' }) };
   }
-  if (channel === 'window.openExternal') {
+  if (channel === 'window.openExternal' || channel === 'app.openExternalUrl') {
     const rawUrl = String(args[0] ?? '');
     return {
       handled: true,
@@ -99,21 +99,24 @@ function handleLocalBrowserChannel(channel: string, args: unknown[]): { handled:
       })(),
     };
   }
-  if (channel === 'image.saveToFile') {
-    const payload = (args[0] ?? {}) as { dataUrl?: string; filename?: string };
+  if (channel === 'image.saveToFile' || channel === 'image.saveAs') {
+    const payload = (args[0] ?? {}) as { dataUrl?: string; filename?: string; defaultFilename?: string };
     return {
       handled: true,
       value: (async () => {
         if (!payload.dataUrl) return { canceled: true };
         const a = document.createElement('a');
         a.href = payload.dataUrl;
-        a.download = payload.filename || 'image.png';
+        a.download = payload.filename || payload.defaultFilename || 'image.png';
         document.body.appendChild(a);
         a.click();
         a.remove();
         return { canceled: false };
       })(),
     };
+  }
+  if (channel === 'image.showPreviewMenu') {
+    return { handled: true, value: Promise.resolve(null) };
   }
   if (channel === 'nativeWorkspaceMeta.available') {
     return { handled: true, value: Promise.resolve(false) };
@@ -130,17 +133,79 @@ function handleLocalBrowserChannel(channel: string, args: unknown[]): { handled:
   if (channel === 'machineRpc.previewFile' || channel === 'machineRpc.openHtmlPreview') {
     return { handled: true, value: Promise.resolve(null) };
   }
+  if (channel === 'app.getDefaultLinkHandler') {
+    return { handled: true, value: Promise.resolve({ isDefault: false }) };
+  }
+  if (channel === 'app.setDefaultLinkHandler') {
+    return { handled: true, value: Promise.resolve({ requested: false, isDefault: false }) };
+  }
+  if (channel === 'app.getAppIconState') {
+    return {
+      handled: true,
+      value: Promise.resolve({ supported: false, current: 'default', available: [] }),
+    };
+  }
+  if (channel === 'app.setAppIcon') {
+    return { handled: true, value: Promise.resolve({ ok: false }) };
+  }
+  if (channel === 'app.getNativeEngineSwitch') {
+    return {
+      handled: true,
+      value: Promise.resolve({ supported: false, enabled: false, effective: false, needsRelaunch: false }),
+    };
+  }
+  if (channel === 'app.reportNativeEngineRemote') {
+    return { handled: true, value: Promise.resolve({ ok: true }) };
+  }
+  if (channel === 'app.getWindowWarmup') {
+    return { handled: true, value: Promise.resolve({ enabled: false }) };
+  }
+  if (channel === 'app.getDevbarMetrics') {
+    return { handled: true, value: Promise.resolve(null) };
+  }
+  if (channel === 'app.isOnboardingCompleted') {
+    return { handled: true, value: Promise.resolve(true) };
+  }
+  if (channel === 'app.getTodayWindowAlwaysOnTop' || channel === 'app.setTodayWindowAlwaysOnTop') {
+    return { handled: true, value: Promise.resolve(false) };
+  }
   if (channel === 'app.getFullscreen') {
     return { handled: true, value: Promise.resolve(false) };
   }
   if (channel === 'app.getDevbarConfig') {
     return { handled: true, value: Promise.resolve({ enabled: false }) };
   }
-  if (channel === 'app.getLinkInstallations') {
+  if (channel === 'app.getLinkInstallations' || channel === 'app.probePathLaunchers') {
     return { handled: true, value: Promise.resolve([]) };
   }
-  if (channel === 'app.collectNativeDiagnostics') {
+  if (channel === 'app.collectNativeDiagnostics' || channel === 'app.consumePendingLocalClear') {
     return { handled: true, value: Promise.resolve(null) };
+  }
+  if (channel === 'app.getAutoLaunchStatus') {
+    return {
+      handled: true,
+      value: Promise.resolve({ enabled: false, openAsHidden: false, supported: false }),
+    };
+  }
+  if (channel === 'app.getPreventSleepEnabled' || channel === 'app.getUsageSharingEnabled') {
+    return { handled: true, value: Promise.resolve(false) };
+  }
+  if (channel === 'app.isUsageSharingDisabledByEnv') {
+    return { handled: true, value: Promise.resolve(true) };
+  }
+  if (channel === 'app.getGlobalShortcuts') {
+    return { handled: true, value: Promise.resolve({}) };
+  }
+  if (channel === 'app.setNativeEngineEnabled') {
+    return { handled: true, value: Promise.resolve({ ok: false, enabled: false }) };
+  }
+  if (
+    channel === 'app.setAutoLaunchEnabled' ||
+    channel === 'app.setAutoLaunchHideWindow' ||
+    channel === 'app.setGlobalShortcut' ||
+    channel === 'app.setDevbarControl'
+  ) {
+    return { handled: true, value: Promise.resolve({ ok: false }) };
   }
   if (
     channel === 'app.setNativeTheme' ||
@@ -151,11 +216,13 @@ function handleLocalBrowserChannel(channel: string, args: unknown[]): { handled:
     channel === 'app.reportRendererFatalError' ||
     channel === 'app.setWindowWarmup' ||
     channel === 'app.setPreventSleepEnabled' ||
-    channel === 'app.setGlobalShortcutsSuspended'
+    channel === 'app.setGlobalShortcutsSuspended' ||
+    channel === 'app.setWindowBadge' ||
+    channel === 'app.prepareCacheClear'
   ) {
     return { handled: true, value: Promise.resolve({ ok: true }) };
   }
-  if (channel === 'app.requestRendererReload') {
+  if (channel === 'app.requestRendererReload' || channel === 'app.relaunchIntoLocalReset') {
     return {
       handled: true,
       value: Promise.resolve().then(() => {
@@ -186,9 +253,10 @@ export function createLodyIpcProxy<T extends Record<string, object> = IpcService
   return new Proxy({} as T, {
     get(_target, groupName) {
       if (typeof groupName !== 'string' || groupName === 'then') return undefined;
-      // Native Workspace Meta SQLite/FS IPC does not exist in Web; returning undefined
-      // keeps `Boolean(getIpcServices()?.nativeWorkspaceMeta)` cleanly false.
-      if (groupName === 'nativeWorkspaceMeta') return undefined;
+      // Native Workspace Meta & Workspace Bundle FS IPC do not exist in Web; returning undefined
+      // keeps upstream `Boolean(getIpcServices()?.nativeWorkspaceMeta)` and
+      // `Boolean(getIpcServices()?.workspaceBundle)` cleanly false.
+      if (groupName === 'nativeWorkspaceMeta' || groupName === 'workspaceBundle') return undefined;
       let group = cache.get(groupName);
       if (!group) {
         group = new Proxy(

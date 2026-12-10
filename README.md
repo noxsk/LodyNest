@@ -1,30 +1,30 @@
 <p align="center">
-    <a href="https://github.com/noxsk/LodyNest/releases">
+    <a href="https://github.com/snwct/LodyNest/releases">
         <img src="https://img.shields.io/badge/Releases-Download-24292F?logo=github&logoColor=white"/>
     </a>
-    <a href="https://github.com/noxsk/LodyNest/releases">
+    <a href="https://github.com/snwct/LodyNest/releases">
         <img src="https://img.shields.io/badge/macOS-000000?logo=apple&logoColor=F0F0F0"/>
     </a>
-    <a href="https://github.com/noxsk/LodyNest/releases">
+    <a href="https://github.com/snwct/LodyNest/releases">
         <img src="https://custom-icon-badges.demolab.com/badge/Windows-0078D6?logo=windows11&logoColor=white"/>
     </a>
-    <a href="https://github.com/noxsk/LodyNest/releases">
+    <a href="https://github.com/snwct/LodyNest/releases">
         <img src="https://img.shields.io/badge/Linux-FCC624?logo=linux&logoColor=black"/>
     </a>
-    <a href="https://github.com/noxsk/LodyNest/pkgs/container/lodynest">
+    <a href="https://github.com/snwct/LodyNest/pkgs/container/lodynest">
         <img src="https://img.shields.io/badge/Docker-GHCR-2496ED?logo=docker&logoColor=white"/>
     </a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/noxsk/LodyNest">
+  <a href="https://github.com/snwct/LodyNest">
     <picture>
       <img src="./lodynest/assets/icons/icon-mac.png" width="128"/>
     </picture>
   </a>
 </p>
 <h1 align="center">
-  <a href="https://github.com/noxsk/LodyNest">LodyNest</a>
+  <a href="https://github.com/snwct/LodyNest">LodyNest</a>
 </h1>
 <p align="center">
   <b>English</b> | <a href="./README.zh-CN.md">简体中文</a>
@@ -33,7 +33,7 @@
   <b>Self-hosted server and client builds for <a href="https://github.com/LodyAI/Lody">Lody</a>.</b>
 </p>
 <p align="center">
-  <a href="https://github.com/noxsk/LodyNest/releases"><b>Downloads</b></a>
+  <a href="https://github.com/snwct/LodyNest/releases"><b>Downloads</b></a>
   |
   <a href="./lodynest/docs/cli-install.md"><b>CLI &amp; Mesh Guide</b></a>
   |
@@ -89,12 +89,12 @@ Upstream `apps/` and `packages/` stay untouched; contract checks verify API and 
 
 ## Installation & Quick Start
 
-Prebuilt packages are available on **[GitHub Releases](https://github.com/noxsk/LodyNest/releases)**:
+Prebuilt packages are available on **[GitHub Releases](https://github.com/snwct/LodyNest/releases)**:
 
 - **Desktop apps**: `.dmg` / `.zip` (macOS arm64 & x64), `.exe` (Windows x64), `.AppImage` / `.deb` (Linux x64 & arm64) — includes both the multi-server `LodyNest` build and the standard local `LodyOSS` build
 - **Single-file CLI & server (`lodynest-standalone-*`)**: standalone binaries for Linux, macOS, and Windows with the Web UI bundled
 - **Portable archive (`lodynest-server-cli-*`)**: Node bundle for running the server and CLI directly
-- **Docker image (`linux/amd64`, `linux/arm64`)**: `docker pull ghcr.io/noxsk/lodynest:latest`
+- **Docker image (`linux/amd64`, `linux/arm64`)**: `docker pull ghcr.io/snwct/lodynest:latest`
 
 > On macOS, desktop builds are not notarized with an Apple developer certificate. If Gatekeeper blocks first launch, run `xattr -dr com.apple.quarantine /Applications/LodyNest.app`.
 
@@ -102,10 +102,10 @@ Prebuilt packages are available on **[GitHub Releases](https://github.com/noxsk/
 
 ```bash
 # Install to ~/.local/bin/lodynest (no sudo or Node.js required)
-curl -fsSL https://raw.githubusercontent.com/noxsk/LodyNest/main/lodynest/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/snwct/LodyNest/main/lodynest/scripts/install.sh | bash
 
 # Or install system-wide to /usr/local/bin/lodynest
-curl -fsSL https://raw.githubusercontent.com/noxsk/LodyNest/main/lodynest/scripts/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/snwct/LodyNest/main/lodynest/scripts/install.sh | sudo bash
 ```
 
 For installer options, manual setup on Linux/macOS/Windows, `systemd` units, and `lodynest mesh` / `lodynest team` usage, see **[CLI & Mesh Guide](./lodynest/docs/cli-install.md)** ([简体中文](./lodynest/docs/cli-install.zh-CN.md)).

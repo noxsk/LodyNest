@@ -37,7 +37,7 @@
 
 ## 1. 选择安装包
 
-[GitHub Releases](https://github.com/noxsk/LodyNest/releases) 提供两种 CLI 压缩包：
+[GitHub Releases](https://github.com/snwct/LodyNest/releases) 提供两种 CLI 压缩包：
 
 | 类型 | 文件名 | Node.js 要求 | 包含内容 | 适用场景 |
 | --- | --- | --- | --- | --- |
@@ -57,19 +57,19 @@
 
 ```bash
 # 安装到当前用户目录（~/.local/share/lodynest 与 ~/.local/bin/lodynest，无需 sudo）
-curl -fsSL https://raw.githubusercontent.com/noxsk/LodyNest/main/lodynest/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/snwct/LodyNest/main/lodynest/scripts/install.sh | bash
 
 # 安装到系统目录（/usr/local/lib/lodynest 与 /usr/local/bin/lodynest）
-curl -fsSL https://raw.githubusercontent.com/noxsk/LodyNest/main/lodynest/scripts/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/snwct/LodyNest/main/lodynest/scripts/install.sh | sudo bash
 
 # 安装 Portable 版（需预先安装符合版本要求的 Node.js）
-curl -fsSL https://raw.githubusercontent.com/noxsk/LodyNest/main/lodynest/scripts/install.sh | sudo bash -s -- --mode portable
+curl -fsSL https://raw.githubusercontent.com/snwct/LodyNest/main/lodynest/scripts/install.sh | sudo bash -s -- --mode portable
 ```
 
 生产环境也可先下载脚本检查后再执行：
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/noxsk/LodyNest/main/lodynest/scripts/install.sh
+curl -fsSLO https://raw.githubusercontent.com/snwct/LodyNest/main/lodynest/scripts/install.sh
 less install.sh
 chmod +x install.sh
 sudo ./install.sh
@@ -103,14 +103,14 @@ export PATH="$HOME/.local/bin:$PATH"
 | `--no-apt` | — | 缺少 `curl`、`tar`、`gzip`、`ca-certificates` 时不调用 `apt-get` 自动补装 |
 | `--uninstall` | — | 卸载 CLI（保留 `~/.lodynest` 下的配置与数据） |
 | — | `GITHUB_TOKEN` | 可选，避免共享 IP 触发 GitHub API 匿名请求限流 |
-| — | `LODYNEST_REPO` | 可选，指定自定义仓库（默认 `noxsk/LodyNest`） |
+| — | `LODYNEST_REPO` | 可选，指定自定义仓库（默认 `snwct/LodyNest`） |
 
 脚本下载发行包后会自动核对同版本的 `SHA256SUMS.txt`，在临时目录完成解压和校验后再替换安装目录；替换失败会自动恢复原目录。
 
 示例（固定版本并指定安装位置）：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/noxsk/LodyNest/main/lodynest/scripts/install.sh \
+curl -fsSL https://raw.githubusercontent.com/snwct/LodyNest/main/lodynest/scripts/install.sh \
   | sudo bash -s -- --version 0.1.0-beta.2 --install-dir /opt/lodynest --bin-dir /usr/local/bin
 ```
 
@@ -119,17 +119,17 @@ curl -fsSL https://raw.githubusercontent.com/noxsk/LodyNest/main/lodynest/script
 重新运行同一条安装命令即可覆盖升级，`~/.lodynest` 数据不受影响：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/noxsk/LodyNest/main/lodynest/scripts/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/snwct/LodyNest/main/lodynest/scripts/install.sh | sudo bash
 ```
 
 卸载：
 
 ```bash
 # 系统目录卸载
-curl -fsSL https://raw.githubusercontent.com/noxsk/LodyNest/main/lodynest/scripts/install.sh | sudo bash -s -- --uninstall
+curl -fsSL https://raw.githubusercontent.com/snwct/LodyNest/main/lodynest/scripts/install.sh | sudo bash -s -- --uninstall
 
 # 用户目录卸载
-curl -fsSL https://raw.githubusercontent.com/noxsk/LodyNest/main/lodynest/scripts/install.sh | bash -s -- --uninstall
+curl -fsSL https://raw.githubusercontent.com/snwct/LodyNest/main/lodynest/scripts/install.sh | bash -s -- --uninstall
 ```
 
 ---
@@ -145,7 +145,7 @@ VERSION="0.1.0-beta.2"
 TAG="lodynest-v${VERSION}"
 ARCH="x64"   # ARM64 请改为 arm64
 ASSET="lodynest-standalone-${VERSION}-linux-${ARCH}.tar.gz"
-BASE="https://github.com/noxsk/LodyNest/releases/download/${TAG}"
+BASE="https://github.com/snwct/LodyNest/releases/download/${TAG}"
 
 curl --proto '=https' --tlsv1.2 -fsSLO "${BASE}/${ASSET}"
 curl --proto '=https' --tlsv1.2 -fsSLO "${BASE}/SHA256SUMS.txt"
@@ -165,7 +165,7 @@ lodynest --version
 VERSION="0.1.0-beta.2"
 TAG="lodynest-v${VERSION}"
 ASSET="lodynest-server-cli-${VERSION}.tar.gz"
-BASE="https://github.com/noxsk/LodyNest/releases/download/${TAG}"
+BASE="https://github.com/snwct/LodyNest/releases/download/${TAG}"
 
 curl --proto '=https' --tlsv1.2 -fsSLO "${BASE}/${ASSET}"
 curl --proto '=https' --tlsv1.2 -fsSLO "${BASE}/SHA256SUMS.txt"
@@ -186,14 +186,14 @@ lodynest --version
 
 ### 3.2 macOS
 
-从 [GitHub Releases](https://github.com/noxsk/LodyNest/releases) 下载 `darwin-arm64`（Apple Silicon）或 `darwin-x64`（Intel）压缩包：
+从 [GitHub Releases](https://github.com/snwct/LodyNest/releases) 下载 `darwin-arm64`（Apple Silicon）或 `darwin-x64`（Intel）压缩包：
 
 ```bash
 VERSION="0.1.0-beta.2"
 TAG="lodynest-v${VERSION}"
 ARCH="$(uname -m | sed 's/x86_64/x64/')"
 ASSET="lodynest-standalone-${VERSION}-darwin-${ARCH}.tar.gz"
-BASE="https://github.com/noxsk/LodyNest/releases/download/${TAG}"
+BASE="https://github.com/snwct/LodyNest/releases/download/${TAG}"
 
 curl --proto '=https' --tlsv1.2 -fsSLO "${BASE}/${ASSET}"
 curl --proto '=https' --tlsv1.2 -fsSLO "${BASE}/SHA256SUMS.txt"
@@ -217,7 +217,7 @@ ln -sfn "$HOME/.local/share/lodynest/lodynest" "$HOME/.local/bin/lodynest"
 $Version = "0.1.0-beta.2"
 $Tag = "lodynest-v$Version"
 $Asset = "lodynest-standalone-$Version-win32-x64.zip"
-$Base = "https://github.com/noxsk/LodyNest/releases/download/$Tag"
+$Base = "https://github.com/snwct/LodyNest/releases/download/$Tag"
 
 Invoke-WebRequest "$Base/$Asset" -OutFile $Asset
 Invoke-WebRequest "$Base/SHA256SUMS.txt" -OutFile SHA256SUMS.txt
@@ -237,8 +237,8 @@ Expand-Archive -Path $Asset -DestinationPath $Dest -Force
 Docker 镜像（支持 `linux/amd64` 与 `linux/arm64`）：
 
 ```bash
-docker pull ghcr.io/noxsk/lodynest:0.1.0-beta.2
-docker run --rm ghcr.io/noxsk/lodynest:0.1.0-beta.2 --version
+docker pull ghcr.io/snwct/lodynest:0.1.0-beta.2
+docker run --rm ghcr.io/snwct/lodynest:0.1.0-beta.2 --version
 ```
 
 Compose 配置参考 [`lodynest/deploy/docker-compose.yml`](../deploy/docker-compose.yml)。
@@ -246,7 +246,7 @@ Compose 配置参考 [`lodynest/deploy/docker-compose.yml`](../deploy/docker-com
 从源码运行（需安装符合 `lodynest/package.json` 要求的 Node.js）：
 
 ```bash
-git clone https://github.com/noxsk/LodyNest.git
+git clone https://github.com/snwct/LodyNest.git
 cd LodyNest/lodynest
 node packages/cli/bin/lodynest.mjs --version
 

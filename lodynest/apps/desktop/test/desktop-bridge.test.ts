@@ -756,7 +756,7 @@ test('selfhost-about-links points primary links to LodyNest and resolves upstrea
     issues: LODYNEST_ISSUES_URL,
     docker: LODYNEST_DOCKER_URL,
   });
-  assert.equal(zhLinks.lodyNest.repo, 'https://github.com/noxsk/LodyNest');
+  assert.equal(zhLinks.lodyNest.repo, 'https://github.com/snwct/LodyNest');
   assert.equal(zhLinks.lodyUpstream.website, 'https://lody.ai/zh/');
   assert.equal(zhLinks.lodyUpstream.docs, 'https://lody.ai/zh/docs/');
   assert.equal(zhLinks.lodyUpstream.download, 'https://lody.ai/zh/download');

@@ -173,6 +173,8 @@ export interface MeshNodeSnapshot {
 export function resolveDefaultMeshDataDir(explicitDir?: string): string {
   const env = explicitDir?.trim() || process.env.LODYNEST_MESH_DATA_DIR?.trim();
   if (env) return path.resolve(env);
+  const homeOverride = process.env.LODYNEST_HOME?.trim();
+  if (homeOverride) return path.join(path.resolve(homeOverride), 'mesh');
   return path.join(os.homedir(), '.lodynest', 'mesh');
 }
 
@@ -2352,7 +2354,10 @@ export class LodyNestMeshNode {
     return { transportPolicy: policy, endpoints: policy === 'relay-only' ? [] : cached };
   }
 
-  async listRemoteWorkspaces(targetDeviceId: string): Promise<{
+  async listRemoteWorkspaces(
+    targetDeviceId: string,
+    options?: { timeoutMs?: number }
+  ): Promise<{
     hostDeviceId: string;
     machineId?: string;
     cliOnline: boolean;
@@ -2383,6 +2388,7 @@ export class LodyNestMeshNode {
       params: {},
       requestId: crypto.randomUUID(),
       transportPolicy: resolved.transportPolicy,
+      ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
     });
     if (typeof result.machineId === 'string' && result.machineId) {
       this.hostMachineIdCache.set(targetDeviceId, result.machineId);
@@ -2716,6 +2722,11 @@ export class LodyNestMeshNode {
 
     if (!this.config || !this.state) return routes;
 
+    const remoteCandidates: Array<{
+      dev: NonNullable<ReturnType<VerifiedMeshState['devices']['get']>>;
+      isOwn: boolean;
+      activeGrants: MeshGrant[];
+    }> = [];
     for (const dev of this.state.devices.values()) {
       if (!dev.active || dev.deviceId === localDeviceId || dev.deviceClass === 'center') continue;
       const isOwn = dev.accountId === this.config.accountId;
@@ -2729,30 +2740,50 @@ export class LodyNestMeshNode {
         });
         if (activeGrants.length === 0) continue;
       }
-      try {
-        const remote = await this.listRemoteWorkspaces(dev.deviceId);
-        const canWrite = isOwn || activeGrants.some((g) => g.capabilities.execute || g.capabilities.propose);
-        for (const ws of remote.workspaces) {
+      remoteCandidates.push({ dev, isOwn, activeGrants });
+    }
+
+    // Probe remote peers concurrently with a bounded discovery timeout so offline/sleeping
+    // Mesh devices can never stall `localPlatform.getSnapshot()` past the 30s boot gate.
+    const REMOTE_DISCOVERY_TIMEOUT_MS = 3_500;
+    const remoteResults = await Promise.all(
+      remoteCandidates.map(async ({ dev, isOwn, activeGrants }) => {
+        try {
+          const remote = await this.listRemoteWorkspaces(dev.deviceId, {
+            timeoutMs: REMOTE_DISCOVERY_TIMEOUT_MS,
+          });
+          const canWrite = isOwn || activeGrants.some((g) => g.capabilities.execute || g.capabilities.propose);
+          return { kind: 'online' as const, dev, isOwn, canWrite, remote };
+        } catch {
+          const replicas = await this.readOfflineReplicasForDevice(dev.deviceId).catch(() => []);
+          return { kind: 'offline' as const, dev, isOwn, replicas };
+        }
+      })
+    );
+
+    for (const entry of remoteResults) {
+      const { dev, isOwn } = entry;
+      if (entry.kind === 'online') {
+        for (const ws of entry.remote.workspaces) {
           routes.push({
             logicalId: encodeLogicalMeshWorkspaceId(dev.deviceId, ws.workspaceId),
             realWorkspaceId: ws.workspaceId,
             hostDeviceId: dev.deviceId,
             hostDeviceName: isOwn ? dev.deviceName : 'Teammate Host',
-            machineId: remote.machineId ?? this.hostMachineIdCache.get(dev.deviceId) ?? null,
+            machineId: entry.remote.machineId ?? this.hostMachineIdCache.get(dev.deviceId) ?? null,
             name: isOwn ? `${ws.name} (${dev.deviceName})` : `${ws.name} (Shared)`,
             slug: allocateUniqueSlug(ws.slug, `mesh-${dev.deviceId.slice(0, 8)}`),
             role: isOwn ? 'owner' : 'shared',
             originKind: isOwn ? 'own-remote' : 'shared-with-me',
-            cliOnline: remote.cliOnline,
+            cliOnline: entry.remote.cliOnline,
             replicaAvailable: false,
-            readOnly: !canWrite,
+            readOnly: !entry.canWrite,
           });
         }
-      } catch {
+      } else {
         // Peer offline: surface read-only offline workspaces if K_session encrypted replicas exist
-        const replicas = await this.readOfflineReplicasForDevice(dev.deviceId).catch(() => []);
         const seenWs = new Set<string>();
-        for (const rep of replicas) {
+        for (const rep of entry.replicas) {
           if (seenWs.has(rep.workspaceId)) continue;
           seenWs.add(rep.workspaceId);
           routes.push({

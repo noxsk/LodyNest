@@ -2,14 +2,14 @@
 # Install or update the LodyNest CLI on Debian / Ubuntu Linux (x86_64, arm64).
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/noxsk/LodyNest/main/lodynest/scripts/install.sh | bash
-#   curl -fsSL https://raw.githubusercontent.com/noxsk/LodyNest/main/lodynest/scripts/install.sh | sudo bash
+#   curl -fsSL https://raw.githubusercontent.com/snwct/LodyNest/main/lodynest/scripts/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/snwct/LodyNest/main/lodynest/scripts/install.sh | sudo bash
 #   ./install.sh --help
 
 set -euo pipefail
 umask 022
 
-DEFAULT_REPO="noxsk/LodyNest"
+DEFAULT_REPO="snwct/LodyNest"
 REPO="${LODYNEST_REPO:-$DEFAULT_REPO}"
 MODE="${LODYNEST_MODE:-standalone}"
 REQUESTED_VERSION="${LODYNEST_VERSION:-}"

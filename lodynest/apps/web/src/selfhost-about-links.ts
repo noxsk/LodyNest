@@ -7,12 +7,12 @@
  * when the SPA is served from a private self-hosted LodyNest origin.
  */
 
-export const LODYNEST_REPO_URL = 'https://github.com/noxsk/LodyNest';
-export const LODYNEST_RELEASES_URL = 'https://github.com/noxsk/LodyNest/releases';
+export const LODYNEST_REPO_URL = 'https://github.com/snwct/LodyNest';
+export const LODYNEST_RELEASES_URL = 'https://github.com/snwct/LodyNest/releases';
 export const LODYNEST_SELFHOST_DOCS_URL =
-  'https://github.com/noxsk/LodyNest/blob/main/lodynest/README.md';
-export const LODYNEST_ISSUES_URL = 'https://github.com/noxsk/LodyNest/issues';
-export const LODYNEST_DOCKER_URL = 'https://github.com/noxsk/LodyNest/pkgs/container/lodynest';
+  'https://github.com/snwct/LodyNest/blob/main/lodynest/README.md';
+export const LODYNEST_ISSUES_URL = 'https://github.com/snwct/LodyNest/issues';
+export const LODYNEST_DOCKER_URL = 'https://github.com/snwct/LodyNest/pkgs/container/lodynest';
 
 export const LODY_UPSTREAM_ORIGIN = 'https://lody.ai';
 export const LODY_UPSTREAM_REPO_URL = 'https://github.com/LodyAI/Lody';

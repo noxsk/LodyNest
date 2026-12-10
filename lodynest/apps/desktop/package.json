@@ -2,7 +2,7 @@
   "name": "@lodynest/desktop",
   "version": "0.1.0",
   "description": "LodyNest multi-server & local-mode desktop client",
-  "homepage": "https://github.com/noxsk/LodyNest",
+  "homepage": "https://github.com/snwct/LodyNest",
   "author": "LodyNest <lodynest@users.noreply.github.com>",
   "private": true,
   "type": "module",

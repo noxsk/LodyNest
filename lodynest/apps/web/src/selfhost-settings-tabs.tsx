@@ -64,10 +64,17 @@ export const SETTINGS_TAB_CONFIGS: SettingsTabConfig[] = insertLodyNestSettingsT
 export function useVisibleSettingsTabs(): SettingsTabConfig[] {
   ensureLodyNestI18nOverlay();
   const upstreamTabs = upstreamUseVisibleSettingsTabs();
-  return useMemo(
-    () => insertLodyNestSettingsTabs(upstreamTabs, LODYNEST_EXTRA_TABS),
-    [upstreamTabs]
-  );
+  const isDesktopShell =
+    typeof window !== 'undefined' &&
+    Boolean(
+      window.__LODY_ELECTRON__ ||
+        (window as unknown as { __LODYNEST_DESKTOP__?: unknown }).__LODYNEST_DESKTOP__
+    );
+  return useMemo(() => {
+    const visibleExtras = LODYNEST_EXTRA_TABS.filter((tab) => !tab.desktopOnly || isDesktopShell);
+    if (visibleExtras.length === 0) return upstreamTabs;
+    return insertLodyNestSettingsTabs(upstreamTabs, visibleExtras);
+  }, [upstreamTabs, isDesktopShell]);
 }
 
 export function getActiveSettingsTabId(pathname: string): SettingsTabId | null {

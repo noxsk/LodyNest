@@ -1121,10 +1121,37 @@ export class MeshWebBridge implements MeshWebBridgeHandler {
     // 7. Benign UI shell IPCs
     if (channel === 'cli.getAutoStartEnabled') return { enabled: false };
     if (channel === 'cli.getOutputBacklog') return [];
+    if (channel === 'app.getDefaultLinkHandler') return { isDefault: false };
+    if (channel === 'app.setDefaultLinkHandler') return { requested: false, isDefault: false };
+    if (channel === 'app.getAppIconState') {
+      return { supported: false, current: 'default', available: [] };
+    }
+    if (channel === 'app.setAppIcon') return { ok: false };
+    if (channel === 'app.getNativeEngineSwitch') {
+      return { supported: false, enabled: false, effective: false, needsRelaunch: false };
+    }
+    if (channel === 'app.reportNativeEngineRemote') return { ok: true };
+    if (channel === 'app.getWindowWarmup') return { enabled: false };
+    if (channel === 'app.getDevbarMetrics') return null;
+    if (channel === 'app.isOnboardingCompleted') return true;
+    if (channel === 'app.getTodayWindowAlwaysOnTop' || channel === 'app.setTodayWindowAlwaysOnTop') {
+      return false;
+    }
     if (channel === 'app.getFullscreen') return false;
     if (channel === 'app.getDevbarConfig') return { enabled: false };
-    if (channel === 'app.getLinkInstallations') return [];
-    if (channel === 'app.collectNativeDiagnostics') return null;
+    if (channel === 'app.getLinkInstallations' || channel === 'app.probePathLaunchers') return [];
+    if (channel === 'app.collectNativeDiagnostics' || channel === 'app.consumePendingLocalClear') {
+      return null;
+    }
+    if (channel === 'app.getAutoLaunchStatus') {
+      return { enabled: false, openAsHidden: false, supported: false };
+    }
+    if (channel === 'app.getPreventSleepEnabled' || channel === 'app.getUsageSharingEnabled') {
+      return false;
+    }
+    if (channel === 'app.isUsageSharingDisabledByEnv') return true;
+    if (channel === 'app.getGlobalShortcuts') return {};
+    if (channel === 'app.setNativeEngineEnabled') return { ok: false, enabled: false };
     if (channel === 'notifications.showSessionCompletion') {
       return { shown: false, reason: 'web_mode' };
     }
@@ -1133,7 +1160,9 @@ export class MeshWebBridge implements MeshWebBridgeHandler {
       channel === 'app.setStartupThemeSource' ||
       channel === 'app.setLanguage' ||
       channel === 'app.notifyRendererMounted' ||
-      channel === 'app.completeOnboarding'
+      channel === 'app.completeOnboarding' ||
+      channel === 'app.setWindowBadge' ||
+      channel === 'app.prepareCacheClear'
     ) {
       return { ok: true };
     }

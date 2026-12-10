@@ -95,6 +95,17 @@ export function useActiveMeshWorkspaceRoute(): WebMeshWorkspaceRoute | null {
   return route;
 }
 
+function getSlugFromLocation(): string | null {
+  if (typeof window === 'undefined') return null;
+  const match = window.location.pathname.match(/^\/([^/]+)/);
+  if (!match) return null;
+  try {
+    return decodeURIComponent(match[1]!);
+  } catch {
+    return match[1]!;
+  }
+}
+
 function applyRoutesToStore(
   workspacesStore: MutableStore<WorkspacesState>,
   routes: WebMeshWorkspaceRoute[]
@@ -108,10 +119,12 @@ function applyRoutesToStore(
   }));
   const current = workspacesStore.get();
   const prevActive = current.status === 'ready' ? current.activeWorkspaceId : null;
+  const urlSlug = !prevActive ? getSlugFromLocation() : null;
+  const urlMatched = urlSlug ? summaries.find((w) => w.slug === urlSlug)?.id : null;
   const activeWorkspaceId =
     prevActive && summaries.some((w) => w.id === prevActive)
       ? prevActive
-      : (summaries[0]?.id ?? null);
+      : (urlMatched ?? summaries[0]?.id ?? null);
 
   workspacesStore.set({
     status: 'ready',
@@ -191,6 +204,14 @@ function startMeshWebSnapshotPolling(
       inFlight = false;
     }
   };
+
+  const bridge = getMeshWebBridgeClient();
+  bridge.onStateChange((state) => {
+    if (state === 'connected' && !inFlight) {
+      retryDelay = 1_000;
+      void poll();
+    }
+  });
 
   void poll();
   return () => void poll();

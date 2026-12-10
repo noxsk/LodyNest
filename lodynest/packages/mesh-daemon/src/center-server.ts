@@ -1733,6 +1733,19 @@ export class MeshCenterServer {
       }
     }
 
+    if (isPublicIcon) {
+      const svg =
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#111827"/><text x="32" y="42" text-anchor="middle" font-family="system-ui,-apple-system,sans-serif" font-size="28" font-weight="700" fill="#ffffff">LN</text></svg>';
+      res.writeHead(200, {
+        'Content-Type': 'image/svg+xml; charset=utf-8',
+        'Content-Length': Buffer.byteLength(svg),
+        'Cache-Control': 'public, max-age=86400',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      res.end(method === 'HEAD' ? undefined : svg);
+      return true;
+    }
+
     if (session && !hasFileExt) {
       const fallback = `<!doctype html><html><body style="font-family:system-ui;padding:32px"><h1>LodyNest Web</h1><p>Authenticated, but the Web UI bundle (<code>web-mesh-dist/</code>) is not installed on this node.</p></body></html>`;
       res.writeHead(200, {

@@ -96,6 +96,23 @@ try {
     throw new Error(`[build:web-mesh] Build completed without emitting ${indexHtml}`);
   }
 
+  // Guard against upstream seam modules leaking into the Web Mesh bundle (e.g. Vite resolveId bypass).
+  const assetsDir = path.join(outDir, 'assets');
+  if (fs.existsSync(assetsDir)) {
+    const leaked = fs
+      .readdirSync(assetsDir)
+      .filter((name) =>
+        /^(?:electron-ipc-client|local-platform-provider|local-probe|local-loro-data-plane-connection)-.*\.js$/.test(
+          name
+        )
+      );
+    if (leaked.length > 0) {
+      throw new Error(
+        `[build:web-mesh] Refusing build: upstream runtime seam module(s) leaked into bundle: ${leaked.join(', ')}`
+      );
+    }
+  }
+
   const stats = measureDir(outDir);
   const sizeMiB = (stats.bytes / (1024 * 1024)).toFixed(2);
   console.log(`[build:web-mesh] Done: ${stats.files} files (${sizeMiB} MiB) in ${outDir}`);
