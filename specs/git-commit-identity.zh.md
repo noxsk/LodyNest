@@ -12,7 +12,10 @@ Git commit 身份与 GitHub 的「Act as you」完全解耦：后者仅控制 Gi
 工作区里的每位成员都可以在 Workspace Flock 中保存自己独立的 Git commit 身份配置
 （Key 为 `['gitId', userId]`，通过 Loro Streams 在纯本地、云端明文和 E2EE 加密工作区中同步）：
 
-- **身份模式（`mode`）**：
+- **注入 Git 身份环境变量（`injectEnv`，默认 `false`）**：控制 Lody 是否允许向会话环境注入 `GIT_AUTHOR_NAME`、`GIT_COMMITTER_NAME`、`GIT_AUTHOR_EMAIL`、`GIT_COMMITTER_EMAIL`。
+  - 当为 `false`（默认）时：对**所有会话**生效（包括本机及远端/共享机器）。Lody 绝不设置上述环境变量，也不会回退注入 `LodyAI <agent@lody.ai>`，Git 始终原生读取目标仓库、worktree、`includeIf` 与宿主机的 `git config`。
+  - 当为 `true` 时：启用 Lody 身份解析与环境变量注入，按下方模式与覆盖规则生效。
+- **身份模式（`mode`，开启 `injectEnv` 时生效）**：
   - `auto`（默认）：优先使用请求者已关联的 GitHub 匿名提交邮箱 `<id>+<login>@users.noreply.github.com`（降低暴露私人邮箱及触发 GitHub `GH007` 推送被拒的风险），未关联 GitHub 时再回退到 Lody 账户姓名与邮箱；
   - `github_noreply`：严格使用请求者的 GitHub 匿名提交邮箱 `<id>+<login>@users.noreply.github.com`（未关联 GitHub 时绝不回退到真实账户邮箱）；
   - `account`：使用请求者在 Lody 绑定的姓名与邮箱（仅当账户邮箱缺失或为占位邮箱时，回退到已关联 GitHub 的 noreply 邮箱）；
@@ -21,21 +24,24 @@ Git commit 身份与 GitHub 的「Act as you」完全解耦：后者仅控制 Gi
 
 解析优先级：
 
-- **在请求者自己的机器上**（`requesterUserId === machineOwnerUserId`）：
-  - 当 `overrideMyMachine` 为 `false`（默认）：
-    1. session workdir 所在仓库/worktree 自身的 Git 配置（排除 `<data dir>/repos/<repoId>/bare.git` 下 Lody 托管的共享裸仓库，避免被 agent 写入污染）；
-    2. 本机其他原生 Git 配置（进程环境变量、`~/.gitconfig` / XDG 用户级配置、`includeIf` 条件包含）；
-    3. 请求者配置的 Lody 身份（默认 `auto`：GitHub noreply → Lody 账户）；
-    4. 中性的 `LodyAI <agent@lody.ai>` 兜底。
-  - 当 `overrideMyMachine` 为 `true`（始终覆盖）：
-    1. 直接导出请求者配置的 Lody 身份（通过环境变量同时覆盖本机全局与仓库级 Git 配置）；
-    2. 仅当所选 Lody 身份不可用时，回退到本机原生 Git 配置，再回退到 `LodyAI <agent@lody.ai>`。
-- **在他人或团队共享机器上**（`requesterUserId !== machineOwnerUserId`）：
-  - 绝不读取或继承目标机器上预置的任何 Git 身份。
-  - 始终导出请求者配置的 Lody 身份（默认 `auto`：GitHub noreply → Lody 账户），不可用时回退到 `LodyAI <agent@lody.ai>`。
+- **当 `injectEnv` 为 `false`（默认）时**：
+  - 对所有机器（本机、远端及共享机器）均生效：跳过云端账户查询，绝不注入 `GIT_AUTHOR_*` 与 `GIT_COMMITTER_*`，完全交给实际执行 `git commit` 所在仓库与宿主机的原生 Git 配置。
+- **当 `injectEnv` 为 `true` 时**：
+  - **在请求者自己的机器上**（`requesterUserId === machineOwnerUserId`）：
+    - 当 `overrideMyMachine` 为 `false`（默认）：
+      1. session workdir 所在仓库/worktree 自身的 Git 配置（排除 `<data dir>/repos/<repoId>/bare.git` 下 Lody 托管的共享裸仓库，避免被 agent 写入污染）；
+      2. 本机其他原生 Git 配置（进程环境变量、`~/.gitconfig` / XDG 用户级配置、`includeIf` 条件包含）；
+      3. 请求者配置的 Lody 身份（默认 `auto`：GitHub noreply → Lody 账户）；
+      4. 中性的 `LodyAI <agent@lody.ai>` 兜底。
+    - 当 `overrideMyMachine` 为 `true`（始终覆盖）：
+      1. 直接导出请求者配置的 Lody 身份（通过环境变量同时覆盖本机全局与仓库级 Git 配置）；
+      2. 仅当所选 Lody 身份不可用时，回退到本机原生 Git 配置，再回退到 `LodyAI <agent@lody.ai>`。
+  - **在他人或团队共享机器上**（`requesterUserId !== machineOwnerUserId`）：
+    - 绝不读取或继承目标机器上预置的任何 Git 身份。
+    - 始终导出请求者配置的 Lody 身份（默认 `auto`：GitHub noreply → Lody 账户），不可用时回退到 `LodyAI <agent@lody.ai>`。
 
-只有 Lody 明确决定要接管身份时（覆盖、回退、非机器主人轮次，或替换共享裸仓库中不可信的仓库级配置），
-才会导出 `GIT_AUTHOR_*` 与 `GIT_COMMITTER_*` 环境变量；其余情况下交给 Git 原生解析，
+只有开启 `injectEnv` 且 Lody 明确决定要接管身份时（覆盖、回退、非机器主人轮次，或替换共享裸仓库中不可信的仓库级配置），
+才会导出 `GIT_AUTHOR_*` 与 `GIT_COMMITTER_*` 环境变量；其余情况下完全交给 Git 原生解析，
 确保仓库配置、worktree 配置、`includeIf` 和用户级配置与直接执行 `git commit` 一致。
 
 **信任边界**：WorkspaceFlock 是同一工作区内已认证成员共享的 CRDT 文档（与工作区 MCP 服务器、

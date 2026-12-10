@@ -14,7 +14,16 @@ Each workspace member may configure their own Git commit identity preference in 
 workspace Flock (`['gitId', userId]`, synced through Loro Streams across local, plaintext
 cloud, and encrypted workspaces):
 
-- **Identity mode**:
+- **Inject Git identity environment variables** (`injectEnv`, default `false`): controls whether
+  Lody may export `GIT_AUTHOR_NAME`, `GIT_COMMITTER_NAME`, `GIT_AUTHOR_EMAIL`, and
+  `GIT_COMMITTER_EMAIL` into session environments.
+  - When `false` (default): applies to **all** sessions (both the requester's own machines and
+    shared/remote machines). Lody never sets `GIT_AUTHOR_*` or `GIT_COMMITTER_*` and never falls
+    back to `LodyAI <agent@lody.ai>`; Git always resolves commit author and committer natively
+    from repository, worktree, conditional include, and host Git configuration.
+  - When `true`: enables Lody commit identity resolution and environment variable export using
+    the mode and override rules below.
+- **Identity mode** (`mode`, active when `injectEnv` is `true`):
   - `auto` (default): prefers the requester's linked GitHub anonymous commit address
     `<id>+<login>@users.noreply.github.com` (minimizing unintended personal-email exposure and
     GitHub `GH007` push rejections), then falls back to their Lody account name and email;
@@ -29,27 +38,32 @@ cloud, and encrypted workspaces):
 
 Resolution precedence:
 
-- **On the requester's own machine** (`requesterUserId === machineOwnerUserId`):
-  - When `overrideMyMachine` is `false` (default):
-    1. repository/worktree Git config in the session workdir (excluding Lody-managed shared
-       GitHub clones under `<data dir>/repos/<repoId>/bare.git`, where agents can write);
-    2. the owner's other native Git config in the workdir (process env, user-level
-       `~/.gitconfig` / XDG config, conditional includes);
-    3. the requester's configured Lody identity (default `auto`: GitHub noreply → Lody account);
-    4. the neutral `LodyAI <agent@lody.ai>` fallback.
-  - When `overrideMyMachine` is `true`:
-    1. the requester's configured Lody identity (exported via environment variables so it
-       overrides both host and repository Git config);
-    2. only if that configured identity is unavailable, fall back to the owner's native Git
-       identity, then `LodyAI <agent@lody.ai>`.
-- **On another member's or team shared machine** (`requesterUserId !== machineOwnerUserId`):
-  - Never reads or inherits any Git identity configured on the target machine.
-  - Always exports the requester's configured Lody identity (default `auto`: GitHub noreply →
-    Lody account), or falls back to `LodyAI <agent@lody.ai>` if unavailable.
+- **When `injectEnv` is `false` (default)**:
+  - Applies across all machines (own, remote, and shared). Lody skips cloud account lookups and
+    never injects `GIT_AUTHOR_*` or `GIT_COMMITTER_*`, leaving author/committer resolution
+    entirely to native Git configuration in the repository where `git commit` runs.
+- **When `injectEnv` is `true`**:
+  - **On the requester's own machine** (`requesterUserId === machineOwnerUserId`):
+    - When `overrideMyMachine` is `false` (default):
+      1. repository/worktree Git config in the session workdir (excluding Lody-managed shared
+         GitHub clones under `<data dir>/repos/<repoId>/bare.git`, where agents can write);
+      2. the owner's other native Git config in the workdir (process env, user-level
+         `~/.gitconfig` / XDG config, conditional includes);
+      3. the requester's configured Lody identity (default `auto`: GitHub noreply → Lody account);
+      4. the neutral `LodyAI <agent@lody.ai>` fallback.
+    - When `overrideMyMachine` is `true`:
+      1. the requester's configured Lody identity (exported via environment variables so it
+         overrides both host and repository Git config);
+      2. only if that configured identity is unavailable, fall back to the owner's native Git
+         identity, then `LodyAI <agent@lody.ai>`.
+  - **On another member's or team shared machine** (`requesterUserId !== machineOwnerUserId`):
+    - Never reads or inherits any Git identity configured on the target machine.
+    - Always exports the requester's configured Lody identity (default `auto`: GitHub noreply →
+      Lody account), or falls back to `LodyAI <agent@lody.ai>` if unavailable.
 
-Lody exports `GIT_AUTHOR_*` and `GIT_COMMITTER_*` only when it has decided an explicit
-identity (override, fallback, non-owner turn, or replacement of an untrusted shared-clone
-repository identity). Otherwise the owner's own Git setup is left to Git so repository,
+Lody exports `GIT_AUTHOR_*` and `GIT_COMMITTER_*` only when `injectEnv` is `true` and it has
+decided an explicit identity (override, fallback, non-owner turn, or replacement of an untrusted
+shared-clone repository identity). Otherwise Git configuration is left untouched so repository,
 worktree, conditional include, and user-level configuration keep working as in a plain
 `git commit`.
 

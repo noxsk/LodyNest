@@ -1427,8 +1427,9 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
 
   /**
    * Resolve the requester's workspace Git commit identity preference from WorkspaceFlock
-   * and fetch their cloud account profile only when needed (custom mode and machine-owner
-   * turns with an already-configured local/host Git identity skip the cloud query).
+   * and fetch their cloud account profile only when needed (when `injectEnv` is disabled,
+   * both machine probing and cloud lookups are skipped; when enabled, custom mode and
+   * machine-owner turns with an already-configured local/host Git identity skip the cloud query).
    */
   async resolveGitIdentityOptions(
     requesterUserId: string,
@@ -1457,6 +1458,9 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     signal?.throwIfAborted();
 
     const effectivePreference = preference ?? DEFAULT_MEMBER_GIT_IDENTITY_PREFERENCE;
+    if (!effectivePreference.injectEnv) {
+      return { preferMachineIdentity, preference: effectivePreference };
+    }
     if (effectivePreference.mode === 'custom') {
       return { preferMachineIdentity, preference: effectivePreference };
     }

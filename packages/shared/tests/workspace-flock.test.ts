@@ -256,6 +256,7 @@ describe('member git commit identity preferences', () => {
     const alicePref: MemberGitIdentityPreference = {
       mode: 'custom',
       overrideMyMachine: true,
+      injectEnv: true,
       customName: 'Alice Corp',
       customEmail: 'alice@corp.example',
       updatedAt: 100,
@@ -263,6 +264,7 @@ describe('member git commit identity preferences', () => {
     const bobPref: MemberGitIdentityPreference = {
       mode: 'github_noreply',
       overrideMyMachine: false,
+      injectEnv: false,
       updatedAt: 200,
     };
 
@@ -274,6 +276,7 @@ describe('member git commit identity preferences', () => {
     expect(flock.rows.get(JSON.stringify(['gitId', 'user-alice']))?.value).toEqual({
       m: 'c',
       o: true,
+      i: true,
       n: 'Alice Corp',
       e: 'alice@corp.example',
       u: 100,
@@ -289,11 +292,12 @@ describe('member git commit identity preferences', () => {
     expect(getWorkspaceMemberGitIdentity(rows, 'user-carol')).toBeUndefined();
     expect(readWorkspaceMemberGitIdentityFromFlock(flock, 'user-alice')).toEqual(alicePref);
 
-    // Invalid custom identity (control chars or missing email) is rejected without writing.
+    // Invalid custom identity (control chars or missing email) or non-boolean i is rejected without writing.
     expect(
       writeWorkspaceMemberGitIdentityToFlock(flock, 'user-carol', {
         mode: 'custom',
         overrideMyMachine: false,
+        injectEnv: true,
         customName: 'Carol\nInjected',
         customEmail: 'carol@example.com',
         updatedAt: 300,
@@ -307,20 +311,36 @@ describe('member git commit identity preferences', () => {
     expect(readWorkspaceMemberGitIdentityFromFlock(flock, 'user-alice')).toBeUndefined();
     expect(readWorkspaceMemberGitIdentityFromFlock(flock, 'user-bob')).toEqual(bobPref);
 
-    // Incremental event updates apply cleanly.
+    // Incremental event updates apply cleanly, defaulting omitted i to false and rejecting malformed i.
     const updatedRows = applyWorkspaceFlockRowEvents(rows, [
       { key: workspaceFlockKeys.gitId('user-alice') },
       {
         key: workspaceFlockKeys.gitId('user-carol'),
-        value: { m: 'a', o: true, u: 400 },
+        value: { m: 'a', o: true, i: true, u: 400 },
+      },
+      {
+        key: workspaceFlockKeys.gitId('user-dave'),
+        value: { m: 'd', u: 450 },
+      },
+      {
+        key: workspaceFlockKeys.gitId('user-bad'),
+        value: { m: 'd', i: 'yes', u: 500 },
       },
     ]);
     expect(getWorkspaceMemberGitIdentity(updatedRows, 'user-alice')).toBeUndefined();
     expect(getWorkspaceMemberGitIdentity(updatedRows, 'user-carol')).toEqual({
       mode: 'account',
       overrideMyMachine: true,
+      injectEnv: true,
       updatedAt: 400,
     });
+    expect(getWorkspaceMemberGitIdentity(updatedRows, 'user-dave')).toEqual({
+      mode: 'auto',
+      overrideMyMachine: false,
+      injectEnv: false,
+      updatedAt: 450,
+    });
+    expect(getWorkspaceMemberGitIdentity(updatedRows, 'user-bad')).toBeUndefined();
   });
 
   it('resolves auto (github_noreply -> account), account, strict github_noreply, and custom identities', () => {

@@ -418,7 +418,7 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
     const configEnv = this.config.env ?? {};
     const requested = options.accountProfile ?? { name: userName, email: userEmail };
     let workdir: string | undefined;
-    if (!options.machine) {
+    if (!options.machine && options.preference?.injectEnv === true) {
       try {
         workdir = this.getWorkdir();
       } catch {
@@ -426,8 +426,8 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
       }
     }
     // Only an explicit decision is exported: GIT_AUTHOR_*/GIT_COMMITTER_* beat every Git
-    // config scope. An owner's own Git setup is left to Git unless they opt into overriding
-    // it. The env is per agent process, so a shared machine never mixes requesters.
+    // config scope. When env injection is disabled (default), Git always resolves native
+    // repository and host config without Lody setting these variables.
     const identity = resolveSessionGitIdentity(requested, {
       preferMachineIdentity: options.preferMachineIdentity,
       preference: options.preference,
@@ -449,8 +449,12 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
       name: requested.name?.trim() || identity.name,
       email: requested.email?.trim() || identity.email,
     };
+    const identitySummary =
+      identity.name && identity.email
+        ? `${identity.name} <${identity.email}>`
+        : 'native Git config';
     this.logger.debug(
-      `[${this.sessionId}] Git identity updated: ${identity.name} <${identity.email}> (source=${identity.source}, ${identity.inject ? 'exported' : 'native Git config'})`
+      `[${this.sessionId}] Git identity updated: ${identitySummary} (source=${identity.source}, ${identity.inject ? 'exported' : 'native Git config'})`
     );
   }
 

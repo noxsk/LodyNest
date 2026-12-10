@@ -53,31 +53,58 @@ describe('lody git-identity CLI helpers and workspace store', () => {
   it('merges partial CLI updates over an existing member preference and validates custom fields', () => {
     const initial = buildNextGitIdentityPreference(
       undefined,
-      { mode: 'custom', name: 'Alice Work', email: 'alice@corp.example', override: true },
+      {
+        mode: 'custom',
+        name: 'Alice Work',
+        email: 'alice@corp.example',
+        override: true,
+        injectEnv: true,
+      },
       100
     );
     expect(initial).toEqual({
       mode: 'custom',
       overrideMyMachine: true,
+      injectEnv: true,
       customName: 'Alice Work',
       customEmail: 'alice@corp.example',
       updatedAt: 100,
     });
 
-    // Toggling override preserves the existing custom identity.
+    // Toggling override preserves the existing custom identity and injectEnv.
     expect(buildNextGitIdentityPreference(initial, { override: false }, 200)).toEqual({
       mode: 'custom',
       overrideMyMachine: false,
+      injectEnv: true,
       customName: 'Alice Work',
       customEmail: 'alice@corp.example',
       updatedAt: 200,
+    });
+
+    // Toggling injectEnv off preserves mode, override, and custom fields.
+    expect(buildNextGitIdentityPreference(initial, { injectEnv: false }, 250)).toEqual({
+      mode: 'custom',
+      overrideMyMachine: true,
+      injectEnv: false,
+      customName: 'Alice Work',
+      customEmail: 'alice@corp.example',
+      updatedAt: 250,
     });
 
     // Switching away from custom clears customName and customEmail.
     expect(buildNextGitIdentityPreference(initial, { mode: 'github-noreply' }, 300)).toEqual({
       mode: 'github_noreply',
       overrideMyMachine: true,
+      injectEnv: true,
       updatedAt: 300,
+    });
+
+    // Default injectEnv is false when omitted on first write.
+    expect(buildNextGitIdentityPreference(undefined, { mode: 'account' }, 350)).toEqual({
+      mode: 'account',
+      overrideMyMachine: false,
+      injectEnv: false,
+      updatedAt: 350,
     });
 
     expect(() =>
@@ -104,6 +131,7 @@ describe('lody git-identity CLI helpers and workspace store', () => {
     const pref: MemberGitIdentityPreference = {
       mode: 'custom',
       overrideMyMachine: true,
+      injectEnv: true,
       customName: 'Alice',
       customEmail: 'alice@example.com',
       updatedAt: 500,
@@ -129,12 +157,13 @@ describe('lody git-identity CLI helpers and workspace store', () => {
       },
       workspaceId,
       'user-bob',
-      { mode: 'github_noreply', overrideMyMachine: false, updatedAt: 600 }
+      { mode: 'github_noreply', overrideMyMachine: false, injectEnv: false, updatedAt: 600 }
     );
     expect(offlineWrite).toEqual({ changed: true, synced: false, syncError: 'network down' });
     expect(await readWorkspaceMemberGitIdentity(repo, workspaceId, 'user-bob')).toEqual({
       mode: 'github_noreply',
       overrideMyMachine: false,
+      injectEnv: false,
       updatedAt: 600,
     });
 

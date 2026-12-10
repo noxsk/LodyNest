@@ -183,6 +183,8 @@ function useMemberGitIdentitySettings() {
 
   const canWrite = Boolean(runtime && userId);
   const controlsDisabled = saving || !catalogReady;
+  const injectEnv = effectivePreference.injectEnv;
+  const injectionControlsDisabled = controlsDisabled || !injectEnv;
 
   const handleRetryCatalog = useCallback(() => {
     if (runtime) retryWorkspaceCatalog(runtime);
@@ -193,7 +195,7 @@ function useMemberGitIdentitySettings() {
       if (!runtime || !userId || !catalogReady) return false;
       setSaving(true);
       try {
-        if (next.mode === 'auto' && !next.overrideMyMachine) {
+        if (next.mode === 'auto' && !next.overrideMyMachine && !next.injectEnv) {
           await deleteWorkspaceMemberGitIdentity(
             { workspaceId: runtime.workspaceId, writer: runtime.writer, repo: runtime.repo },
             userId
@@ -222,15 +224,42 @@ function useMemberGitIdentitySettings() {
     [catalogReady, runtime, userId, t]
   );
 
+  const handleInjectEnvChange = useCallback(
+    (checked: boolean) => {
+      if (!catalogReady) return;
+      void persistPreference({
+        mode: effectivePreference.mode,
+        overrideMyMachine: effectivePreference.overrideMyMachine,
+        injectEnv: checked,
+        ...(effectivePreference.mode === 'custom'
+          ? {
+              customName: effectivePreference.customName,
+              customEmail: effectivePreference.customEmail,
+            }
+          : {}),
+        updatedAt: getServerNow(),
+      });
+    },
+    [
+      catalogReady,
+      effectivePreference.customEmail,
+      effectivePreference.customName,
+      effectivePreference.mode,
+      effectivePreference.overrideMyMachine,
+      persistPreference,
+    ]
+  );
+
   const handleModeChange = useCallback(
     (nextMode: GitCommitIdentityMode) => {
-      if (!catalogReady) return;
+      if (!catalogReady || !effectivePreference.injectEnv) return;
       setSelectedMode(nextMode);
       setValidationError(null);
       if (nextMode === 'custom') {
         const parsed = MemberGitIdentityPreferenceInputSchema.safeParse({
           mode: 'custom',
           overrideMyMachine: effectivePreference.overrideMyMachine,
+          injectEnv: effectivePreference.injectEnv,
           customName,
           customEmail,
         });
@@ -238,6 +267,7 @@ function useMemberGitIdentitySettings() {
           void persistPreference({
             mode: 'custom',
             overrideMyMachine: effectivePreference.overrideMyMachine,
+            injectEnv: effectivePreference.injectEnv,
             customName: parsed.data.customName?.trim(),
             customEmail: parsed.data.customEmail?.trim(),
             updatedAt: getServerNow(),
@@ -248,6 +278,7 @@ function useMemberGitIdentitySettings() {
       void persistPreference({
         mode: nextMode,
         overrideMyMachine: effectivePreference.overrideMyMachine,
+        injectEnv: effectivePreference.injectEnv,
         updatedAt: getServerNow(),
       }).then((saved) => {
         if (!saved) {
@@ -259,16 +290,18 @@ function useMemberGitIdentitySettings() {
       catalogReady,
       customEmail,
       customName,
+      effectivePreference.injectEnv,
       effectivePreference.overrideMyMachine,
       persistPreference,
     ]
   );
 
   const handleSaveCustom = useCallback(() => {
-    if (!catalogReady) return;
+    if (!catalogReady || !effectivePreference.injectEnv) return;
     const parsed = MemberGitIdentityPreferenceInputSchema.safeParse({
       mode: 'custom',
       overrideMyMachine: effectivePreference.overrideMyMachine,
+      injectEnv: effectivePreference.injectEnv,
       customName,
       customEmail,
     });
@@ -284,6 +317,7 @@ function useMemberGitIdentitySettings() {
     void persistPreference({
       mode: 'custom',
       overrideMyMachine: effectivePreference.overrideMyMachine,
+      injectEnv: effectivePreference.injectEnv,
       customName: parsed.data.customName?.trim(),
       customEmail: parsed.data.customEmail?.trim(),
       updatedAt: getServerNow(),
@@ -292,6 +326,7 @@ function useMemberGitIdentitySettings() {
     catalogReady,
     customEmail,
     customName,
+    effectivePreference.injectEnv,
     effectivePreference.overrideMyMachine,
     persistPreference,
     t,
@@ -299,11 +334,12 @@ function useMemberGitIdentitySettings() {
 
   const handleOverrideChange = useCallback(
     (checked: boolean) => {
-      if (!catalogReady) return;
+      if (!catalogReady || !effectivePreference.injectEnv) return;
       if (selectedMode === 'custom') {
         const parsed = MemberGitIdentityPreferenceInputSchema.safeParse({
           mode: 'custom',
           overrideMyMachine: checked,
+          injectEnv: effectivePreference.injectEnv,
           customName,
           customEmail,
         });
@@ -319,6 +355,7 @@ function useMemberGitIdentitySettings() {
         void persistPreference({
           mode: 'custom',
           overrideMyMachine: checked,
+          injectEnv: effectivePreference.injectEnv,
           customName: parsed.data.customName?.trim(),
           customEmail: parsed.data.customEmail?.trim(),
           updatedAt: getServerNow(),
@@ -328,6 +365,7 @@ function useMemberGitIdentitySettings() {
       void persistPreference({
         mode: effectivePreference.mode,
         overrideMyMachine: checked,
+        injectEnv: effectivePreference.injectEnv,
         updatedAt: getServerNow(),
       });
     },
@@ -335,6 +373,7 @@ function useMemberGitIdentitySettings() {
       catalogReady,
       customEmail,
       customName,
+      effectivePreference.injectEnv,
       effectivePreference.mode,
       persistPreference,
       selectedMode,
@@ -393,8 +432,10 @@ function useMemberGitIdentitySettings() {
     catalogReady,
     catalogFailed,
     controlsDisabled,
+    injectionControlsDisabled,
     saving,
     hasCloudAccount,
+    injectEnv,
     selectedMode,
     overrideMyMachine: effectivePreference.overrideMyMachine,
     customName,
@@ -407,6 +448,7 @@ function useMemberGitIdentitySettings() {
     modeOptions,
     customDirty,
     missingGithubLink,
+    handleInjectEnvChange,
     handleModeChange,
     handleSaveCustom,
     handleOverrideChange,
@@ -418,12 +460,14 @@ function useMemberGitIdentitySettings() {
 export function GitCommitIdentitySection() {
   const { t } = useTranslation();
   const state = useMemberGitIdentitySettings();
+  const injectEnvLabelId = useId();
+  const injectEnvHelperId = useId();
   const overrideLabelId = useId();
   const overrideHelperId = useId();
 
   if (!state.canWrite) return null;
 
-  const identityHelper = (
+  const injectEnvHelper = (
     <div {...stylex.props(styles.helperStack)}>
       {state.catalogFailed ? (
         <span {...stylex.props(styles.warningRow)}>
@@ -444,6 +488,33 @@ export function GitCommitIdentitySection() {
             'Loading your Git commit identity for this workspace…'
           )}
         </span>
+      ) : state.injectEnv ? (
+        <span>
+          {t(
+            'settings.general.gitIdentity.injectEnvOnHelper',
+            'Exports GIT_AUTHOR_* and GIT_COMMITTER_* when Lody applies an override, fallback, or shared-machine identity. Changes apply to new sessions.'
+          )}
+        </span>
+      ) : (
+        <span>
+          {t(
+            'settings.general.gitIdentity.injectEnvOffHelper',
+            'Never sets GIT_AUTHOR_* or GIT_COMMITTER_* in session environments. Git always uses repository and host Git config natively. Changes apply to new sessions.'
+          )}
+        </span>
+      )}
+    </div>
+  );
+
+  const injectDisabledHelper = t(
+    'settings.general.gitIdentity.injectEnvDisabledRowHelper',
+    'Applies once Git identity environment injection is on.'
+  );
+
+  const identityHelper = (
+    <div {...stylex.props(styles.helperStack)}>
+      {!state.catalogReady || state.catalogFailed ? null : !state.injectEnv ? (
+        <span>{injectDisabledHelper}</span>
       ) : state.previewIdentity ? (
         <span>
           {t('settings.general.gitIdentity.previewPrefix', 'Commit author:')}{' '}
@@ -484,16 +555,37 @@ export function GitCommitIdentitySection() {
   return (
     <CompactSection title={t('settings.general.gitIdentity.title', 'Git commit identity')}>
       <CompactRow
-        label={t('settings.general.gitIdentity.identityLabel', 'Lody Git identity')}
-        helper={identityHelper}
+        labelId={injectEnvLabelId}
+        helperId={injectEnvHelperId}
+        label={t(
+          'settings.general.gitIdentity.injectEnvLabel',
+          'Inject Git identity environment variables'
+        )}
+        helper={injectEnvHelper}
         info={t(
           'settings.general.gitIdentity.sectionInfo',
-          'Applies to your sessions in this workspace. On other members’ or shared machines, Lody always uses your identity above and never reads that machine’s Git config. Changes apply to new sessions.'
+          'Applies to your sessions in this workspace. When off (default), Lody never sets GIT_AUTHOR_* or GIT_COMMITTER_* so Git always uses repository and host Git config. Changes apply to new sessions.'
         )}
+      >
+        <Switch
+          id="git-identity-inject-env-toggle"
+          aria-labelledby={injectEnvLabelId}
+          aria-describedby={injectEnvHelperId}
+          checked={state.injectEnv}
+          disabled={state.controlsDisabled}
+          onCheckedChange={state.handleInjectEnvChange}
+        />
+      </CompactRow>
+
+      <CompactRow
+        label={t('settings.general.gitIdentity.identityLabel', 'Lody Git identity')}
+        helper={identityHelper}
+        disabled={!state.injectEnv}
       >
         <Select.Root
           items={state.modeOptions}
           value={state.selectedMode}
+          disabled={state.injectionControlsDisabled}
           onValueChange={(value) => {
             if (isGitCommitIdentityMode(value)) {
               state.handleModeChange(value);
@@ -501,7 +593,7 @@ export function GitCommitIdentitySection() {
           }}
         >
           <div {...stylex.props(styles.selectWrap)}>
-            <Select.Trigger disabled={state.controlsDisabled}>
+            <Select.Trigger disabled={state.injectionControlsDisabled}>
               <Select.Value />
             </Select.Trigger>
           </div>
@@ -516,12 +608,16 @@ export function GitCommitIdentitySection() {
       </CompactRow>
 
       {state.selectedMode === 'custom' ? (
-        <CompactRow label={t('settings.general.gitIdentity.customRowLabel', 'Custom Git author')}>
+        <CompactRow
+          label={t('settings.general.gitIdentity.customRowLabel', 'Custom Git author')}
+          disabled={!state.injectEnv}
+        >
           <div {...stylex.props(styles.customForm)}>
             <div {...stylex.props(styles.customFields)}>
               <div {...stylex.props(styles.customInputWrap)}>
                 <Input
                   value={state.customName}
+                  disabled={state.injectionControlsDisabled}
                   onChange={(event) => {
                     state.setCustomName(event.target.value);
                     state.setValidationError(null);
@@ -534,6 +630,7 @@ export function GitCommitIdentitySection() {
                 <Input
                   type="email"
                   value={state.customEmail}
+                  disabled={state.injectionControlsDisabled}
                   onChange={(event) => {
                     state.setCustomEmail(event.target.value);
                     state.setValidationError(null);
@@ -552,7 +649,7 @@ export function GitCommitIdentitySection() {
                 <Button
                   variant="secondary"
                   size="small"
-                  disabled={state.controlsDisabled || !state.customDirty}
+                  disabled={state.injectionControlsDisabled || !state.customDirty}
                   onClick={state.handleSaveCustom}
                 >
                   {t('common.save', 'Save')}
@@ -569,27 +666,31 @@ export function GitCommitIdentitySection() {
       <CompactRow
         labelId={overrideLabelId}
         helperId={overrideHelperId}
+        disabled={!state.injectEnv}
         label={t(
           'settings.general.gitIdentity.overrideLabel',
           'Override Git config on my machines'
         )}
         helper={
-          state.overrideMyMachine
-            ? t(
-                'settings.general.gitIdentity.overrideOnHelper',
-                'Always uses the Lody identity above, even when your machine or repository has a Git config. Applies to new sessions.'
-              )
-            : t(
-                'settings.general.gitIdentity.overrideOffHelper',
-                'Prefers your machine and repository Git config; uses the Lody identity above when unconfigured. On other or shared machines, always uses the Lody identity above.'
-              )
+          !state.injectEnv
+            ? injectDisabledHelper
+            : state.overrideMyMachine
+              ? t(
+                  'settings.general.gitIdentity.overrideOnHelper',
+                  'Always uses the Lody identity above, even when your machine or repository has a Git config. Applies to new sessions.'
+                )
+              : t(
+                  'settings.general.gitIdentity.overrideOffHelper',
+                  'Prefers your machine and repository Git config; uses the Lody identity above when unconfigured. On other or shared machines, always uses the Lody identity above.'
+                )
         }
       >
         <Switch
+          id="git-identity-override-toggle"
           aria-labelledby={overrideLabelId}
           aria-describedby={overrideHelperId}
           checked={state.overrideMyMachine}
-          disabled={state.controlsDisabled}
+          disabled={state.injectionControlsDisabled}
           onCheckedChange={state.handleOverrideChange}
         />
       </CompactRow>
@@ -600,10 +701,17 @@ export function GitCommitIdentitySection() {
 export function MobileGitCommitIdentitySection() {
   const { t } = useTranslation();
   const state = useMemberGitIdentitySettings();
+  const injectEnvToggleId = useId();
+  const overrideToggleId = useId();
 
   if (!state.canWrite) return null;
 
-  const helperText = state.catalogFailed
+  const injectDisabledHelper = t(
+    'settings.general.gitIdentity.injectEnvDisabledRowHelper',
+    'Applies once Git identity environment injection is on.'
+  );
+
+  const injectEnvHelperText = state.catalogFailed
     ? t(
         'settings.general.gitIdentity.loadFailed',
         'Could not load your saved Git commit identity for this workspace.'
@@ -613,51 +721,86 @@ export function MobileGitCommitIdentitySection() {
           'settings.general.gitIdentity.loading',
           'Loading your Git commit identity for this workspace…'
         )
-      : state.previewIdentity
-        ? `${t('settings.general.gitIdentity.previewPrefix', 'Commit author:')} ${state.previewIdentity.name} <${state.previewIdentity.email}>`
-        : state.missingGithubLink
-          ? t(
-              'settings.general.gitIdentity.githubNotLinked',
-              'Connect your GitHub account to use a GitHub noreply email.'
-            )
-          : t(
-              'settings.general.gitIdentity.customPrompt',
-              'Enter the name and email to use for Git commits.'
-            );
+      : state.injectEnv
+        ? t(
+            'settings.general.gitIdentity.injectEnvOnHelper',
+            'Exports GIT_AUTHOR_* and GIT_COMMITTER_* when Lody applies an override, fallback, or shared-machine identity. Changes apply to new sessions.'
+          )
+        : t(
+            'settings.general.gitIdentity.injectEnvOffHelper',
+            'Never sets GIT_AUTHOR_* or GIT_COMMITTER_* in session environments. Git always uses repository and host Git config natively. Changes apply to new sessions.'
+          );
+
+  const identityHelperText =
+    !state.catalogReady || state.catalogFailed
+      ? undefined
+      : !state.injectEnv
+        ? injectDisabledHelper
+        : state.previewIdentity
+          ? `${t('settings.general.gitIdentity.previewPrefix', 'Commit author:')} ${state.previewIdentity.name} <${state.previewIdentity.email}>`
+          : state.missingGithubLink
+            ? t(
+                'settings.general.gitIdentity.githubNotLinked',
+                'Connect your GitHub account to use a GitHub noreply email.'
+              )
+            : t(
+                'settings.general.gitIdentity.customPrompt',
+                'Enter the name and email to use for Git commits.'
+              );
 
   return (
     <MobileSettingsSection title={t('settings.general.gitIdentity.title', 'Git commit identity')}>
       <MobileSettingsRowGroup>
         <MobileSettingsRow
-          label={t('settings.general.gitIdentity.identityLabel', 'Lody Git identity')}
-          helper={helperText}
+          label={t(
+            'settings.general.gitIdentity.injectEnvLabel',
+            'Inject Git identity environment variables'
+          )}
+          helper={injectEnvHelperText}
         >
           {state.catalogFailed ? (
             <Button variant="secondary" size="small" onClick={state.handleRetryCatalog}>
               {t('common.retry', 'Retry')}
             </Button>
           ) : (
-            <Select.Root
-              items={state.modeOptions}
-              value={state.selectedMode}
-              onValueChange={(value) => {
-                if (isGitCommitIdentityMode(value)) {
-                  state.handleModeChange(value);
-                }
-              }}
-            >
-              <Select.Trigger disabled={state.controlsDisabled}>
-                <Select.Value />
-              </Select.Trigger>
-              <Select.Content>
-                {state.modeOptions.map((option) => (
-                  <Select.Item key={option.value} value={option.value}>
-                    {option.label}
-                  </Select.Item>
-                ))}
-              </Select.Content>
-            </Select.Root>
+            <Switch
+              id={injectEnvToggleId}
+              aria-label={t(
+                'settings.general.gitIdentity.injectEnvLabel',
+                'Inject Git identity environment variables'
+              )}
+              checked={state.injectEnv}
+              disabled={state.controlsDisabled}
+              onCheckedChange={state.handleInjectEnvChange}
+            />
           )}
+        </MobileSettingsRow>
+
+        <MobileSettingsRow
+          label={t('settings.general.gitIdentity.identityLabel', 'Lody Git identity')}
+          helper={identityHelperText}
+        >
+          <Select.Root
+            items={state.modeOptions}
+            value={state.selectedMode}
+            disabled={state.injectionControlsDisabled}
+            onValueChange={(value) => {
+              if (isGitCommitIdentityMode(value)) {
+                state.handleModeChange(value);
+              }
+            }}
+          >
+            <Select.Trigger disabled={state.injectionControlsDisabled}>
+              <Select.Value />
+            </Select.Trigger>
+            <Select.Content>
+              {state.modeOptions.map((option) => (
+                <Select.Item key={option.value} value={option.value}>
+                  {option.label}
+                </Select.Item>
+              ))}
+            </Select.Content>
+          </Select.Root>
         </MobileSettingsRow>
 
         {state.selectedMode === 'custom' ? (
@@ -667,6 +810,7 @@ export function MobileGitCommitIdentitySection() {
             <div {...stylex.props(styles.mobileFormPad)}>
               <Input
                 value={state.customName}
+                disabled={state.injectionControlsDisabled}
                 onChange={(event) => {
                   state.setCustomName(event.target.value);
                   state.setValidationError(null);
@@ -677,6 +821,7 @@ export function MobileGitCommitIdentitySection() {
               <Input
                 type="email"
                 value={state.customEmail}
+                disabled={state.injectionControlsDisabled}
                 onChange={(event) => {
                   state.setCustomEmail(event.target.value);
                   state.setValidationError(null);
@@ -693,7 +838,7 @@ export function MobileGitCommitIdentitySection() {
               <Button
                 variant="secondary"
                 size="small"
-                disabled={state.controlsDisabled || !state.customDirty}
+                disabled={state.injectionControlsDisabled || !state.customDirty}
                 onClick={state.handleSaveCustom}
               >
                 {t('common.save', 'Save')}
@@ -708,20 +853,27 @@ export function MobileGitCommitIdentitySection() {
             'Override Git config on my machines'
           )}
           helper={
-            state.overrideMyMachine
-              ? t(
-                  'settings.general.gitIdentity.overrideOnHelper',
-                  'Always uses the Lody identity above, even when your machine or repository has a Git config. Applies to new sessions.'
-                )
-              : t(
-                  'settings.general.gitIdentity.overrideOffHelper',
-                  'Prefers your machine and repository Git config; uses the Lody identity above when unconfigured. On other or shared machines, always uses the Lody identity above.'
-                )
+            !state.injectEnv
+              ? injectDisabledHelper
+              : state.overrideMyMachine
+                ? t(
+                    'settings.general.gitIdentity.overrideOnHelper',
+                    'Always uses the Lody identity above, even when your machine or repository has a Git config. Applies to new sessions.'
+                  )
+                : t(
+                    'settings.general.gitIdentity.overrideOffHelper',
+                    'Prefers your machine and repository Git config; uses the Lody identity above when unconfigured. On other or shared machines, always uses the Lody identity above.'
+                  )
           }
         >
           <Switch
+            id={overrideToggleId}
+            aria-label={t(
+              'settings.general.gitIdentity.overrideLabel',
+              'Override Git config on my machines'
+            )}
             checked={state.overrideMyMachine}
-            disabled={state.controlsDisabled}
+            disabled={state.injectionControlsDisabled}
             onCheckedChange={state.handleOverrideChange}
           />
         </MobileSettingsRow>

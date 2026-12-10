@@ -1,11 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { MachineId, WorkspaceId } from '@lody/shared';
+import type { MachineId, SessionId, WorkspaceId } from '@lody/shared';
 import {
   resolveAccountProfileLegacy,
   resolveGitIdentityPreferenceLegacy,
 } from '../src/session/git-identity-policy';
 import { buildGitHubNoreplyEmail } from '../src/session/git-identity';
+import { Session } from '../src/session/session';
 import { SessionManager } from '../src/session/session-manager';
+import type { SessionConfig } from '../src/session/types';
 import type { LoroDocumentManager } from '../src/lib/loro/doc';
 import type { Logger } from '../src/utils/logger';
 import { createTestCloudPort } from './test-cloud-port';
@@ -96,7 +98,42 @@ describe('bounded Git identity account lookup', () => {
     ).resolves.toBeUndefined();
   });
 
-  it('uses an injected clock for account-profile TTL caching and bounds stalled preference reads in SessionManager', async () => {
+  it('skips cloud account lookup and disables env injection by default in SessionManager', async () => {
+    const resolveWorkspaceUser = vi.fn(async () => ({
+      id: 'guest',
+      name: 'Guest',
+      email: 'guest@example.com',
+    }));
+    const cloudPort = createTestCloudPort({
+      kind: 'cloud',
+      identity: { userId: 'owner', token: 'token' },
+      access: { resolveWorkspaceUser },
+    });
+    const workspaceDoc = {
+      repo: {
+        openFlockDoc: async () => ({
+          flock: { scan: () => [] },
+        }),
+      },
+    } as unknown as LoroDocumentManager;
+    const manager = new SessionManager(
+      logger as unknown as Logger,
+      'token',
+      'machine-1' as MachineId,
+      'ws-1' as WorkspaceId,
+      workspaceDoc,
+      { cloudPort }
+    );
+
+    const resolved = await manager.resolveGitIdentityOptions('guest');
+    expect(resolved).toEqual({
+      preferMachineIdentity: false,
+      preference: { mode: 'auto', overrideMyMachine: false, injectEnv: false, updatedAt: 0 },
+    });
+    expect(resolveWorkspaceUser).not.toHaveBeenCalled();
+  });
+
+  it('uses an injected clock for account-profile TTL caching when injectEnv is enabled and bounds stalled preference reads in SessionManager', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     let now = 1_000;
     let callCount = 0;
@@ -113,9 +150,22 @@ describe('bounded Git identity account lookup', () => {
       identity: { userId: 'owner', token: 'token' },
       access: { resolveWorkspaceUser },
     });
+    let stallFlock = false;
     const workspaceDoc = {
       repo: {
-        openFlockDoc: () => new Promise(() => {}),
+        openFlockDoc: () =>
+          stallFlock
+            ? new Promise(() => {})
+            : Promise.resolve({
+                flock: {
+                  scan: () => [
+                    {
+                      key: ['gitId', 'guest'],
+                      value: { m: 'd', i: true, u: 1 },
+                    },
+                  ],
+                },
+              }),
       },
     } as unknown as LoroDocumentManager;
     const manager = new SessionManager(
@@ -127,27 +177,98 @@ describe('bounded Git identity account lookup', () => {
       { cloudPort, now: () => now }
     );
 
-    const firstPending = manager.resolveGitIdentityOptions('guest');
-    await vi.advanceTimersByTimeAsync(3_000);
-    const first = await firstPending;
+    const first = await manager.resolveGitIdentityOptions('guest');
     expect(first).toMatchObject({
       preferMachineIdentity: false,
-      preference: { mode: 'auto', overrideMyMachine: false },
+      preference: { mode: 'auto', overrideMyMachine: false, injectEnv: true },
       accountProfile: { name: 'Guest 1', email: 'guest-1@example.com' },
     });
 
     now += 4 * 60_000;
-    const secondPending = manager.resolveGitIdentityOptions('guest');
-    await vi.advanceTimersByTimeAsync(3_000);
-    const second = await secondPending;
+    const second = await manager.resolveGitIdentityOptions('guest');
     expect(second.accountProfile).toEqual({ name: 'Guest 1', email: 'guest-1@example.com' });
     expect(resolveWorkspaceUser).toHaveBeenCalledTimes(1);
 
     now += 2 * 60_000;
-    const thirdPending = manager.resolveGitIdentityOptions('guest');
-    await vi.advanceTimersByTimeAsync(3_000);
-    const third = await thirdPending;
+    const third = await manager.resolveGitIdentityOptions('guest');
     expect(third.accountProfile).toEqual({ name: 'Guest 2', email: 'guest-2@example.com' });
     expect(resolveWorkspaceUser).toHaveBeenCalledTimes(2);
+
+    // When the preference read stalls, it bounds to 3 seconds and fails safe to injectEnv: false.
+    stallFlock = true;
+    const stalledPending = manager.resolveGitIdentityOptions('guest');
+    await vi.advanceTimersByTimeAsync(3_000);
+    const stalled = await stalledPending;
+    expect(stalled).toEqual({
+      preferMachineIdentity: false,
+      preference: { mode: 'auto', overrideMyMachine: false, injectEnv: false, updatedAt: 0 },
+    });
+    expect(resolveWorkspaceUser).toHaveBeenCalledTimes(2);
+  });
+
+  it('never injects GIT_AUTHOR_*/GIT_COMMITTER_* into Session config.env by default and cleans them up when disabled', () => {
+    const config: SessionConfig = {
+      sessionId: 'session-1' as SessionId,
+      workspaceId: 'ws-1' as WorkspaceId,
+      requesterUserId: 'user-1',
+      machineId: 'machine-1',
+      agentCliType: 'builtin',
+      agentType: 'claude',
+      mcpServerIds: [],
+      userName: '',
+      userEmail: '',
+      env: {},
+    };
+    const session = new Session(config, logger as unknown as Logger, '/tmp/non-repo-parent');
+
+    // Default (injectEnv=false): neither owner nor shared/remote sessions inject LodyAI env vars.
+    session.updateGitIdentity('', '', 'user-1', {
+      preferMachineIdentity: true,
+      machine: {
+        effective: {},
+        untrustedRepositoryIdentity: false,
+        repositoryIdentity: false,
+        userLevel: () => ({}),
+      },
+    });
+    expect(config.env).toEqual({});
+
+    session.updateGitIdentity('', '', 'user-2', {
+      preferMachineIdentity: false,
+    });
+    expect(config.env).toEqual({});
+
+    // Turning injectEnv ON exports GIT_AUTHOR_*/GIT_COMMITTER_*.
+    session.updateGitIdentity('', '', 'user-2', {
+      preferMachineIdentity: false,
+      preference: {
+        mode: 'custom',
+        overrideMyMachine: false,
+        injectEnv: true,
+        customName: 'Alice Work',
+        customEmail: 'alice@corp.example',
+        updatedAt: 100,
+      },
+    });
+    expect(config.env).toEqual({
+      GIT_AUTHOR_NAME: 'Alice Work',
+      GIT_COMMITTER_NAME: 'Alice Work',
+      GIT_AUTHOR_EMAIL: 'alice@corp.example',
+      GIT_COMMITTER_EMAIL: 'alice@corp.example',
+    });
+
+    // Turning injectEnv back OFF removes all previously injected variables.
+    session.updateGitIdentity('', '', 'user-2', {
+      preferMachineIdentity: false,
+      preference: {
+        mode: 'custom',
+        overrideMyMachine: false,
+        injectEnv: false,
+        customName: 'Alice Work',
+        customEmail: 'alice@corp.example',
+        updatedAt: 200,
+      },
+    });
+    expect(config.env).toEqual({});
   });
 });

@@ -281,6 +281,7 @@ describe('project default MCP writes', () => {
     await writeWorkspaceMemberGitIdentity(deps, 'user-alice', {
       mode: 'custom',
       overrideMyMachine: true,
+      injectEnv: true,
       customName: 'Alice Work',
       customEmail: 'alice@corp.example',
       updatedAt: 100,
@@ -288,6 +289,7 @@ describe('project default MCP writes', () => {
     expect(flock.get(workspaceFlockKeys.gitId('user-alice'))).toEqual({
       m: 'c',
       o: true,
+      i: true,
       n: 'Alice Work',
       e: 'alice@corp.example',
       u: 100,
@@ -297,6 +299,7 @@ describe('project default MCP writes', () => {
       writeWorkspaceMemberGitIdentity(deps, 'user-alice', {
         mode: 'custom',
         overrideMyMachine: false,
+        injectEnv: false,
         customName: 'Alice',
         customEmail: 'not-an-email',
         updatedAt: 200,

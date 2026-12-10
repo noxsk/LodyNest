@@ -18,6 +18,7 @@ const BASIC_EMAIL_PATTERN = /^[^\s@<>]+@[^\s@<>]+$/;
 export type MemberGitIdentityPreference = {
   mode: GitCommitIdentityMode;
   overrideMyMachine: boolean;
+  injectEnv: boolean;
   customName?: string;
   customEmail?: string;
   updatedAt: number;
@@ -27,6 +28,7 @@ export type MemberGitIdentityPreference = {
 export type MemberGitIdentityFlockRowValue = {
   m: GitCommitIdentityModeWire;
   o?: true;
+  i?: true;
   n?: string;
   e?: string;
   u: number;
@@ -35,6 +37,7 @@ export type MemberGitIdentityFlockRowValue = {
 export const DEFAULT_MEMBER_GIT_IDENTITY_PREFERENCE: Readonly<MemberGitIdentityPreference> = {
   mode: 'auto',
   overrideMyMachine: false,
+  injectEnv: false,
   updatedAt: 0,
 };
 
@@ -119,6 +122,7 @@ export const MemberGitIdentityPreferenceInputSchema = z
   .object({
     mode: z.enum(GIT_COMMIT_IDENTITY_MODES),
     overrideMyMachine: z.boolean().default(false),
+    injectEnv: z.boolean().default(false),
     customName: z.string().optional(),
     customEmail: z.string().optional(),
     updatedAt: z.number().int().nonnegative().optional(),
@@ -143,7 +147,7 @@ export const MemberGitIdentityPreferenceInputSchema = z
   });
 
 /**
- * Normalize either a compact Flock wire row (`{ m, o?, n?, e?, u }`) or a
+ * Normalize either a compact Flock wire row (`{ m, o?, i?, n?, e?, u }`) or a
  * domain preference object. Invalid or incomplete custom rows return `undefined`.
  */
 export const normalizeMemberGitIdentityPreference = (
@@ -160,6 +164,12 @@ export const normalizeMemberGitIdentityPreference = (
     return undefined;
   }
   const overrideMyMachine = rawOverride === true;
+
+  const rawInjectEnv = record.i !== undefined ? record.i : record.injectEnv;
+  if (rawInjectEnv !== undefined && typeof rawInjectEnv !== 'boolean') {
+    return undefined;
+  }
+  const injectEnv = rawInjectEnv === true;
 
   const rawUpdatedAt = record.u !== undefined ? record.u : record.updatedAt;
   const updatedAt =
@@ -178,6 +188,7 @@ export const normalizeMemberGitIdentityPreference = (
     return {
       mode,
       overrideMyMachine,
+      injectEnv,
       customName,
       customEmail,
       updatedAt,
@@ -187,6 +198,7 @@ export const normalizeMemberGitIdentityPreference = (
   return {
     mode,
     overrideMyMachine,
+    injectEnv,
     updatedAt,
   };
 };
@@ -200,6 +212,9 @@ export const serializeMemberGitIdentityRow = (
   };
   if (preference.overrideMyMachine) {
     row.o = true;
+  }
+  if (preference.injectEnv) {
+    row.i = true;
   }
   if (preference.mode === 'custom' && preference.customName && preference.customEmail) {
     row.n = preference.customName;

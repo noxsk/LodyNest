@@ -445,6 +445,19 @@ describe('SessionManager identity preflight', () => {
       const entered = Promise.withResolvers<void>();
       const answer = Promise.withResolvers<{ id: string; name: string; email: string } | null>();
       const doc = createWorkspaceDocument();
+      doc.repo = {
+        ...doc.repo,
+        openFlockDoc: async () => ({
+          flock: {
+            scan: () => [
+              {
+                key: ['gitId', 'user-2'],
+                value: { m: 'd', i: true, u: 1 },
+              },
+            ],
+          },
+        }),
+      } as never;
       let persistedId: string | undefined;
       vi.mocked(doc.getOrCreateSessionDoc).mockResolvedValue({
         getMetaState: async () => ({}),

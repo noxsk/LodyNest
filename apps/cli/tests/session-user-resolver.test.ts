@@ -39,6 +39,7 @@ describe('SessionUserResolver', () => {
     expect(
       resolveSessionGitIdentity(owner, {
         preferMachineIdentity: true,
+        preference: { mode: 'auto', overrideMyMachine: false, injectEnv: true },
         machine: machineSource({ name: 'Local Owner', email: 'local@example.com' }),
       })
     ).toEqual({
@@ -50,6 +51,7 @@ describe('SessionUserResolver', () => {
     expect(
       resolveSessionGitIdentity(owner, {
         preferMachineIdentity: true,
+        preference: { mode: 'auto', overrideMyMachine: false, injectEnv: true },
         machine: machineSource({}),
       })
     ).toEqual({
@@ -72,6 +74,7 @@ describe('SessionUserResolver', () => {
     expect(
       resolveSessionGitIdentity(guest, {
         preferMachineIdentity: false,
+        preference: { mode: 'auto', overrideMyMachine: false, injectEnv: true },
         machine: machineSource({ name: 'Owner', email: 'owner@example.com' }),
       })
     ).toEqual({
@@ -103,6 +106,7 @@ describe('SessionUserResolver', () => {
     expect(
       resolveSessionGitIdentity(fallback, {
         preferMachineIdentity: false,
+        preference: { mode: 'auto', overrideMyMachine: false, injectEnv: true },
         machine: machineSource({ name: 'Owner', email: 'owner@example.com' }),
       })
     ).toEqual({

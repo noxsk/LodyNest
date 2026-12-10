@@ -28,7 +28,11 @@ import {
   upsertWorkspaceMemberGitIdentity,
   type GitIdentityWriteResult,
 } from '@/lib/workspace-git-identity-store';
-import { resolveSessionGitIdentity, type SessionGitIdentity } from '@/session/git-identity';
+import {
+  inspectMachineGitIdentity,
+  resolveSessionGitIdentity,
+  type SessionGitIdentity,
+} from '@/session/git-identity';
 import { GIT_IDENTITY_PROFILE_TIMEOUT_MS } from '@/session/git-identity-policy';
 import { getCliPlatformKind } from '@/lib/cli-platform';
 import { formatErrorMessage } from '@/utils/format-error';
@@ -44,6 +48,7 @@ type GitIdentitySetOptions = GitIdentityCommandOptions & {
   name?: string;
   email?: string;
   override?: boolean;
+  injectEnv?: boolean;
 };
 
 type GitIdentityContext = {
@@ -76,13 +81,14 @@ export function parseGitIdentityModeOption(raw: string): GitCommitIdentityMode {
 
 export function buildNextGitIdentityPreference(
   existing: MemberGitIdentityPreference | undefined,
-  options: Pick<GitIdentitySetOptions, 'mode' | 'name' | 'email' | 'override'>,
+  options: Pick<GitIdentitySetOptions, 'mode' | 'name' | 'email' | 'override' | 'injectEnv'>,
   now: number
 ): MemberGitIdentityPreference {
   const base = existing ?? DEFAULT_MEMBER_GIT_IDENTITY_PREFERENCE;
   const mode = options.mode !== undefined ? parseGitIdentityModeOption(options.mode) : base.mode;
   const overrideMyMachine =
     options.override !== undefined ? options.override : base.overrideMyMachine;
+  const injectEnv = options.injectEnv !== undefined ? options.injectEnv : base.injectEnv;
   const customName = options.name !== undefined ? normalizeCliValue(options.name) : base.customName;
   const customEmail =
     options.email !== undefined ? normalizeCliValue(options.email) : base.customEmail;
@@ -90,6 +96,7 @@ export function buildNextGitIdentityPreference(
   const parsed = MemberGitIdentityPreferenceInputSchema.safeParse({
     mode,
     overrideMyMachine,
+    injectEnv,
     ...(mode === 'custom' ? { customName, customEmail } : {}),
     updatedAt: now,
   });
@@ -101,6 +108,7 @@ export function buildNextGitIdentityPreference(
   return {
     mode: parsed.data.mode,
     overrideMyMachine: parsed.data.overrideMyMachine,
+    injectEnv: parsed.data.injectEnv,
     ...(parsed.data.mode === 'custom'
       ? {
           customName: parsed.data.customName?.trim(),
@@ -214,6 +222,9 @@ function formatModeForHuman(mode: GitCommitIdentityMode): string {
 
 function formatEffectiveLine(resolved: SessionGitIdentity): string {
   const delivery = resolved.inject ? 'exported via env' : 'native Git config';
+  if (!resolved.name && !resolved.email) {
+    return `(native Git config) [source: ${resolved.source}, ${delivery}]`;
+  }
   return `${resolved.name} <${resolved.email}> [source: ${resolved.source}, ${delivery}]`;
 }
 
@@ -253,15 +264,15 @@ const showCommand = addCommonOptions(
     await withGitIdentityWorkspace(options, async ({ workspaceId, auth, current }) => {
       const preference = current ?? DEFAULT_MEMBER_GIT_IDENTITY_PREFERENCE;
       const workdir = path.resolve(options.cwd ?? process.cwd());
-      const accountProfile = await resolveCliAccountProfile(
-        auth,
-        workspaceId,
-        options.offline === true
-      );
+      const accountProfile = preference.injectEnv
+        ? await resolveCliAccountProfile(auth, workspaceId, options.offline === true)
+        : { name: auth.userName, email: auth.userEmail };
+      const inspectedMachine = inspectMachineGitIdentity(workdir).machine;
       const onMyMachine = resolveSessionGitIdentity(accountProfile, {
         preferMachineIdentity: true,
         preference,
         workdir,
+        machine: inspectedMachine,
       });
       const onSharedMachine = resolveSessionGitIdentity(accountProfile, {
         preferMachineIdentity: false,
@@ -287,6 +298,13 @@ const showCommand = addCommonOptions(
 
       console.log(`Workspace: ${workspaceId}`);
       console.log(
+        `Env injection: ${
+          preference.injectEnv
+            ? 'enabled (exports GIT_AUTHOR_*/GIT_COMMITTER_* when Lody resolves an identity)'
+            : 'disabled (never exports GIT_AUTHOR_*/GIT_COMMITTER_*; Git uses native config)'
+        }${current === undefined ? ' (default)' : ''}`
+      );
+      console.log(
         `Preference: ${formatModeForHuman(preference.mode)}${current === undefined ? ' (default)' : ''}`
       );
       if (preference.mode === 'custom') {
@@ -297,7 +315,7 @@ const showCommand = addCommonOptions(
           preference.overrideMyMachine
             ? 'always override with Lody identity'
             : 'prefer machine/repository Git config, fall back to Lody identity'
-        }`
+        }${preference.injectEnv ? '' : ' (inactive while env injection is disabled)'}`
       );
       console.log(`Directory: ${workdir}`);
       console.log(`Effective (on my machine): ${formatEffectiveLine(onMyMachine)}`);
@@ -312,6 +330,14 @@ const setCommand = addCommonOptions(
   .option('--mode <mode>', 'Identity mode: auto, account, github-noreply, or custom')
   .option('--name <name>', 'Custom Git author/committer name (used with --mode custom)')
   .option('--email <email>', 'Custom Git author/committer email (used with --mode custom)')
+  .option(
+    '--inject-env',
+    'Enable injecting GIT_AUTHOR_*/GIT_COMMITTER_* environment variables into sessions'
+  )
+  .option(
+    '--no-inject-env',
+    'Disable injecting GIT_AUTHOR_*/GIT_COMMITTER_* environment variables (default)'
+  )
   .option('--override', 'Always override Git config on your own machines')
   .option(
     '--no-override',
@@ -322,10 +348,11 @@ const setCommand = addCommonOptions(
       options.mode === undefined &&
       options.name === undefined &&
       options.email === undefined &&
-      options.override === undefined
+      options.override === undefined &&
+      options.injectEnv === undefined
     ) {
       throw new Error(
-        'Nothing to update. Pass at least one of --mode, --name, --email, --override, or --no-override.'
+        'Nothing to update. Pass at least one of --mode, --name, --email, --inject-env, --no-inject-env, --override, or --no-override.'
       );
     }
 
@@ -342,8 +369,8 @@ const setCommand = addCommonOptions(
         );
         const summary =
           next.mode === 'custom'
-            ? `Updated Git commit identity to custom (${next.customName} <${next.customEmail}>, overrideMyMachine=${next.overrideMyMachine}).`
-            : `Updated Git commit identity to ${formatModeForHuman(next.mode)} (overrideMyMachine=${next.overrideMyMachine}).`;
+            ? `Updated Git commit identity to custom (${next.customName} <${next.customEmail}>, injectEnv=${next.injectEnv}, overrideMyMachine=${next.overrideMyMachine}).`
+            : `Updated Git commit identity to ${formatModeForHuman(next.mode)} (injectEnv=${next.injectEnv}, overrideMyMachine=${next.overrideMyMachine}).`;
         reportWrite(
           options,
           { workspaceId, userId: auth.userId, preference: next },
@@ -370,7 +397,7 @@ const resetCommand = addCommonOptions(
       options,
       { workspaceId, userId: auth.userId, preference: DEFAULT_MEMBER_GIT_IDENTITY_PREFERENCE },
       result.changed
-        ? 'Reset Git commit identity preference to default (auto: machine config -> GitHub noreply -> Lody account).'
+        ? 'Reset Git commit identity preference to default (env injection disabled; native Git config only).'
         : 'Git commit identity preference is already at default.',
       result
     );

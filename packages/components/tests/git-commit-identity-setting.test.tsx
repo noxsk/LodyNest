@@ -5,11 +5,7 @@ import { createStore, Provider } from 'jotai';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PlatformContext } from '@lody/platform/react';
 import { createLocalPlatformProvider } from '@lody/platform';
-import {
-  serializeMemberGitIdentityRow,
-  workspaceFlockKeys,
-  type WorkspaceId,
-} from '@lody/shared';
+import { serializeMemberGitIdentityRow, workspaceFlockKeys, type WorkspaceId } from '@lody/shared';
 import { runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
 import { userAtom } from '../src/atoms';
 import { GitCommitIdentitySection } from '../src/components/settings/git-commit-identity-setting';
@@ -176,23 +172,137 @@ describe('GitCommitIdentitySection failure recovery', () => {
       );
     });
 
+  it('defaults env injection to off, toggles it on and off, and deletes the row when back to defaults', async () => {
+    const workspace = createWorkspace('ws-default', []);
+    store.set(runtimeAtom, workspace.runtime);
+    renderSection();
+    workspace.open();
+    await settle();
+
+    const injectToggle = container.querySelector(
+      '#git-identity-inject-env-toggle'
+    ) as HTMLButtonElement | null;
+    const overrideToggle = container.querySelector(
+      '#git-identity-override-toggle'
+    ) as HTMLButtonElement | null;
+    const trigger = container.querySelector(
+      'button[aria-haspopup="listbox"]'
+    ) as HTMLButtonElement | null;
+
+    expect(injectToggle?.getAttribute('aria-checked')).toBe('false');
+    expect(injectToggle?.disabled).toBe(false);
+    expect(trigger?.disabled).toBe(true);
+    expect(overrideToggle?.disabled).toBe(true);
+    expect(container.textContent).toContain('Never sets GIT_AUTHOR_* or GIT_COMMITTER_*');
+
+    await act(async () => {
+      injectToggle!.click();
+    });
+    await settle();
+
+    expect(workspace.putSpy).toHaveBeenCalledTimes(1);
+    expect(workspace.rowOf(workspaceFlockKeys.gitId('user-1'))).toMatchObject({
+      m: 'd',
+      i: true,
+    });
+    expect(
+      (
+        container.querySelector('#git-identity-inject-env-toggle') as HTMLButtonElement | null
+      )?.getAttribute('aria-checked')
+    ).toBe('true');
+    expect(
+      (container.querySelector('button[aria-haspopup="listbox"]') as HTMLButtonElement | null)
+        ?.disabled
+    ).toBe(false);
+    expect(
+      (container.querySelector('#git-identity-override-toggle') as HTMLButtonElement | null)
+        ?.disabled
+    ).toBe(false);
+
+    await act(async () => {
+      (container.querySelector('#git-identity-inject-env-toggle') as HTMLButtonElement).click();
+    });
+    await settle();
+
+    expect(workspace.deleteSpy).toHaveBeenCalledTimes(1);
+    expect(workspace.rowOf(workspaceFlockKeys.gitId('user-1'))).toBeUndefined();
+    expect(
+      (
+        container.querySelector('#git-identity-inject-env-toggle') as HTMLButtonElement | null
+      )?.getAttribute('aria-checked')
+    ).toBe('false');
+  });
+
+  it('does not persist unsaved custom form drafts when toggling env injection off', async () => {
+    const existingCustom = serializeMemberGitIdentityRow({
+      mode: 'custom',
+      overrideMyMachine: false,
+      injectEnv: true,
+      customName: 'Saved Name',
+      customEmail: 'saved@example.com',
+      updatedAt: 100,
+    });
+    const workspace = createWorkspace('ws-draft', [
+      [workspaceFlockKeys.gitId('user-1'), existingCustom],
+    ]);
+    store.set(runtimeAtom, workspace.runtime);
+    renderSection();
+    workspace.open();
+    await settle();
+
+    const nameInput = container.querySelector('input[aria-label="Name"]') as HTMLInputElement;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(nameInput, 'Unsaved Draft');
+      nameInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await settle();
+
+    const injectToggle = container.querySelector(
+      '#git-identity-inject-env-toggle'
+    ) as HTMLButtonElement;
+    await act(async () => {
+      injectToggle.click();
+    });
+    await settle();
+
+    expect(workspace.putSpy).toHaveBeenCalledTimes(1);
+    expect(workspace.rowOf(workspaceFlockKeys.gitId('user-1'))).toMatchObject({
+      m: 'c',
+      n: 'Saved Name',
+      e: 'saved@example.com',
+    });
+    expect(workspace.rowOf(workspaceFlockKeys.gitId('user-1'))).not.toHaveProperty('i');
+  });
+
   it('blocks writes until the workspace catalog loads and recovers from load failures via Retry', async () => {
     const existingCustom = serializeMemberGitIdentityRow({
       mode: 'custom',
       overrideMyMachine: false,
+      injectEnv: true,
       customName: 'Alice Work',
       customEmail: 'alice@corp.example',
       updatedAt: 100,
     });
-    const workspace = createWorkspace('ws-1', [[workspaceFlockKeys.gitId('user-1'), existingCustom]]);
+    const workspace = createWorkspace('ws-1', [
+      [workspaceFlockKeys.gitId('user-1'), existingCustom],
+    ]);
     store.set(runtimeAtom, workspace.runtime);
     renderSection();
     await settle();
 
-    const trigger = container.querySelector('button[aria-haspopup="listbox"]') as HTMLButtonElement | null;
-    const toggle = container.querySelector('button[role="switch"]') as HTMLButtonElement | null;
+    const trigger = container.querySelector(
+      'button[aria-haspopup="listbox"]'
+    ) as HTMLButtonElement | null;
+    const injectToggle = container.querySelector(
+      '#git-identity-inject-env-toggle'
+    ) as HTMLButtonElement | null;
+    const overrideToggle = container.querySelector(
+      '#git-identity-override-toggle'
+    ) as HTMLButtonElement | null;
     expect(trigger?.disabled).toBe(true);
-    expect(toggle?.disabled).toBe(true);
+    expect(injectToggle?.disabled).toBe(true);
+    expect(overrideToggle?.disabled).toBe(true);
     expect(container.textContent).toContain('Loading your Git commit identity');
 
     const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -215,13 +325,21 @@ describe('GitCommitIdentitySection failure recovery', () => {
     expect(workspace.getOpenAttempts()).toBeGreaterThanOrEqual(2);
     expect(workspace.putSpy).not.toHaveBeenCalled();
     expect(container.textContent).toContain('Alice Work <alice@corp.example>');
-    expect((container.querySelector('button[role="switch"]') as HTMLButtonElement | null)?.disabled).toBe(false);
+    expect(
+      (container.querySelector('#git-identity-inject-env-toggle') as HTMLButtonElement | null)
+        ?.disabled
+    ).toBe(false);
+    expect(
+      (container.querySelector('#git-identity-override-toggle') as HTMLButtonElement | null)
+        ?.disabled
+    ).toBe(false);
   });
 
   it('rolls back mode selection after a failed write and allows retrying the same option once recovered', async () => {
     const existingCustom = serializeMemberGitIdentityRow({
       mode: 'custom',
       overrideMyMachine: true,
+      injectEnv: true,
       customName: 'Alice Work',
       customEmail: 'alice@corp.example',
       updatedAt: 100,
@@ -239,7 +357,9 @@ describe('GitCommitIdentitySection failure recovery', () => {
     expect(container.textContent).toContain('Alice Work <alice@corp.example>');
 
     const openSelectAndChoose = async (labelText: string) => {
-      const trigger = container.querySelector('button[aria-haspopup="listbox"]') as HTMLButtonElement;
+      const trigger = container.querySelector(
+        'button[aria-haspopup="listbox"]'
+      ) as HTMLButtonElement;
       await pointerClick(trigger);
       const option = Array.from(document.querySelectorAll('[role="option"]')).find(
         (el) => el.textContent?.trim() === labelText
@@ -258,6 +378,7 @@ describe('GitCommitIdentitySection failure recovery', () => {
     expect(workspace.rowOf(workspaceFlockKeys.gitId('user-1'))).toMatchObject({
       m: 'd',
       o: true,
+      i: true,
     });
   });
 });
