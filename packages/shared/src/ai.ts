@@ -1591,6 +1591,8 @@ export type ChatFailedMeta = {
 export type AgentWarningMeta = {
   message: string;
   source?: string;
+  /** For local-worktree base notices: the Git ref the worktree started from. */
+  branch?: string;
 };
 
 /** `agent_warning` sources for a fresh local worktree whose base differs from its remote. */
@@ -2057,6 +2059,10 @@ export type MessageContent =
        * `collectPendingScheduledTasksFromHistory`.
        */
       recordedAtMs?: number;
+      /** Epoch ms when live execution entered `in_progress` (or completed directly), excluding pre-approval `pending` wait. */
+      startedAtMs?: number;
+      /** Epoch ms latched once when live execution first reached a terminal status (`completed` | `failed`). */
+      endedAtMs?: number;
       permissionRequest?: {
         requestId: string;
         options: PermissionOption[];
