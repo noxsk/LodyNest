@@ -7,7 +7,7 @@ import {
   type E2eeRecoveryHost,
 } from '@lody/components/components/settings/e2ee/recovery-host';
 import { convexClient } from '@lody/components/providers/convex-provider';
-import { personalEntryRecovery } from '@lody/client-e2ee';
+import { personalEntryRecovery, type PersonalEntryRecovery } from '@lody/client-e2ee';
 import { chooseRecoveryFile, recoveryWorkspacesPort } from '@lody/client-e2ee/recovery-port';
 import { makeRecoveryWorkspaces } from '@lody/client-e2ee/recovery-workspaces';
 import type { E2eeWorkspaceRuntime } from '@lody/platform';
@@ -76,6 +76,21 @@ export function WebRecoveryHostProvider({
       defaultLabel: async () => 'LodyNest Web',
       engine: async () => {
         if (!enginePromise) {
+          const requireRecovery = (): PersonalEntryRecovery => {
+            const rt = getRuntime();
+            const rec = rt ? personalEntryRecovery(rt) : null;
+            if (!rec) throw new Error('e2ee_recovery_unavailable');
+            return rec;
+          };
+          const commands: PersonalEntryRecovery = {
+            restore: (workspaceId, offer, input) => requireRecovery().restore(workspaceId, offer, input),
+            setup: (workspaceId, input) => requireRecovery().setup(workspaceId, input),
+            revokeOtherRecoveryDevices: (workspaceId, input) =>
+              requireRecovery().revokeOtherRecoveryDevices(workspaceId, input),
+            abandonRecovery: (workspaceId, input) =>
+              requireRecovery().abandonRecovery(workspaceId, input),
+            ledgerDevices: (workspaceId) => requireRecovery().ledgerDevices(workspaceId),
+          };
           enginePromise = Promise.resolve(
             makeRecoveryWorkspaces({
               platform: 'web',
@@ -85,10 +100,7 @@ export function WebRecoveryHostProvider({
               enabled: () => enabled,
               client: convexClient,
               // Passkey omitted intentionally on bare-IP self-hosted origins.
-              recovery: () => {
-                const rt = getRuntime();
-                return rt ? personalEntryRecovery(rt) : null;
-              },
+              commands,
             })
           );
         }

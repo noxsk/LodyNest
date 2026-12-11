@@ -1042,7 +1042,51 @@ const WRITE_MACHINE_RPC_METHODS = new Set([
   'machine/upgrade',
   'machine/acp-authenticate',
   'machine/acp-binary-install',
+  'sorbet/host-settings-update',
 ]);
+
+const READ_ONLY_AGENT_CONFIG_ACTIONS = new Set(['list', 'approvals']);
+const READ_ONLY_GIT_HOST_ACTIONS = new Set([
+  'list',
+  'discover',
+  'test',
+  'list-repos',
+  'list-branches',
+  'mr-get-details',
+  'mr-get-changes',
+  'mr-get-file-content',
+]);
+const READ_ONLY_MEMORY_ACTIONS = new Set(['list']);
+const READ_ONLY_SORBET_METHODS = new Set([
+  'sorbet/credentials-list',
+  'sorbet/providers-list',
+  'sorbet/host-settings-get',
+]);
+
+export function classifySameAccountMachineRpcAction(
+  rpcMethod: string,
+  rpcRequest: Record<string, unknown>
+): RequestedMeshAction {
+  if (WRITE_MACHINE_RPC_METHODS.has(rpcMethod)) return 'execute';
+  const params =
+    rpcRequest.params && typeof rpcRequest.params === 'object'
+      ? (rpcRequest.params as Record<string, unknown>)
+      : null;
+  const action = typeof params?.action === 'string' ? params.action : '';
+  if (rpcMethod === 'machine/agent-config') {
+    return READ_ONLY_AGENT_CONFIG_ACTIONS.has(action) ? 'read' : 'execute';
+  }
+  if (rpcMethod === 'machine/git-host-control') {
+    return READ_ONLY_GIT_HOST_ACTIONS.has(action) ? 'read' : 'execute';
+  }
+  if (rpcMethod === 'machine/memory') {
+    return READ_ONLY_MEMORY_ACTIONS.has(action) ? 'read' : 'execute';
+  }
+  if (rpcMethod.startsWith('sorbet/') && !READ_ONLY_SORBET_METHODS.has(rpcMethod)) {
+    return 'execute';
+  }
+  return 'read';
+}
 
 const CROSS_ACCOUNT_READ_SESSION_CONTROL_TYPES = new Set(['session/status']);
 const CROSS_ACCOUNT_EXECUTE_SESSION_CONTROL_TYPES = new Set([
@@ -1940,7 +1984,7 @@ export class MeshHostCliSidecar {
 
       let requireOwnerToolApproval = false;
       if (isSameAccount) {
-        const action: RequestedMeshAction = WRITE_MACHINE_RPC_METHODS.has(rpcMethod) ? 'execute' : 'read';
+        const action = classifySameAccountMachineRpcAction(rpcMethod, rpcRequest);
         this.checkAuth({
           requesterDeviceId: req.remoteDeviceId,
           workspaceId,

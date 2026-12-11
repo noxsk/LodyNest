@@ -20,7 +20,6 @@ import {
   isApplicationMenuTemplate,
 } from './menu-injection.ts';
 
-let lastAppMenuTemplate: MenuItemConstructorOptions[] | null = null;
 let lastMenuOptions: Parameters<typeof upstreamMenu.setupApplicationMenu>[0] | null = null;
 let activeMenuLocale: DesktopLocale = 'en';
 let augmentorInstalled = false;
@@ -40,7 +39,6 @@ function installMenuAugmentor(): void {
   const originalBuildFromTemplate = Menu.buildFromTemplate.bind(Menu);
   Menu.buildFromTemplate = (template: MenuItemConstructorOptions[]) => {
     if (isApplicationMenuTemplate(template)) {
-      lastAppMenuTemplate = template;
       const hooks = getDesktopRuntimeHooks();
       const meshItems = hooks?.buildServerMenuItems(activeMenuLocale) ?? [];
       const copy = getDesktopMenuCopy(activeMenuLocale);
@@ -57,16 +55,10 @@ function installMenuAugmentor(): void {
 
   const hooks = getDesktopRuntimeHooks();
   hooks?.registerMenuRefresher(() => {
-    if (!lastAppMenuTemplate) return;
-    const meshItems = hooks.buildServerMenuItems(activeMenuLocale);
-    const copy = getDesktopMenuCopy(activeMenuLocale);
-    const augmented = injectServerSubmenuIntoTemplate(
-      lastAppMenuTemplate,
-      meshItems,
-      process.platform,
-      copy.meshMenuLabel
-    );
-    Menu.setApplicationMenu(originalBuildFromTemplate(augmented));
+    if (!lastMenuOptions) return;
+    // Re-invoke upstream setupApplicationMenu so both normal and browser-preview
+    // passthrough menus are rebuilt with fresh Mesh items while keeping active shortcut mode.
+    upstreamMenu.setupApplicationMenu(lastMenuOptions);
   });
   hooks?.registerOpenAboutSettings(() => {
     let win = BrowserWindow.getFocusedWindow() ?? lastMenuOptions?.getMainWindow() ?? null;
