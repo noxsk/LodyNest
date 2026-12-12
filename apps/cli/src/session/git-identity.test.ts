@@ -46,7 +46,6 @@ const injectEnabled = { mode: 'auto' as const, overrideMyMachine: false, injectE
 
 describe('resolveSessionGitIdentity', () => {
   it('disables GIT_AUTHOR_*/GIT_COMMITTER_* injection by default on both own and shared machines', () => {
-    // Owner machine with repo config (e.g. obrdx) — never injects env vars.
     expect(
       resolveSessionGitIdentity(requester, {
         preferMachineIdentity: true,
@@ -59,7 +58,6 @@ describe('resolveSessionGitIdentity', () => {
       source: 'env_injection_disabled',
     });
 
-    // Owner machine with email-only host config and injectEnv=false — does not fabricate name=email.
     expect(
       resolveSessionGitIdentity(requester, {
         preferMachineIdentity: true,
@@ -72,7 +70,6 @@ describe('resolveSessionGitIdentity', () => {
       source: 'env_injection_disabled',
     });
 
-    // Owner machine with empty workdir config (e.g. multi-repo parent folder) — never injects LodyAI.
     expect(
       resolveSessionGitIdentity(
         { name: '', email: '' },
@@ -88,7 +85,6 @@ describe('resolveSessionGitIdentity', () => {
       source: 'env_injection_disabled',
     });
 
-    // Owner machine with overrideMyMachine=true but injectEnv=false — still never injects.
     expect(
       resolveSessionGitIdentity(requester, {
         preferMachineIdentity: true,
@@ -108,7 +104,6 @@ describe('resolveSessionGitIdentity', () => {
       source: 'env_injection_disabled',
     });
 
-    // Shared / remote machine (non-owner) — also never injects env vars or LodyAI when injectEnv is false.
     expect(
       resolveSessionGitIdentity(requester, {
         preferMachineIdentity: false,

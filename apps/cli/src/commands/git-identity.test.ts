@@ -81,7 +81,6 @@ describe('lody git-identity CLI helpers and workspace store', () => {
       updatedAt: 200,
     });
 
-    // Toggling injectEnv off preserves mode, override, and custom fields.
     expect(buildNextGitIdentityPreference(initial, { injectEnv: false }, 250)).toEqual({
       mode: 'custom',
       overrideMyMachine: true,
@@ -99,7 +98,6 @@ describe('lody git-identity CLI helpers and workspace store', () => {
       updatedAt: 300,
     });
 
-    // Default injectEnv is false when omitted on first write.
     expect(buildNextGitIdentityPreference(undefined, { mode: 'account' }, 350)).toEqual({
       mode: 'account',
       overrideMyMachine: false,

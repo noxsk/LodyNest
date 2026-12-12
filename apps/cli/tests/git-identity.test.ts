@@ -194,7 +194,6 @@ describe('bounded Git identity account lookup', () => {
     expect(third.accountProfile).toEqual({ name: 'Guest 2', email: 'guest-2@example.com' });
     expect(resolveWorkspaceUser).toHaveBeenCalledTimes(2);
 
-    // When the preference read stalls, it bounds to 3 seconds and fails safe to injectEnv: false.
     stallFlock = true;
     const stalledPending = manager.resolveGitIdentityOptions('guest');
     await vi.advanceTimersByTimeAsync(3_000);
@@ -221,7 +220,6 @@ describe('bounded Git identity account lookup', () => {
     };
     const session = new Session(config, logger as unknown as Logger, '/tmp/non-repo-parent');
 
-    // Default (injectEnv=false): neither owner nor shared/remote sessions inject LodyAI env vars.
     session.updateGitIdentity('', '', 'user-1', {
       preferMachineIdentity: true,
       machine: {
@@ -238,7 +236,6 @@ describe('bounded Git identity account lookup', () => {
     });
     expect(config.env).toEqual({});
 
-    // Turning injectEnv ON exports GIT_AUTHOR_*/GIT_COMMITTER_*.
     session.updateGitIdentity('', '', 'user-2', {
       preferMachineIdentity: false,
       preference: {
@@ -257,7 +254,6 @@ describe('bounded Git identity account lookup', () => {
       GIT_COMMITTER_EMAIL: 'alice@corp.example',
     });
 
-    // Turning injectEnv back OFF removes all previously injected variables.
     session.updateGitIdentity('', '', 'user-2', {
       preferMachineIdentity: false,
       preference: {
