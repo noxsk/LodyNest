@@ -3,13 +3,14 @@ import { useCallback, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { AgentConfigMeta, AgentSessionDefaults, MachineId } from '@lody/shared';
 
-import { cmdUpdateAgentConfigAtom, getAllAgentConfigAtom } from '@/atoms/agents';
+import { cmdPatchAgentConfigAtom, getAllAgentConfigAtom } from '@/atoms/agents';
+import { getMachineMetaMapAtom } from '@/atoms/machines';
 import { useRefreshMachineAcpCapabilities } from '@/hooks/use-refresh-machine-acp-capabilities';
 
 import type { Autonomy } from './catalog';
-import { useDeviceCapabilities } from './device-capabilities';
+import { capabilityModels, useDeviceCapabilities } from './device-capabilities';
 import { useActiveDevice } from './machines';
-import { harness, useHarness, type Scope } from './store';
+import { getHarness, harness, useHarness, type Scope } from './store';
 
 /** The harness keys that map onto a real Sorbet session setting. */
 export type SessionDefaultKey = 'mainModel' | 'effort' | 'autonomy';
@@ -20,14 +21,27 @@ export const SORBET_MODEL_CONFIG_ID = 'model';
 export const SORBET_THOUGHT_LEVEL_CONFIG_ID = 'thought_level';
 export const SORBET_PERMISSION_MODE_CONFIG_ID = 'permission_mode';
 
-/** The three autonomy cards are Sorbet's three selectable permission modes. */
+/**
+ * The three autonomy cards are Sorbet's three selectable permission modes, as
+ * its ACP adapter advertises them: full access carries the warning-mode id
+ * `agent-full-access` (Sorbet #445), not the runtime's internal mode name.
+ */
 export const AUTONOMY_PERMISSION_MODE: Record<Autonomy, string> = {
   ask: 'ask',
   smart: 'auto',
-  auto: 'full-access',
+  auto: 'agent-full-access',
 };
+/** The internal name runtimes before that rename still advertise and store. */
+export const SORBET_LEGACY_FULL_ACCESS_PERMISSION_MODE = 'full-access';
 const PERMISSION_MODE_AUTONOMY = Object.fromEntries(
-  Object.entries(AUTONOMY_PERMISSION_MODE).map(([autonomy, mode]) => [mode, autonomy])
+  Object.entries(AUTONOMY_PERMISSION_MODE).flatMap(([autonomy, mode]) =>
+    autonomy === 'auto'
+      ? [
+          [mode, autonomy],
+          [SORBET_LEGACY_FULL_ACCESS_PERMISSION_MODE, autonomy],
+        ]
+      : [[mode, autonomy]]
+  )
 ) as Record<string, Autonomy>;
 
 const isSorbet = (config: Pick<AgentConfigMeta, 'cliType' | 'agentType'>) =>
@@ -152,7 +166,8 @@ export function useSessionDefaults(scope: Scope): SessionDefaults {
   const { device } = useActiveDevice();
   const capabilities = useDeviceCapabilities();
   const allConfigs = useAtomValue(getAllAgentConfigAtom);
-  const updateConfig = useSetAtom(cmdUpdateAgentConfigAtom);
+  const machines = useAtomValue(getMachineMetaMapAtom);
+  const patchConfig = useSetAtom(cmdPatchAgentConfigAtom);
   const refreshCapabilities = useRefreshMachineAcpCapabilities();
   const [saving, setSaving] = useState(0);
   const [error, setError] = useState<string | null>(null);
@@ -219,15 +234,17 @@ export function useSessionDefaults(scope: Scope): SessionDefaults {
             try {
               const fallbackModel =
                 config.machineId === device?.id ? currentDeviceModel : undefined;
-              await updateConfig({
-                ...config,
-                sessionDefaults: writeSessionDefault(
-                  config.sessionDefaults,
-                  key,
-                  value,
-                  ids,
-                  fallbackModel
-                ),
+              await patchConfig({
+                config,
+                patch: (current) => ({
+                  sessionDefaults: writeSessionDefault(
+                    current.sessionDefaults,
+                    key,
+                    value,
+                    ids,
+                    fallbackModel
+                  ),
+                }),
               });
             } catch {
               failed.push(config.machineId);
@@ -254,19 +271,31 @@ export function useSessionDefaults(scope: Scope): SessionDefaults {
         setSaving((count) => count - 1);
       }
     },
-    [currentDeviceModel, device?.id, ids, refreshCapabilities, t, updateConfig]
+    [currentDeviceModel, device?.id, ids, refreshCapabilities, t, patchConfig]
   );
 
   const set = useCallback(
     async (key: SessionDefaultKey, value: string) => {
       if (scope === 'profile') {
         harness.setProfileDefault(key, value);
-        await write([...configs.values()], key, value);
+        const providerPrefix =
+          key === 'mainModel' && value.includes('/') ? value.split('/')[0] : '';
+        const isLocalCustomModel = Boolean(
+          providerPrefix && getHarness().customs.some((custom) => custom.id === providerPrefix)
+        );
+        const targets = [...configs.values()].filter((config) => {
+          if (!isLocalCustomModel || config.machineId === device?.id) return true;
+          const peerEntry = machines.get(config.machineId)?.acpCapabilities?.[config.id];
+          if (!peerEntry) return true;
+          const peerModels = capabilityModels(peerEntry);
+          return peerModels.length === 0 || peerModels.some((model) => model.id === value);
+        });
+        await write(targets, key, value);
         return;
       }
       if (deviceConfig) await write([deviceConfig], key, value);
     },
-    [configs, deviceConfig, scope, write]
+    [configs, device?.id, deviceConfig, machines, scope, write]
   );
 
   const reset = useCallback(

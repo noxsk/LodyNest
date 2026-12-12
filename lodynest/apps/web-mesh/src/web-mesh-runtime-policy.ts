@@ -73,7 +73,7 @@ export function transformUpstreamMachineRpcFacadeForWebMesh(code: string): strin
   const branchesTarget =
     'typeof window !== \'undefined\' &&\n        window.__LODY_ELECTRON__ &&\n        getIpcServices() &&\n        (deps.isLocalControlMachine?.(machineId) ||';
   const controlTarget =
-    "window.__LODY_ELECTRON__ &&\n        getIpcServices() &&\n        targetRouter.getPlaneForMachine(request.machineId) === 'local'";
+    'const ipc = getIpcServices();\n      if (\n        ipc &&\n        window.__LODY_ELECTRON__ &&\n        (targetRouter.getPlaneForMachine(request.machineId) === \'local\' ||\n          deps.isLocalControlMachine?.(request.machineId) === true)';
 
   if (!code.includes(gitStateTarget) || !code.includes(branchesTarget) || !code.includes(controlTarget)) {
     throw new Error(
@@ -104,7 +104,7 @@ export function transformUpstreamMachineRpcFacadeForWebMesh(code: string): strin
     )
     .replace(
       controlTarget,
-      `${WEB_MESH_BRIDGE_EXPR} &&\n        getIpcServices() &&\n        targetRouter.getPlaneForMachine(request.machineId) === 'local'`
+      `const ipc = getIpcServices();\n      if (\n        ipc &&\n        ${WEB_MESH_BRIDGE_EXPR} &&\n        (targetRouter.getPlaneForMachine(request.machineId) === 'local' ||\n          deps.isLocalControlMachine?.(request.machineId) === true)`
     );
 
   return out;

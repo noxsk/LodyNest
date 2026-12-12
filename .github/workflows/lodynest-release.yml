@@ -481,9 +481,9 @@ jobs:
       !cancelled() &&
       needs.prepare.result == 'success' &&
       needs.build-server-cli-web.result == 'success' &&
-      needs.build-sea.result != 'failure' &&
-      needs.build-lodynest-desktop.result != 'failure' &&
-      needs.docker.result != 'failure'
+      (needs.build-sea.result == 'success' || needs.build-sea.result == 'skipped') &&
+      (needs.build-lodynest-desktop.result == 'success' || needs.build-lodynest-desktop.result == 'skipped') &&
+      (needs.docker.result == 'success' || needs.docker.result == 'skipped')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

@@ -29,30 +29,64 @@ function toShareView(row: {
   };
 }
 
+function normalizeRequestStatus(
+  status: 'pending' | 'confirmed' | 'approved' | 'rejected' | 'cancelled' | 'expired' | 'published',
+  expiresAt: number
+): 'pending' | 'confirmed' | 'cancelled' | 'expired' | 'published' {
+  if (status === 'pending' && Date.now() > expiresAt) return 'expired';
+  if (status === 'approved') return 'confirmed';
+  if (status === 'rejected') return 'cancelled';
+  return status;
+}
+
 // --- CloudApi `sessionSharing` namespace (10 public functions) ---
 
 export const requestFromCli = mutation({
   args: {
     cliToken: v.string(),
     workspaceId: v.string(),
+    requestId: v.optional(v.string()),
+    requesterUserId: v.optional(v.string()),
     sourceSessionId: v.string(),
+    sourceTurnId: v.optional(v.string()),
     sessionIds: v.array(v.string()),
     purpose: v.string(),
-    deliveryPublicKey: v.string(),
+    deliveryPublicKey: v.optional(v.string()),
     deliveryXWingPublicKey: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
     const key = await resolveCliApiKey(ctx, args.cliToken);
     if (!key) throw new Error('Unauthorized');
 
+    const clientRequestId = args.requestId?.trim() || `req_${randomHex(12)}`;
+    if (args.requestId) {
+      const existing = await ctx.db
+        .query('sessionShareRequests')
+        .withIndex('by_workspace_clientRequest', (q) =>
+          q.eq('workspaceId', args.workspaceId).eq('clientRequestId', clientRequestId)
+        )
+        .first();
+      if (existing) {
+        return {
+          requestId: existing.clientRequestId ?? clientRequestId,
+          shareRequestId: existing.requestId,
+          status: normalizeRequestStatus(existing.status, existing.expiresAt),
+          ...(existing.shareId ? { shareId: existing.shareId } : {}),
+          ...(existing.deliveryJson ? { delivery: JSON.parse(existing.deliveryJson) } : {}),
+        };
+      }
+    }
+
     const now = Date.now();
-    const requestId = `sr_${randomHex(12)}`;
+    const shareRequestId = `sr_${randomHex(12)}`;
     const expiresAt = now + 15 * 60_000;
     await ctx.db.insert('sessionShareRequests', {
-      requestId,
+      requestId: shareRequestId,
+      clientRequestId,
       workspaceId: args.workspaceId,
       sourceSessionId: args.sourceSessionId,
-      requesterUserId: key.userId,
+      sourceTurnId: args.sourceTurnId,
+      requesterUserId: args.requesterUserId ?? key.userId,
       sessionIds: args.sessionIds,
       purpose: args.purpose,
       deliveryPublicKey: args.deliveryPublicKey,
@@ -63,9 +97,9 @@ export const requestFromCli = mutation({
     });
 
     return {
-      requestId,
+      requestId: clientRequestId,
+      shareRequestId,
       status: 'pending' as const,
-      expiresAt,
     };
   },
 });
@@ -89,11 +123,10 @@ export const listRequests = query({
       sourceSessionId: r.sourceSessionId,
       sessionIds: r.sessionIds,
       purpose: r.purpose,
-      deliveryPublicKey: r.deliveryPublicKey,
       ...(r.deliveryXWingPublicKey ? { deliveryXWingPublicKey: r.deliveryXWingPublicKey } : {}),
       createdAt: r.createdAt,
       expiresAt: r.expiresAt,
-      status: Date.now() > r.expiresAt && r.status === 'pending' ? ('expired' as const) : r.status,
+      status: normalizeRequestStatus(r.status, r.expiresAt),
       ...(r.shareId ? { shareId: r.shareId } : {}),
     }));
   },
@@ -106,7 +139,8 @@ export const getRequestResultFromCli = query({
     shareRequestId: v.string(),
     sourceSessionId: v.string(),
     requesterUserId: v.string(),
-    deliveryPublicKey: v.string(),
+    deliveryXWingPublicKey: v.optional(v.string()),
+    deliveryPublicKey: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
     const key = await resolveCliApiKey(ctx, args.cliToken);
@@ -115,14 +149,24 @@ export const getRequestResultFromCli = query({
       .query('sessionShareRequests')
       .withIndex('by_requestId', (q) => q.eq('requestId', args.shareRequestId))
       .first();
-    if (!row || row.workspaceId !== args.workspaceId) {
-      return { requestId: args.shareRequestId, status: 'expired' as const, expiresAt: 0 };
+    if (
+      !row ||
+      row.workspaceId !== args.workspaceId ||
+      row.sourceSessionId !== args.sourceSessionId ||
+      (args.deliveryXWingPublicKey &&
+        row.deliveryXWingPublicKey &&
+        row.deliveryXWingPublicKey !== args.deliveryXWingPublicKey)
+    ) {
+      return {
+        requestId: args.shareRequestId,
+        shareRequestId: args.shareRequestId,
+        status: 'expired' as const,
+      };
     }
     return {
-      requestId: row.requestId,
-      status:
-        Date.now() > row.expiresAt && row.status === 'pending' ? ('expired' as const) : row.status,
-      expiresAt: row.expiresAt,
+      requestId: row.clientRequestId ?? row.requestId,
+      shareRequestId: row.requestId,
+      status: normalizeRequestStatus(row.status, row.expiresAt),
       ...(row.shareId ? { shareId: row.shareId } : {}),
       ...(row.deliveryJson ? { delivery: JSON.parse(row.deliveryJson) } : {}),
     };

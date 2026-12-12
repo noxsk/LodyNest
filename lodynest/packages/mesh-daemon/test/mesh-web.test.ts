@@ -2312,3 +2312,45 @@ test('T11: Real upstream CLI protocol conformance — connectedWorkspaces, works
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('T12: Upstream Machine RPC action classification for agent-config, git-host-control, memory, and sorbet', async () => {
+  const { classifySameAccountMachineRpcAction } = await import('../src/local-cli-bridge.ts');
+
+  assert.equal(classifySameAccountMachineRpcAction('machine/agent-config', { params: { action: 'list' } }), 'read');
+  assert.equal(
+    classifySameAccountMachineRpcAction('machine/agent-config', { params: { action: 'approvals' } }),
+    'read'
+  );
+  assert.equal(classifySameAccountMachineRpcAction('machine/agent-config', { params: { action: 'save' } }), 'execute');
+  assert.equal(
+    classifySameAccountMachineRpcAction('machine/agent-config', { params: { action: 'approve' } }),
+    'execute'
+  );
+  assert.equal(
+    classifySameAccountMachineRpcAction('machine/agent-config', { params: { action: 'delete' } }),
+    'execute'
+  );
+
+  assert.equal(classifySameAccountMachineRpcAction('machine/git-host-control', { params: { action: 'list' } }), 'read');
+  assert.equal(
+    classifySameAccountMachineRpcAction('machine/git-host-control', { params: { action: 'mr-get-details' } }),
+    'read'
+  );
+  assert.equal(
+    classifySameAccountMachineRpcAction('machine/git-host-control', { params: { action: 'upsert' } }),
+    'execute'
+  );
+  assert.equal(
+    classifySameAccountMachineRpcAction('machine/git-host-control', { params: { action: 'mr-action' } }),
+    'execute'
+  );
+
+  assert.equal(classifySameAccountMachineRpcAction('machine/memory', { params: { action: 'list', fresh: true } }), 'read');
+  assert.equal(classifySameAccountMachineRpcAction('machine/memory', { params: { action: 'create' } }), 'execute');
+  assert.equal(classifySameAccountMachineRpcAction('machine/memory', { params: { action: 'connect' } }), 'execute');
+
+  assert.equal(classifySameAccountMachineRpcAction('sorbet/host-settings-get', { params: {} }), 'read');
+  assert.equal(classifySameAccountMachineRpcAction('sorbet/host-settings-update', { params: {} }), 'execute');
+  assert.equal(classifySameAccountMachineRpcAction('sorbet/credentials-list', { params: {} }), 'read');
+  assert.equal(classifySameAccountMachineRpcAction('sorbet/credentials-set', { params: {} }), 'execute');
+});

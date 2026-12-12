@@ -758,6 +758,9 @@ export interface LoroSidebarProps {
   /** Project view: whether projects without Session rows are hidden. */
   hideEmptyProjects?: boolean;
   onHideEmptyProjectsChange?: (next: boolean) => void;
+  /** Sweep every unread row in the current task scope into a read receipt. */
+  onMarkAllRead?: () => void;
+  hasUnreadItems?: boolean;
   onOrganizeModeChange?: (mode: LoroSidebarOrganizeMode) => void;
   onChatScopeChange?: (scope: LoroSidebarChatScope) => void;
   onSelectUpdatedItem?: (id: string, tabSessionId?: string) => void;
@@ -1350,6 +1353,8 @@ export const LoroSidebar = memo(function LoroSidebar({
   onShowBranchNamesChange,
   hideEmptyProjects = true,
   onHideEmptyProjectsChange,
+  onMarkAllRead,
+  hasUnreadItems = false,
   onOrganizeModeChange,
   onChatScopeChange,
   onSelectUpdatedItem,
@@ -1542,35 +1547,6 @@ export const LoroSidebar = memo(function LoroSidebar({
     : null;
   const sessionListClassName = sessionListProps?.className;
   const chatsSessionListClassName = resolvedChatsSessionListProps?.className;
-  if (!isMobile && collapsed) {
-    return null;
-  }
-
-  // The filter trigger is a normal in-flow action on whichever section header
-  // is first — the row's items-center keeps it aligned, so no overlay or
-  // placeholder. The caller supplies the element with lifted open state so
-  // remounting the one instance at a new slot keeps an open popover open; the
-  // local fallback covers direct uses (e.g. stories) that do not pass one.
-  const sectionHeaderFilterAction = !isMobile
-    ? (desktopFilterAction ?? (
-        <SidebarFilterMenu
-          organize={organizeMode}
-          scope={chatScope}
-          onOrganizeChange={onOrganizeModeChange}
-          onScopeChange={onChatScopeChange}
-          showUpdatedProjectNames={showUpdatedProjectNames}
-          onShowUpdatedProjectNamesChange={onShowUpdatedProjectNamesChange}
-          showBranchNames={showBranchNames}
-          onShowBranchNamesChange={onShowBranchNamesChange}
-          hideEmptyProjects={hideEmptyProjects}
-          onHideEmptyProjectsChange={onHideEmptyProjectsChange}
-          labels={mergedLabels.filter}
-          side="right"
-          align="start"
-          triggerSize="mini"
-        />
-      ))
-    : null;
   const resolvedPinnedSections = useMemo<SidebarPinnedSection[]>(
     () => pinnedSections ?? [{ id: null, name: '', items: pinnedItems ?? [] }],
     [pinnedItems, pinnedSections]
@@ -1610,6 +1586,37 @@ export const LoroSidebar = memo(function LoroSidebar({
       getUpdatedItemHref,
     ]
   );
+  if (!isMobile && collapsed) {
+    return null;
+  }
+
+  // The filter trigger is a normal in-flow action on whichever section header
+  // is first — the row's items-center keeps it aligned, so no overlay or
+  // placeholder. The caller supplies the element with lifted open state so
+  // remounting the one instance at a new slot keeps an open popover open; the
+  // local fallback covers direct uses (e.g. stories) that do not pass one.
+  const sectionHeaderFilterAction = !isMobile
+    ? (desktopFilterAction ?? (
+        <SidebarFilterMenu
+          organize={organizeMode}
+          scope={chatScope}
+          onOrganizeChange={onOrganizeModeChange}
+          onScopeChange={onChatScopeChange}
+          showUpdatedProjectNames={showUpdatedProjectNames}
+          onShowUpdatedProjectNamesChange={onShowUpdatedProjectNamesChange}
+          showBranchNames={showBranchNames}
+          onShowBranchNamesChange={onShowBranchNamesChange}
+          hideEmptyProjects={hideEmptyProjects}
+          onHideEmptyProjectsChange={onHideEmptyProjectsChange}
+          onMarkAllRead={onMarkAllRead}
+          hasUnreadItems={hasUnreadItems}
+          labels={mergedLabels.filter}
+          side="right"
+          align="start"
+          triggerSize="mini"
+        />
+      ))
+    : null;
   // An empty user section still renders: it is where conversations get dragged to.
   const hasPinnedItems = resolvedPinnedSections.some(
     (section) => section.id !== null || section.items.length > 0
@@ -2180,6 +2187,9 @@ export const LoroSidebar = memo(function LoroSidebar({
                     headerAction={sectionHeaderFilterAction ?? undefined}
                     actions={pinSectionActions}
                     onDropIntoFocus={organizeMode === 'status' ? onDropFocusItem : undefined}
+                    onSettleSectionItem={
+                      organizeMode === 'status' ? onSettleUpdatedItem : undefined
+                    }
                     emptyTitle={mergedLabels.updated.emptyTitle}
                     emptyDescription={mergedLabels.updated.emptyDescription}
                     listProps={pinnedListProps}
@@ -2442,6 +2452,8 @@ export const LoroSidebar = memo(function LoroSidebar({
               onShowBranchNamesChange={onShowBranchNamesChange}
               hideEmptyProjects={hideEmptyProjects}
               onHideEmptyProjectsChange={onHideEmptyProjectsChange}
+              onMarkAllRead={onMarkAllRead}
+              hasUnreadItems={hasUnreadItems}
               labels={mergedLabels.filter}
             />
           ) : null}

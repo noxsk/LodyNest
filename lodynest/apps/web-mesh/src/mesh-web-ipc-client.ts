@@ -20,15 +20,41 @@ import { getMeshWebBridgeClient } from './ws-bridge-client';
 export type IpcServices = ElectronIpcServices;
 
 export type LodyIpcInvokeBridge = {
+  nativeWorkspaceMeta?: boolean;
   invoke: (channel: string, ...args: unknown[]) => Promise<unknown>;
+  on?: (channel: string, listener: (payload: unknown) => void) => () => void;
+  send?: (channel: string, payload?: unknown) => void;
 };
 
-const DISABLED_PREFIXES = ['terminal.', 'publicBrowser.', 'updater.', 'e2ee.', 'auth.', 'storageGuard.'];
+let ipcBridgeOverride: LodyIpcInvokeBridge | null = null;
+
+export function setElectronIpcBridgeOverride(bridge: LodyIpcInvokeBridge | null): void {
+  ipcBridgeOverride = bridge;
+}
+
+export function getElectronIpcBridgeOverride(): LodyIpcInvokeBridge | null {
+  return ipcBridgeOverride;
+}
+
+export function hasNativeWorkspaceMetaBridge(): boolean {
+  return false;
+}
+
+const DISABLED_PREFIXES = [
+  'terminal.',
+  'publicBrowser.',
+  'updater.',
+  'e2ee.',
+  'auth.',
+  'storageGuard.',
+  'syncLogs.',
+];
 const DISABLED_EXACT = new Set([
   'localProjects.selectDirectory',
   'app.revealLocalPath',
   'app.openInIde',
   'app.relaunchForNativeEngine',
+  'app.relaunchForAppServerCutover',
   'app.revealTodayWindow',
   'app.updateTodayCompanion',
   'app.setActiveTodayWorkspace',
@@ -151,7 +177,61 @@ function handleLocalBrowserChannel(channel: string, args: unknown[]): { handled:
   if (channel === 'app.getNativeEngineSwitch') {
     return {
       handled: true,
-      value: Promise.resolve({ supported: false, enabled: false, effective: false, needsRelaunch: false }),
+      value: Promise.resolve({
+        enabled: false,
+        source: 'default',
+        setting: null,
+        settingAvailable: false,
+        nextSource: 'default',
+        restartRequired: false,
+      }),
+    };
+  }
+  if (channel === 'app.getAppServerCutoverSwitch' || channel === 'app.setAppServerCutoverEnabled') {
+    return {
+      handled: true,
+      value: Promise.resolve({
+        enabled: false,
+        source: 'default',
+        setting: null,
+        settingAvailable: false,
+        nextSource: 'default',
+        restartRequired: false,
+        modules: {
+          workspaceMeta: false,
+          roostSessions: false,
+          todayBridge: false,
+          e2eeRuntime: false,
+        },
+      }),
+    };
+  }
+  if (channel === 'app.getAppServerBridgeStatus') {
+    return {
+      handled: true,
+      value: Promise.resolve({
+        cutoverEnabled: false,
+        active: false,
+        bridgeReady: false,
+        hostControlActive: false,
+        accountEpoch: 0,
+        workspaceEpoch: 0,
+        source: 'default',
+        modules: {
+          workspaceMeta: false,
+          roostSessions: false,
+          todayBridge: false,
+          e2eeRuntime: false,
+        },
+        ownership: 'none',
+        serverInstanceId: null,
+        connectionEpoch: null,
+        upgradeState: 'idle',
+        upgradeMessage: null,
+        activeAgentTurns: null,
+        runningServerVersion: null,
+        targetServerVersion: null,
+      }),
     };
   }
   if (channel === 'app.reportNativeEngineRemote') {

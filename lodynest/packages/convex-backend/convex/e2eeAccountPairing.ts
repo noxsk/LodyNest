@@ -1,5 +1,5 @@
 import { mutation, query } from './_generated/server';
-import { v } from 'convex/values';
+import { ConvexError, v } from 'convex/values';
 import { randomHex, requireE2eeDeviceAccess } from './lib/e2eeAuth';
 import { requireAuthenticatedUser } from './lib/session';
 
@@ -17,32 +17,63 @@ export const submit = mutation({
   },
   handler: async (ctx, args) => {
     const user = await requireAuthenticatedUser(ctx);
-    const existing = await ctx.db
-      .query('e2eeAccountPairings')
-      .withIndex('by_account_lookup', (q) =>
-        q.eq('accountId', user.userId).eq('lookupId', args.lookupId)
-      )
-      .first();
+    const normalizedRequestHex = args.requestHex.toLowerCase();
+    const normalizedRequestTagHex = args.requestTagHex.toLowerCase();
+    const now = Date.now();
 
-    if (existing) {
-      return {
-        requestId: existing.requestId,
-        status: existing.status,
-        deviceName: existing.deviceName,
-        approximateLocation: existing.approximateLocation ?? null,
-        requestedAt: existing.requestedAt,
-        expiresAt: existing.expiresAt,
-      };
+    if (args.direction === 'approver-shows') {
+      // Approver-shown QR codes are unique across accounts: once used or ended, only a new one works.
+      const existingByLookup = await ctx.db
+        .query('e2eeAccountPairings')
+        .withIndex('by_lookupId', (q) => q.eq('lookupId', args.lookupId))
+        .first();
+      if (existingByLookup) {
+        const samePendingRequest =
+          existingByLookup.accountId === user.userId &&
+          existingByLookup.direction === 'approver-shows' &&
+          existingByLookup.requestHex === normalizedRequestHex &&
+          existingByLookup.requestTagHex === normalizedRequestTagHex &&
+          existingByLookup.status === 'pending' &&
+          existingByLookup.expiresAt > now;
+        if (samePendingRequest) {
+          return {
+            requestId: existingByLookup.requestId,
+            status: existingByLookup.status,
+            deviceName: existingByLookup.deviceName,
+            approximateLocation: existingByLookup.approximateLocation ?? null,
+            requestedAt: existingByLookup.requestedAt,
+            expiresAt: existingByLookup.expiresAt,
+          };
+        }
+        throw new ConvexError({ code: 'e2ee_account_pairing_conflict' });
+      }
+    } else {
+      const existing = await ctx.db
+        .query('e2eeAccountPairings')
+        .withIndex('by_account_lookup', (q) =>
+          q.eq('accountId', user.userId).eq('lookupId', args.lookupId)
+        )
+        .first();
+
+      if (existing) {
+        return {
+          requestId: existing.requestId,
+          status: existing.status,
+          deviceName: existing.deviceName,
+          approximateLocation: existing.approximateLocation ?? null,
+          requestedAt: existing.requestedAt,
+          expiresAt: existing.expiresAt,
+        };
+      }
     }
 
-    const now = Date.now();
     const requestId = `ap_${randomHex(12)}`;
     await ctx.db.insert('e2eeAccountPairings', {
       requestId,
       accountId: user.userId,
       lookupId: args.lookupId,
-      requestHex: args.requestHex.toLowerCase(),
-      requestTagHex: args.requestTagHex.toLowerCase(),
+      requestHex: normalizedRequestHex,
+      requestTagHex: normalizedRequestTagHex,
       direction: args.direction,
       deviceName: args.deviceName,
       status: 'pending',

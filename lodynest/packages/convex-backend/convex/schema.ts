@@ -176,15 +176,18 @@ export default defineSchema({
 
   sessionShareRequests: defineTable({
     requestId: v.string(),
+    clientRequestId: v.optional(v.string()),
     workspaceId: v.string(),
     sourceSessionId: v.string(),
+    sourceTurnId: v.optional(v.string()),
     requesterUserId: v.string(),
     sessionIds: v.array(v.string()),
     purpose: v.string(),
-    deliveryPublicKey: v.string(),
+    deliveryPublicKey: v.optional(v.string()),
     deliveryXWingPublicKey: v.optional(v.string()),
     status: v.union(
       v.literal('pending'),
+      v.literal('confirmed'),
       v.literal('approved'),
       v.literal('rejected'),
       v.literal('cancelled'),
@@ -197,6 +200,7 @@ export default defineSchema({
     expiresAt: v.number(),
   })
     .index('by_requestId', ['requestId'])
+    .index('by_workspace_clientRequest', ['workspaceId', 'clientRequestId'])
     .index('by_workspace_session', ['workspaceId', 'sourceSessionId']),
 
   sessionShares: defineTable({
@@ -387,6 +391,7 @@ export default defineSchema({
     expiresAt: v.number(),
   })
     .index('by_account', ['accountId'])
+    .index('by_lookupId', ['lookupId'])
     .index('by_account_lookup', ['accountId', 'lookupId'])
     .index('by_account_requestId', ['accountId', 'requestId']),
 

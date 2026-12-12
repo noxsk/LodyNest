@@ -29,7 +29,11 @@ import type {
 import type { Logger } from '@/utils/logger';
 import { captureMessage } from '@/instrument';
 import type { SessionDocument } from '@/lib/loro/doc';
-import type { SessionBackend } from '@/session/session-backend';
+import type {
+  SessionBackend,
+  SessionHistoryReadPort,
+  SessionHistoryWritePort,
+} from '@/session/session-backend';
 import type { SessionPlanEntry } from '@lody/shared';
 import { deriveLocationsFromToolCallContent } from './tool-call-history';
 import { buildMessageContentFromNotification } from './history-apply';
@@ -42,9 +46,10 @@ export {
 } from './history-apply';
 
 type ACPHistoryCallbacksBackend = Pick<
-  SessionBackend,
-  'readHistoryCount' | 'readHistoryDirectory' | 'readTurn' | 'applyAgentBatch' | 'setPlan'
->;
+  SessionHistoryReadPort,
+  'readHistoryCount' | 'readHistoryDirectory' | 'readTurn'
+> &
+  Pick<SessionHistoryWritePort, 'applyAgentBatch' | 'setPlan'>;
 
 /**
  * Production SessionDocuments are always bound during initialization. Keep a
@@ -95,6 +100,10 @@ type ToolCallAccumulator = {
   editDiffsByPath?: Map<string, { oldText?: string; newText: string; isCreate: boolean }>;
   /** Edit-tool `old_string`/`new_string` from an in-progress update's rawInput. */
   editReplacement?: { oldString: string; newString: string };
+  /** Retained `rawInput` record from non-terminal edit tool notifications. */
+  editRawInput?: Record<string, unknown>;
+  /** Retained file locations from non-terminal edit tool notifications. */
+  editLocations?: Array<{ path: string }>;
 };
 
 type EnrichmentState = Map<string, ToolCallAccumulator>;
@@ -888,14 +897,29 @@ const enrichNotificationBatch = (
         typeof rawInputRecord.old_string === 'string' &&
         typeof rawInputRecord.new_string === 'string'
           ? { oldString: rawInputRecord.old_string, newString: rawInputRecord.new_string }
-          : undefined;
-      if (diffs.length > 0 || replacement !== undefined) {
+          : rawInputRecord !== undefined &&
+              typeof rawInputRecord.oldText === 'string' &&
+              typeof rawInputRecord.newText === 'string'
+            ? { oldString: rawInputRecord.oldText, newString: rawInputRecord.newText }
+            : undefined;
+      const updateLocations = Array.isArray(update.locations)
+        ? update.locations.filter((loc): loc is { path: string } =>
+            Boolean(loc && typeof loc.path === 'string' && loc.path.trim().length > 0)
+          )
+        : [];
+      const remembersEditPayload =
+        (update.kind === 'edit' || state.get(id)?.kind === 'edit') &&
+        (rawInputRecord !== undefined || updateLocations.length > 0);
+      if (diffs.length > 0 || replacement !== undefined || remembersEditPayload) {
         let acc = state.get(id);
         if (!acc) {
           acc = { parsedInput: {} };
           state.set(id, acc);
         }
+        if (update.kind === 'edit') acc.kind = 'edit';
         if (replacement !== undefined) acc.editReplacement = replacement;
+        if (rawInputRecord !== undefined) acc.editRawInput = rawInputRecord;
+        if (updateLocations.length > 0) acc.editLocations = updateLocations;
         for (const diff of diffs) {
           if (typeof diff.path !== 'string' || typeof diff.newText !== 'string') continue;
           acc.editDiffsByPath ??= new Map();
@@ -1412,7 +1436,8 @@ const triggerEditCallbacksFromNotifications = async (
       (update as { readonly rawOutput?: unknown }).rawOutput ??
         (update as { readonly rawInput?: unknown }).rawInput
     );
-    if (update.kind !== 'edit' && !hasDiffContent && evidenceByPath.size === 0) continue;
+    const effectiveKind = update.kind ?? acc?.kind;
+    if (effectiveKind !== 'edit' && !hasDiffContent && evidenceByPath.size === 0) continue;
 
     // Edit-tool replacement pair: a fragment-level old/new string the capture side can verify
     // against disk to reconstruct the full pre-image. Kimi puts it on the completed update's
@@ -1427,7 +1452,11 @@ const triggerEditCallbacksFromNotifications = async (
       typeof rawInputRecord.old_string === 'string' &&
       typeof rawInputRecord.new_string === 'string'
         ? { oldString: rawInputRecord.old_string, newString: rawInputRecord.new_string }
-        : acc?.editReplacement;
+        : rawInputRecord !== undefined &&
+            typeof rawInputRecord.oldText === 'string' &&
+            typeof rawInputRecord.newText === 'string'
+          ? { oldString: rawInputRecord.oldText, newString: rawInputRecord.newText }
+          : acc?.editReplacement;
 
     // Only omission reuses the earlier list; an explicit list replaces it wholly.
     const diffBlocks = new Map<string, { oldText?: string; newText: string; isCreate: boolean }>(
@@ -1463,6 +1492,47 @@ const triggerEditCallbacksFromNotifications = async (
         ...(isCreate ? {} : { contentNewText: newText }),
         ...(replacement === undefined ? {} : replacement),
       });
+    }
+
+    if (evidenceByPath.size === 0 && effectiveKind === 'edit') {
+      const effectiveRawInput = rawInputRecord ?? acc?.editRawInput;
+      const rawOutput = (update as { readonly rawOutput?: unknown }).rawOutput;
+      const rawOutputRecord =
+        rawOutput && typeof rawOutput === 'object' && !Array.isArray(rawOutput)
+          ? (rawOutput as Record<string, unknown>)
+          : undefined;
+      const inputPath =
+        typeof effectiveRawInput?.path === 'string' && effectiveRawInput.path.trim().length > 0
+          ? effectiveRawInput.path.trim()
+          : typeof rawOutputRecord?.path === 'string' && rawOutputRecord.path.trim().length > 0
+            ? rawOutputRecord.path.trim()
+            : (update.locations ?? acc?.editLocations)?.find(
+                (loc) => typeof loc?.path === 'string' && loc.path.trim().length > 0
+              )?.path;
+      if (inputPath) {
+        const editsList = Array.isArray(effectiveRawInput?.edits)
+          ? effectiveRawInput.edits.filter((entry): entry is { oldText: string; newText: string } =>
+              Boolean(
+                entry &&
+                typeof entry === 'object' &&
+                typeof (entry as { oldText?: unknown }).oldText === 'string' &&
+                typeof (entry as { newText?: unknown }).newText === 'string'
+              )
+            )
+          : undefined;
+        const singleEdit =
+          editsList && editsList.length === 1
+            ? { oldString: editsList[0]!.oldText, newString: editsList[0]!.newText }
+            : replacement;
+        const writtenContent =
+          typeof effectiveRawInput?.content === 'string' ? effectiveRawInput.content : undefined;
+        evidenceByPath.set(inputPath, {
+          path: inputPath,
+          changeType: 'update',
+          ...(writtenContent !== undefined ? { contentNewText: writtenContent } : {}),
+          ...(singleEdit !== undefined ? singleEdit : {}),
+        });
+      }
     }
 
     if (evidenceByPath.size === 0) continue;
@@ -1580,7 +1650,7 @@ const createAssistantHistoryEntry = (id: string): SessionHistoryInput => ({
 export type ThreadGoalHistoryOptions = {
   targetEntryId?: string;
   createId?: () => string;
-  backend?: Pick<SessionBackend, 'applyHistoryAction'>;
+  backend?: Pick<SessionHistoryWritePort, 'applyHistoryAction'>;
 };
 
 export const upsertThreadGoalInHistory = async (
@@ -1612,7 +1682,7 @@ export const upsertThreadGoalInHistory = async (
 export const clearThreadGoalFromHistory = async (
   doc: SessionDocument,
   threadId: string,
-  options: { backend?: Pick<SessionBackend, 'applyHistoryAction'> } = {}
+  options: { backend?: Pick<SessionHistoryWritePort, 'applyHistoryAction'> } = {}
 ): Promise<void> => {
   // Mark the goal as cleared in-place so the snapshot remains visible until a new
   // goal arrives. The previous behavior removed the entry entirely, which made
@@ -1635,7 +1705,7 @@ export const ensurePermissionRequestOnToolCall = async (
   requestId: string,
   request: RequestPermissionRequest,
   _model?: ModelInfo,
-  backend?: Pick<SessionBackend, 'applyHistoryAction'>
+  backend?: Pick<SessionHistoryWritePort, 'applyHistoryAction'>
 ): Promise<boolean> => {
   const action = {
     kind: 'permission-request',
@@ -1654,7 +1724,7 @@ export const updatePermissionOutcomeInHistory = async (
   requestId: string,
   outcome: RequestPermissionResponse['outcome'],
   logger: Logger,
-  backend?: Pick<SessionBackend, 'respondPermission'>
+  backend?: Pick<SessionHistoryWritePort, 'respondPermission'>
 ): Promise<boolean> => {
   // Domain command instead of a whole-history callback: the adapter locates the
   // matching tool call by request id and writes only that turn's outcome.

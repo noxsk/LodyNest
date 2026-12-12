@@ -504,22 +504,9 @@ export const inspectMachineGitIdentity = (
 };
 
 /**
- * Commit identity resolution:
- *
- * - When `injectEnv` is `false` (default):
- *   - Applies to all sessions (both own machines and shared/remote machines).
- *   - Never exports `GIT_AUTHOR_*` / `GIT_COMMITTER_*` and never falls back to `LodyAI`;
- *     Git resolves author/committer natively from repository and host config.
- * - When `injectEnv` is `true`:
- *   - On the requester's own machine (`preferMachineIdentity = true`):
- *     - `overrideMyMachine = true`: always export the configured Lody identity (beats both
- *       host and repository config); fall back to machine config -> LodyAI only if unavailable.
- *     - `overrideMyMachine = false` (default): prefer native machine/repository Git config
- *       (ignoring untrusted Lody shared-clone repo config); if unconfigured, fall back to
- *       the configured Lody identity -> LodyAI.
- *   - On another member's or shared machine (`preferMachineIdentity = false`):
- *     - Never read or inherit machine Git config.
- *     - Always export the requester's configured Lody identity, or fall back to LodyAI.
+ * Resolves session Git commit identity: when `injectEnv` is false (default), never exports
+ * `GIT_AUTHOR_*`/`GIT_COMMITTER_*`; when true, prefers owner machine config unless overridden,
+ * and always exports configured Lody identity (or LodyAI fallback) on shared machines.
  */
 export const resolveSessionGitIdentity = (
   requested: GitIdentityAccountProfile,

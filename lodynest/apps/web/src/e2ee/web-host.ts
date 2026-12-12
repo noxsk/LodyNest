@@ -14,6 +14,7 @@ import { browserClientCustody } from '@lody/e2ee-core/adapters/browser-custody';
 import { indexedDbClientStores } from '@lody/e2ee-core/adapters/indexeddb';
 import { LedgerFeedStore, WorkspaceScope } from '@lody/e2ee-core/services';
 import { verifyPersonalOffer } from '@lody/e2ee-client';
+import { browserDeviceLabel } from '@lody/shared/e2ee-device-notes';
 import { normalizeHttpsOrigin } from '@lody/shared/e2ee-remote-pairing';
 import type {
   E2eeRuntimeFactory,
@@ -133,6 +134,7 @@ export function webPersonalHost(
       },
       relay: pairingPorts.relay,
       deviceName: webDeviceLabel(),
+      deviceLabel: () => (typeof navigator !== 'undefined' ? browserDeviceLabel(navigator) : undefined),
       appendRecord: pairingPorts.appendRecord,
       historyBatch: pairingPorts.historyBatch,
       appendRecordsBatch: pairingPorts.appendRecordsBatch,

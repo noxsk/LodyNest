@@ -35,6 +35,7 @@ import { settingContainerClass } from '@/components/settings';
 import { OpenSourceAttributionsDialog } from '@/components/settings/open-source-attributions-dialog';
 import { JoinCommunityDialog } from '@/components/settings/join-community-dialog';
 import { UsageSharingRow } from '@/components/settings/usage-sharing-row';
+import { SyncDiagnosticsRow } from '@/components/settings/sync-diagnostics-row';
 import { useElectronUpdaterState } from '@/hooks/use-electron-updater-state';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { collectClientBuildInfo } from '@/lib/client-build-info';
@@ -851,6 +852,7 @@ export function AboutSettingsComponent() {
           onTriggerDoubleClick={() => setDeveloperModeRevealed(true)}
         />
         <UsageSharingRow />
+        <SyncDiagnosticsRow deploymentMode="lody-selfhost" />
       </CompactSection>
 
       {/* 4. Preserved upstream Early Access & Beta feature toggles */}

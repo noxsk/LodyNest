@@ -20,19 +20,62 @@ import type { LocalSessionControlRequest, LocalSessionControlResponse } from '@l
 import { LocalSessionControlResponseSchema } from '@lody/shared/message-schemas';
 import {
   createLodyIpcProxy as upstreamCreateLodyIpcProxy,
+  getElectronIpcBridgeOverride as upstreamGetElectronIpcBridgeOverride,
   getPublicBrowserBridge as upstreamGetPublicBrowserBridge,
+  hasNativeWorkspaceMetaBridge as upstreamHasNativeWorkspaceMetaBridge,
   onIpcEvent as upstreamOnIpcEvent,
   sendIpc as upstreamSendIpc,
+  setElectronIpcBridgeOverride as upstreamSetElectronIpcBridgeOverride,
   type IpcServices,
   type LodyIpcInvokeBridge,
 } from '@lody-upstream/lib/electron-ipc-client';
 import { getDesktopBridge } from '../../web/src/desktop-bridge';
 
 export type { IpcServices, LodyIpcInvokeBridge };
-export { upstreamCreateLodyIpcProxy as createLodyIpcProxy };
+export {
+  upstreamCreateLodyIpcProxy as createLodyIpcProxy,
+  upstreamGetElectronIpcBridgeOverride as getElectronIpcBridgeOverride,
+  upstreamHasNativeWorkspaceMetaBridge as hasNativeWorkspaceMetaBridge,
+  upstreamSetElectronIpcBridgeOverride as setElectronIpcBridgeOverride,
+};
 
 function isMeshWorkspaceId(value: unknown): boolean {
   return typeof value === 'string' && value.startsWith('mesh:');
+}
+
+function extractNativeWorkspaceMetaWorkspaceId(args: unknown[]): string | null {
+  const first = args[0];
+  if (typeof first === 'string') return first;
+  if (first && typeof first === 'object' && 'workspaceId' in first) {
+    const ws = (first as { workspaceId?: unknown }).workspaceId;
+    return typeof ws === 'string' ? ws : null;
+  }
+  return null;
+}
+
+/**
+ * Remote Mesh workspaces (`mesh:<prefix>:<wsId>`) live on a peer machine and sync over
+ * Data Plane v7 rather than this device's local native `loro-repo-rs` host process.
+ * Returning `false` on capability probes keeps remote Mesh workspaces cleanly on Mesh
+ * Data Plane v7 while local `lw_*` workspaces use full native Meta & native Roost.
+ */
+function resolveMeshNativeWorkspaceMetaFallback(
+  channel: string,
+  args: unknown[]
+): { handled: true; value: unknown } | { handled: false } {
+  if (!channel.startsWith('nativeWorkspaceMeta.')) return { handled: false };
+  const workspaceId = extractNativeWorkspaceMetaWorkspaceId(args);
+  if (!isMeshWorkspaceId(workspaceId)) return { handled: false };
+  if (
+    channel === 'nativeWorkspaceMeta.available' ||
+    channel === 'nativeWorkspaceMeta.roostSupported' ||
+    channel === 'nativeWorkspaceMeta.ownsTodayPages' ||
+    channel === 'nativeWorkspaceMeta.needsLegacy' ||
+    channel === 'nativeWorkspaceMeta.needsLegacyDoc'
+  ) {
+    return { handled: true, value: false };
+  }
+  return { handled: false };
 }
 
 function shouldRouteInvokeOverMesh(channel: string, args: unknown[]): boolean {
@@ -67,9 +110,17 @@ function shouldRouteInvokeOverMesh(channel: string, args: unknown[]): boolean {
 
 const hybridBridge: LodyIpcInvokeBridge = {
   invoke: async (channel: string, ...args: unknown[]) => {
+    const nativeFallback = resolveMeshNativeWorkspaceMetaFallback(channel, args);
+    if (nativeFallback.handled) {
+      return nativeFallback.value;
+    }
     const desktop = getDesktopBridge();
     if (desktop?.meshIpcInvoke && shouldRouteInvokeOverMesh(channel, args)) {
       return await desktop.meshIpcInvoke(channel, args);
+    }
+    const override = upstreamGetElectronIpcBridgeOverride();
+    if (override) {
+      return await override.invoke(channel, ...args);
     }
     const rawIpc = typeof window !== 'undefined' ? window.ipc : null;
     if (!rawIpc) {
@@ -82,7 +133,9 @@ const hybridBridge: LodyIpcInvokeBridge = {
 let cachedServices: IpcServices | null = null;
 
 export function getIpcServices(): IpcServices | null {
-  if (typeof window === 'undefined' || !window.ipc) return null;
+  if (typeof window === 'undefined' || (!window.ipc && !upstreamGetElectronIpcBridgeOverride())) {
+    return null;
+  }
   if (!cachedServices) {
     cachedServices = upstreamCreateLodyIpcProxy<IpcServices>(hybridBridge);
   }

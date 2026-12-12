@@ -23,21 +23,33 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  ShieldCheck,
   Trash2,
+  X,
 } from 'lucide-react';
 import { Input, Select } from '@lody/ui';
 
-import { describeMcpServer, type MachineId, type WorkspaceMcpServerMeta } from '@lody/shared';
+import {
+  describeMcpServer,
+  machineSupportsProviderSetupProtocol,
+  type MachineId,
+  type WorkspaceMcpServerMeta,
+} from '@lody/shared';
 
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import { SearchableSelect } from '@/components/shared/searchable-select';
 import { useScopedMcpDefaults } from '@/hooks/use-scoped-mcp-defaults';
 import { useWorkspaceMcpCatalog } from '@/hooks/use-workspace-mcp-catalog';
 import { AcpAuthenticationPanel } from '@/components/settings/acp-authentication-panel';
+import { formatRuntimeProgress } from '@/components/settings/provider-setup-row';
+import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
+import { useMachineAcpBinaryProgress } from '@/hooks/use-machine-acp-binary-progress';
+import { useMachineOnlineStatus } from '@/hooks/use-machine-online-status';
 
 import {
   AUTONOMY,
   // GUARDED_ACTIONS,
+  providerAppearance,
   providerRows,
   type AuthenticationMethod,
   type Autonomy,
@@ -178,6 +190,204 @@ function lockedReason(state: HarnessState, t: TFunction): string {
       );
 }
 
+/**
+ * The one place this page explains Lody Agent setup on the selected machine.
+ * Setup is machine-shared state, not a property of whichever provider row
+ * was clicked last, so its status, failure code and recovery actions live
+ * here, above the groups, with the machine named. Provider rows only record
+ * which sign-in to auto-start when setup reaches awaiting-auth.
+ */
+function ProviderSetupNotice({
+  machineName,
+  needsSetup,
+  selectedProviderName,
+}: {
+  machineName: string;
+  needsSetup: boolean;
+  selectedProviderName?: string;
+}) {
+  const { t } = useTranslation();
+  const bootstrap = useProviderBootstrap();
+  const { machine } = useHarnessMachine();
+  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const setup = bootstrap?.setup;
+  const progressRuntime =
+    runtime && typeof runtime.subscribeMachineAcpBinaryProgress === 'function' ? runtime : null;
+  const runtimeProgress = useMachineAcpBinaryProgress(
+    progressRuntime,
+    setup?.machineId ?? null,
+    setup?.config.agentType ?? null
+  );
+  const onlineStatus = useMachineOnlineStatus(setup?.machineId);
+  const [removing, setRemoving] = useState(false);
+  if (!bootstrap) return null;
+  const title = t('harness.bootstrap.title', 'Lody Agent on {{name}}', { name: machineName });
+  const removeButton = setup ? (
+    <Button
+      size="sm"
+      variant="ghost"
+      disabled={removing}
+      onClick={() => {
+        setRemoving(true);
+        void bootstrap.removeSetup().finally(() => setRemoving(false));
+      }}
+    >
+      <Trash2 size={13} />{' '}
+      {setup.status === 'failed'
+        ? t('harness.bootstrap.removeSetup', 'Remove setup')
+        : t('harness.bootstrap.cancelSetup', 'Cancel setup')}
+    </Button>
+  ) : null;
+  if (!setup) {
+    if (bootstrap.failed) {
+      return (
+        <NoticeBanner
+          tone="danger"
+          role="alert"
+          title={title}
+          action={
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={bootstrap.busy}
+              onClick={() =>
+                void bootstrap.prepare(bootstrap.selectedProvider, bootstrap.selectedMethod)
+              }
+            >
+              {bootstrap.busy ? <Spinner size={13} /> : null} {t('common.retry', 'Retry')}
+            </Button>
+          }
+        >
+          {bootstrap.error ? <>{bootstrap.error.replace(/[.。]\s*$/, '')}. </> : null}
+          {t(
+            'harness.bootstrap.failedOnMachine',
+            'Could not complete setup action on {{name}}. Try again.',
+            { name: machineName }
+          )}
+        </NoticeBanner>
+      );
+    }
+    if (!needsSetup || !bootstrap.supported) return null;
+    return (
+      <NoticeBanner tone="info" title={title}>
+        {t(
+          'harness.bootstrap.needsSetup',
+          'Adding a key first sets up Lody Agent on {{name}}: it downloads its runtime and checks it on that machine, then the key field opens here.',
+          { name: machineName }
+        )}
+      </NoticeBanner>
+    );
+  }
+  let body: ReactNode;
+  switch (setup.status) {
+    case 'queued':
+      body =
+        machine && !machineSupportsProviderSetupProtocol(machine)
+          ? t(
+              'settings.agent.setup.unsupportedTarget',
+              'Update Lody on the target machine to finish this provider setup.'
+            )
+          : onlineStatus === 'offline'
+            ? t(
+                'settings.agent.setup.machineOffline',
+                'Waiting for the target machine to come online…'
+              )
+            : t('settings.agent.setup.queued', 'Waiting for {{name}}…', { name: machineName });
+      break;
+    case 'preparing-runtime':
+      body = runtimeProgress
+        ? formatRuntimeProgress(t, runtimeProgress)
+        : t('settings.agent.setup.preparingRuntime', 'Downloading the agent runtime…');
+      break;
+    case 'verifying':
+      body = t(
+        'settings.agent.setup.verifying',
+        'Checking credentials and provider access… on {{name}}',
+        { name: machineName }
+      );
+      break;
+    case 'awaiting-auth':
+      body = (
+        <>
+          {t(
+            'settings.agent.setup.awaitingAuthOnMachine',
+            'Lody Agent is ready on {{name}}. Sign in to finish this provider setup.',
+            { name: machineName }
+          )}
+          {selectedProviderName
+            ? ` ${t('harness.bootstrap.awaitingAuthProvider', 'Enter your credentials in the {{provider}} row below.', { provider: selectedProviderName })}`
+            : null}
+        </>
+      );
+      break;
+    case 'failed':
+      body = (
+        <>
+          {setup.failureCode === 'runtime-unavailable'
+            ? t(
+                'harness.bootstrap.runtimeUnavailableOnMachine',
+                "Lody Agent can't run on {{name}}: its runtime or a system dependency it needs (such as bubblewrap, socat, or ripgrep) is missing or unsupported there. Fix {{name}} first; retrying alone won't help.",
+                { name: machineName }
+              )
+            : setup.failureCode === 'runtime-install-failed'
+              ? t(
+                  'harness.bootstrap.runtimeInstallFailedOnMachine',
+                  "The Lody Agent runtime couldn't be downloaded on {{name}}. Check that machine's connection, then try again.",
+                  { name: machineName }
+                )
+              : t(
+                  'harness.bootstrap.verificationFailedOnMachine',
+                  "Lody Agent on {{name}} didn't pass verification: it may not have started, timed out, or returned no models. This isn't about an API key in a provider row. Check {{name}}, then try again.",
+                  { name: machineName }
+                )}
+          {setup.failureCode ? (
+            <span {...stylex.props(parts.provMeta)}>
+              {' '}
+              {t('harness.bootstrap.failureCode', 'Failure code: {{code}}', {
+                code: setup.failureCode,
+              })}
+            </span>
+          ) : null}
+        </>
+      );
+      break;
+    default:
+      body = setup.status satisfies never;
+  }
+  const failed = setup.status === 'failed';
+  return (
+    <NoticeBanner
+      tone={failed ? 'danger' : setup.status === 'awaiting-auth' ? 'info' : 'neutral'}
+      role={failed ? 'alert' : 'status'}
+      title={title}
+      action={
+        <>
+          {failed ? (
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={bootstrap.busy}
+              onClick={() =>
+                void bootstrap.prepare(bootstrap.selectedProvider, bootstrap.selectedMethod)
+              }
+            >
+              {bootstrap.busy ? <Spinner size={13} /> : null}{' '}
+              {setup.failureCode === 'runtime-unavailable'
+                ? t('harness.bootstrap.retryAfterFix', 'Retry after fixing {{name}}', {
+                    name: machineName,
+                  })
+                : t('common.retry', 'Retry')}
+            </Button>
+          ) : null}
+          {removeButton}
+        </>
+      }
+    >
+      {body}
+    </NoticeBanner>
+  );
+}
+
 export function ProvidersPanel() {
   return (
     <ProviderBootstrap>
@@ -275,6 +485,14 @@ function ProvidersContent() {
         </NoticeBanner>
       ) : null}
 
+      <ProviderSetupNotice
+        machineName={machineName}
+        needsSetup={state.status === 'no-agent'}
+        selectedProviderName={
+          allProviders.find((provider) => provider.id === bootstrap?.selectedProvider)?.name
+        }
+      />
+
       {isLoading && !hasAnyRows && !adding ? (
         <SkeletonRows
           count={4}
@@ -310,34 +528,9 @@ function ProvidersContent() {
                 </span>
               ) : null}
             </header>
-            {group.kind === 'custom' &&
-            managementTarget &&
-            bootstrap?.setup?.status === 'failed' ? (
-              <NoticeBanner
-                tone="danger"
-                role="alert"
-                action={
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    disabled={bootstrap.busy}
-                    onClick={() => void bootstrap.prepare(null, null)}
-                  >
-                    {t('common.retry', 'Retry')}
-                  </Button>
-                }
-              >
-                {t('harness.bootstrap.failed', 'Could not complete setup action. Try again.')}
-              </NoticeBanner>
-            ) : null}
             <div {...stylex.props(parts.list)}>
               {providers.map((provider, index) => (
-                <ProviderRow
-                  key={provider.id}
-                  provider={provider}
-                  ruled={index > 0}
-                  showSetupFailure={!adding}
-                />
+                <ProviderRow key={provider.id} provider={provider} ruled={index > 0} />
               ))}
               {customs.map((custom, index) => (
                 <CustomRow
@@ -396,27 +589,57 @@ function SignInAction({
   const { t } = useTranslation();
   const target = useSorbetTarget();
   const bootstrap = useProviderBootstrap();
+  const { machine } = useHarnessMachine();
   const setup = bootstrap?.setup;
   const authTarget =
     target ??
     (setup?.status === 'awaiting-auth'
       ? { machineId: setup.machineId, configId: setup.config.id, config: setup.config }
       : null);
-  if (!authTarget)
+  if (!authTarget) {
+    const machineName =
+      machine?.name || machine?.id || t('harness.device.thisMachine', 'this machine');
+    const selected =
+      bootstrap?.selectedProvider === provider.id && bootstrap.selectedMethod === method.id;
+    const settingUp = !!setup && setup.status !== 'failed';
+    const showSpinner =
+      selected &&
+      (bootstrap?.busy ||
+        setup?.status === 'queued' ||
+        setup?.status === 'preparing-runtime' ||
+        setup?.status === 'verifying');
+    const title = !bootstrap?.supported
+      ? t('harness.bootstrap.unsupportedOnMachine', 'Update Lody on {{name}} to add a key here.', {
+          name: machineName,
+        })
+      : setup?.status === 'failed'
+        ? undefined
+        : settingUp
+          ? selected
+            ? t('harness.bootstrap.settingUpOnMachine', 'Setting up Lody Agent on {{name}}…', {
+                name: machineName,
+              })
+            : t(
+                'harness.bootstrap.willOpenOnMachine',
+                'Selecting this row opens its sign-in as soon as Lody Agent is ready on {{name}}.',
+                { name: machineName }
+              )
+          : t(
+              'harness.bootstrap.firstSetupOnMachine',
+              'First sets up Lody Agent on {{name}}, then asks for your key.',
+              { name: machineName }
+            );
     return (
       <AuthButton
         type="button"
         size="small"
         variant={reauthentication ? 'ghost' : 'secondary'}
-        disabled={!bootstrap?.supported || bootstrap.busy || (!!setup && setup.status !== 'failed')}
+        disabled={!bootstrap?.supported || (showSpinner && !!bootstrap?.busy)}
+        aria-busy={showSpinner || undefined}
         onClick={() => void bootstrap?.prepare(provider.id, method.id)}
-        title={
-          bootstrap?.failed || setup?.status === 'failed'
-            ? t('harness.bootstrap.failed', 'Could not complete setup action. Try again.')
-            : undefined
-        }
+        title={title}
       >
-        {bootstrap?.busy || (setup && setup.status !== 'failed') ? <Spinner size={13} /> : null}
+        {showSpinner ? <Spinner size={13} /> : null}
         {method.type === 'api_key'
           ? reauthentication
             ? t('lodyAgentConnections.updateKey', 'Update API key')
@@ -426,6 +649,7 @@ function SignInAction({
             : t('agents.authentication.signInShort', 'Sign in')}
       </AuthButton>
     );
+  }
   return (
     <AcpAuthenticationPanel
       key={`${authTarget.machineId}:${authTarget.configId}:${reauthentication ? 'reauth' : 'auth'}`}
@@ -459,19 +683,12 @@ function localizeMethodSummary(name: string, t: TFunction): string {
   return name;
 }
 
-function ProviderRow({
-  provider,
-  ruled,
-  showSetupFailure,
-}: {
-  provider: Provider;
-  ruled: boolean;
-  showSetupFailure: boolean;
-}) {
+function ProviderRow({ provider, ruled }: { provider: Provider; ruled: boolean }) {
   const state = useHarness();
   const { t } = useTranslation();
   const credential = state.credentials[provider.id];
   const [pending, setPending] = useState(false);
+  const [confirmDisconnect, setConfirmDisconnect] = useState(false);
   const bootstrap = useProviderBootstrap();
   const target = useSorbetTarget();
   const locked = storeLocked(state) && (!!target || !bootstrap?.supported);
@@ -515,69 +732,76 @@ function ProviderRow({
                 .join(' · ')
             : provider.methods.map((method) => localizeMethodSummary(method.name, t)).join(' · ')}
         </div>
-        {showSetupFailure &&
-        (bootstrap?.selectedProvider ??
-          providerRows(
-            state.authenticationMethods,
-            Object.keys(state.credentials),
-            state.customs.map((custom) => custom.id)
-          )[0]?.id) === provider.id &&
-        (bootstrap?.failed || bootstrap?.setup?.status === 'failed') ? (
-          <p role="alert" {...stylex.props(parts.error)}>
-            {t('harness.bootstrap.failed', 'Could not complete setup action. Try again.')}
-          </p>
-        ) : bootstrap?.selectedProvider === provider.id &&
-          (bootstrap.busy ||
-            bootstrap.setup?.status === 'queued' ||
-            bootstrap.setup?.status === 'preparing-runtime' ||
-            bootstrap.setup?.status === 'verifying') ? (
-          <p role="status" {...stylex.props(parts.rowHint)}>
-            {t('settings.agent.setup.verifying', 'Verifying provider…')}
-          </p>
-        ) : null}
       </div>
 
       <div {...stylex.props(parts.provActions)}>
         {credential ? (
-          <>
-            {!locked
-              ? (() => {
-                  const matching = provider.methods.filter((method) =>
-                    credential.method === 'key'
-                      ? method.type === 'api_key'
-                      : credential.method === 'oauth'
-                        ? method.type === 'oauth'
-                        : true
-                  );
-                  const reauthMethods = matching.length ? matching : provider.methods;
-                  return reauthMethods.map((method) => (
-                    <SignInAction
-                      key={method.id}
-                      provider={provider}
-                      method={method}
-                      reauthentication
-                    />
-                  ));
-                })()
-              : null}
-            <button
-              type="button"
-              {...stylex.props(parts.iconBtn)}
-              aria-label={t('harness.providers.disconnectAria', 'Disconnect {{name}}', {
-                name: provider.name,
-              })}
-              title={
-                locked ? lockedReason(state, t) : t('harness.providers.disconnect', 'Disconnect')
-              }
-              disabled={pending || locked}
-              onClick={() => {
-                setPending(true);
-                sorbet.disconnect(provider.id).finally(() => setPending(false));
-              }}
-            >
-              <LogOut size={13} />
-            </button>
-          </>
+          confirmDisconnect ? (
+            <>
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={pending}
+                onClick={() => setConfirmDisconnect(false)}
+              >
+                {t('common.cancel', 'Cancel')}
+              </Button>
+              <Button
+                size="sm"
+                variant="danger"
+                disabled={pending || locked}
+                onClick={() => {
+                  setPending(true);
+                  sorbet
+                    .disconnect(provider.id)
+                    .finally(() => {
+                      setPending(false);
+                      setConfirmDisconnect(false);
+                    });
+                }}
+              >
+                {pending ? <Spinner size={12} /> : null}{' '}
+                {t('harness.providers.disconnect', 'Disconnect')}
+              </Button>
+            </>
+          ) : (
+            <>
+              {!locked
+                ? (() => {
+                    const matching = provider.methods.filter((method) =>
+                      credential.method === 'key'
+                        ? method.type === 'api_key'
+                        : credential.method === 'oauth'
+                          ? method.type === 'oauth'
+                          : true
+                    );
+                    const reauthMethods = matching.length ? matching : provider.methods;
+                    return reauthMethods.map((method) => (
+                      <SignInAction
+                        key={method.id}
+                        provider={provider}
+                        method={method}
+                        reauthentication
+                      />
+                    ));
+                  })()
+                : null}
+              <button
+                type="button"
+                {...stylex.props(parts.iconBtn)}
+                aria-label={t('harness.providers.disconnectAria', 'Disconnect {{name}}', {
+                  name: provider.name,
+                })}
+                title={
+                  locked ? lockedReason(state, t) : t('harness.providers.disconnect', 'Disconnect')
+                }
+                disabled={pending || locked}
+                onClick={() => setConfirmDisconnect(true)}
+              >
+                <LogOut size={13} />
+              </button>
+            </>
+          )
         ) : locked && state.status !== 'error' ? (
           <Button size="sm" variant="secondary" disabled title={lockedReason(state, t)}>
             <LogIn size={13} /> {t('agents.authentication.signInShort', 'Sign in')}
@@ -612,6 +836,8 @@ function CustomRow({ custom, ruled }: { custom: CustomProvider; ruled: boolean }
   const locked = storeLocked(state);
   const canEdit = !locked && !!machine && supportsSorbetEndpointEdit(machine, localMachineId);
   const [editing, setEditing] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [showAll, setShowAll] = useState(false);
   const [error, setError] = useState('');
@@ -733,63 +959,95 @@ function CustomRow({ custom, ruled }: { custom: CustomProvider; ruled: boolean }
         ) : null}
       </div>
       <div {...stylex.props(parts.provActions)}>
-        {locked ? (
-          credential ? null : (
-            <Button size="sm" variant="secondary" disabled title={lockedReason(state, t)}>
-              <LogIn size={13} /> {t('harness.endpoint.addKeyShort', 'Add key')}
+        {confirmDelete ? (
+          <>
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={deleting}
+              onClick={() => setConfirmDelete(false)}
+            >
+              {t('common.cancel', 'Cancel')}
             </Button>
-          )
+            <Button
+              size="sm"
+              variant="danger"
+              disabled={deleting || locked}
+              onClick={() => {
+                setDeleting(true);
+                void sorbet.deleteEndpoint(custom.id).finally(() => {
+                  setDeleting(false);
+                  setConfirmDelete(false);
+                });
+              }}
+            >
+              {deleting ? <Spinner size={12} /> : null}{' '}
+              {t('harness.endpoint.remove', 'Remove')}
+            </Button>
+          </>
         ) : (
           <>
-            {state.authenticationMethods
-              .filter((method) => method.providerId === custom.id)
-              .map((method) => (
-                <SignInAction
-                  key={method.id}
-                  provider={custom}
-                  method={method}
-                  reauthentication={Boolean(credential)}
-                />
-              ))}
+            {locked ? (
+              credential ? null : (
+                <Button size="sm" variant="secondary" disabled title={lockedReason(state, t)}>
+                  <LogIn size={13} /> {t('harness.endpoint.addKeyShort', 'Add key')}
+                </Button>
+              )
+            ) : (
+              <>
+                {state.authenticationMethods
+                  .filter((method) => method.providerId === custom.id)
+                  .map((method) => (
+                    <SignInAction
+                      key={method.id}
+                      provider={custom}
+                      method={method}
+                      reauthentication={Boolean(credential)}
+                    />
+                  ))}
+              </>
+            )}
+            <button
+              type="button"
+              {...stylex.props(parts.iconBtn)}
+              aria-label={t('harness.endpoint.refreshAria', 'Refresh models for {{name}}', {
+                name: custom.name,
+              })}
+              title={
+                locked
+                  ? lockedReason(state, t)
+                  : t('harness.endpoint.refreshModels', 'Refresh models')
+              }
+              disabled={refreshing || locked}
+              onClick={() => void refresh()}
+            >
+              {refreshing ? <Spinner size={12} /> : <RefreshCw size={13} />}
+            </button>
+            {canEdit ? (
+              <button
+                type="button"
+                {...stylex.props(parts.iconBtn)}
+                aria-label={t('harness.endpoint.edit', { name: custom.name })}
+                title={t('harness.endpoint.edit', { name: custom.name })}
+                onClick={() => setEditing(true)}
+              >
+                <Pencil size={13} />
+              </button>
+            ) : null}
+            <button
+              type="button"
+              {...stylex.props(parts.iconBtn)}
+              aria-label={t('harness.endpoint.removeAria', 'Remove {{name}}', {
+                name: custom.name,
+              })}
+              title={locked ? lockedReason(state, t) : t('harness.endpoint.remove', 'Remove')}
+              disabled={locked}
+              onClick={() => setConfirmDelete(true)}
+            >
+              <Trash2 size={13} />
+            </button>
           </>
         )}
-        <button
-          type="button"
-          {...stylex.props(parts.iconBtn)}
-          aria-label={t('harness.endpoint.refreshAria', 'Refresh models for {{name}}', {
-            name: custom.name,
-          })}
-          title={
-            locked ? lockedReason(state, t) : t('harness.endpoint.refreshModels', 'Refresh models')
-          }
-          disabled={refreshing || locked}
-          onClick={() => void refresh()}
-        >
-          {refreshing ? <Spinner size={12} /> : <RefreshCw size={13} />}
-        </button>
-        {canEdit ? (
-          <button
-            type="button"
-            {...stylex.props(parts.iconBtn)}
-            aria-label={t('harness.endpoint.edit', { name: custom.name })}
-            title={t('harness.endpoint.edit', { name: custom.name })}
-            onClick={() => setEditing(true)}
-          >
-            <Pencil size={13} />
-          </button>
-        ) : null}
-        <button
-          type="button"
-          {...stylex.props(parts.iconBtn)}
-          aria-label={t('harness.endpoint.removeAria', 'Remove {{name}}', { name: custom.name })}
-          title={locked ? lockedReason(state, t) : t('harness.endpoint.remove', 'Remove')}
-          disabled={locked}
-          onClick={() => {
-            void sorbet.deleteEndpoint(custom.id);
-          }}
-        >
-          <Trash2 size={13} />
-        </button>
       </div>
     </div>
   );
@@ -817,7 +1075,12 @@ function AddEndpointForm({ onDone }: { onDone: () => void }) {
   const operation = useRef<{
     actions: ReturnType<typeof captureSorbetActions>;
     providerId?: string;
-    endpoint: { name: string; protocol: EndpointProtocol; baseUrl: string };
+    endpoint: {
+      name: string;
+      protocol: EndpointProtocol;
+      baseUrl: string;
+      models?: { id: string }[];
+    };
   } | null>(null);
   async function reload() {
     if (!operation.current?.providerId || !mounted.current) return;
@@ -863,6 +1126,7 @@ function AddEndpointForm({ onDone }: { onDone: () => void }) {
     );
   return (
     <EndpointForm
+      allowInitialModels
       fieldsLocked={phase !== 'edit' && phase !== 'absent'}
       submitLabel={t('harness.endpoint.add')}
       disabled={!target || (phase !== 'edit' && phase !== 'absent')}
@@ -883,7 +1147,11 @@ function AddEndpointForm({ onDone }: { onDone: () => void }) {
             {bootstrap?.failed || bootstrap?.setup?.status === 'failed' ? (
               <>
                 <span>
-                  {t('harness.bootstrap.failed', 'Could not complete setup action. Try again.')}
+                  {bootstrap?.error ? `${bootstrap.error.replace(/[.。]\s*$/, '')}. ` : null}
+                  {t(
+                    'harness.bootstrap.endpointSetupFailed',
+                    'Lody Agent setup on this machine needs attention — see the notice at the top of this page, fix it there, then retry.'
+                  )}
                 </span>
                 <div {...stylex.props(ps.endpointStatusActions)}>
                   <Button
@@ -925,6 +1193,31 @@ function AddEndpointForm({ onDone }: { onDone: () => void }) {
   );
 }
 
+function isValidHttpEndpointUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function normalizeEndpointBaseUrlInput(value: string): string {
+  return value.replace(/^https?:\/\/(https?:\/\/)/i, '$1');
+}
+
+function parseManualModelIds(raw: string): { id: string }[] {
+  const seen = new Set<string>();
+  const models: { id: string }[] = [];
+  for (const part of raw.split(/[\n,]+/)) {
+    const id = part.trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    models.push({ id });
+  }
+  return models;
+}
+
 /** The endpoint fields, shared by adding a new endpoint and editing a stored one. */
 function EndpointForm({
   initial,
@@ -934,10 +1227,12 @@ function EndpointForm({
   failure,
   onCancel,
   onSubmit,
+  allowInitialModels = false,
   disabled = false,
   fieldsLocked = false,
   preparation,
 }: {
+  allowInitialModels?: boolean;
   disabled?: boolean;
   fieldsLocked?: boolean;
   preparation?: ReactNode;
@@ -951,6 +1246,7 @@ function EndpointForm({
     name: string;
     protocol: EndpointProtocol;
     baseUrl: string;
+    models?: { id: string }[];
   }) => Promise<void>;
 }) {
   const { t } = useTranslation();
@@ -959,17 +1255,25 @@ function EndpointForm({
     initial?.protocol ?? 'openai-completions'
   );
   const [baseUrl, setBaseUrl] = useState(initial?.baseUrl ?? 'https://');
+  const [showManualModels, setShowManualModels] = useState(false);
+  const [modelsText, setModelsText] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
-  const valid = name.trim() && /^https?:\/\/\S+$/.test(baseUrl.trim());
+  const valid = Boolean(name.trim()) && isValidHttpEndpointUrl(baseUrl.trim());
 
   const submit = async () => {
     if (!valid || busy || disabled) return;
     setBusy(true);
     setError('');
     try {
-      await onSubmit({ name: name.trim(), protocol, baseUrl: baseUrl.trim() });
+      const manualModels = allowInitialModels ? parseManualModelIds(modelsText) : [];
+      await onSubmit({
+        name: name.trim(),
+        protocol,
+        baseUrl: baseUrl.trim(),
+        ...(manualModels.length ? { models: manualModels } : {}),
+      });
     } catch {
       setError(failure);
     } finally {
@@ -1024,10 +1328,40 @@ function EndpointForm({
             size="small"
             disabled={busy || fieldsLocked}
             value={baseUrl}
-            onValueChange={(value) => setBaseUrl(value)}
+            onValueChange={(value) => setBaseUrl(normalizeEndpointBaseUrlInput(value))}
           />
         </label>
+        {allowInitialModels && showManualModels ? (
+          <label {...stylex.props(ps.field)}>
+            <span {...stylex.props(ps.fieldLabel)}>
+              {t('harness.endpoint.modelsOptional', 'Model IDs (optional)')}
+            </span>
+            <Input
+              size="small"
+              disabled={busy || fieldsLocked}
+              value={modelsText}
+              placeholder={t(
+                'harness.endpoint.modelsPlaceholder',
+                'Auto-discover, or e.g. gpt-4.1, deepseek-chat'
+              )}
+              onValueChange={(value) => setModelsText(value)}
+            />
+          </label>
+        ) : null}
       </div>
+      {allowInitialModels && !showManualModels ? (
+        <div>
+          <button
+            type="button"
+            {...stylex.props(parts.link)}
+            disabled={busy || fieldsLocked}
+            onClick={() => setShowManualModels(true)}
+          >
+            <Plus size={11} />{' '}
+            {t('harness.endpoint.addManualModels', 'Specify model IDs manually')}
+          </button>
+        </div>
+      ) : null}
 
       <div {...stylex.props(ps.endpointFoot)}>
         <span {...stylex.props(parts.provMeta)}>{busy ? t('harness.endpoint.writing') : hint}</span>
@@ -1142,18 +1476,42 @@ export function ModelsPanel({ scope }: { scope: Scope }) {
   const host = useHostSettings();
   const machineName =
     machine?.name || machine?.id || t('harness.device.thisMachine', 'this machine');
-  // The Host's child-agent default, drawn as the pool's `provider/model` id.
-  const childModelId = host.settings?.defaultChildModel
-    ? `${host.settings.defaultChildModel.providerId}/${host.settings.defaultChildModel.modelId}`
+  // The Host's child-agent default, drawn through the pool's own selector:
+  // a stored reference resolves by its real providerId/modelId pair, never by
+  // splitting the encoded selector, whose segments are percent-encoded.
+  const storedChild = host.settings?.defaultChildModel;
+  const childPoolEntry = storedChild
+    ? capabilities.models.find(
+        (model) =>
+          model.providerId === storedChild.providerId && model.modelId === storedChild.modelId
+      )
+    : undefined;
+  const childModelId = storedChild
+    ? (childPoolEntry?.id ?? `${storedChild.providerId}/${storedChild.modelId}`)
     : '';
-  const setChildModel = (id: string) => {
-    const slash = id.indexOf('/');
-    void host.update({
-      defaultChildModel:
-        slash > 0
-          ? { providerId: id.slice(0, slash), modelId: id.slice(slash + 1) }
-          : { providerId: id, modelId: id },
-    });
+  const [hostSaving, setHostSaving] = useState(false);
+  const [hostError, setHostError] = useState<string | null>(null);
+  const setChildModel = (id: string | null) => {
+    setHostSaving(true);
+    setHostError(null);
+    const entry = id === null ? undefined : capabilities.models.find((model) => model.id === id);
+    const patch =
+      id === null
+        ? { defaultChildModel: null }
+        : {
+            defaultChildModel:
+              entry?.providerId && entry.modelId
+                ? { providerId: entry.providerId, modelId: entry.modelId }
+                : { providerId: id, modelId: id },
+          };
+    void host
+      .update(patch)
+      .catch(() => {
+        setHostError(t('harness.defaults.saveFailed', 'Could not save this setting.'));
+      })
+      .finally(() => {
+        setHostSaving(false);
+      });
   };
   const effortOption =
     capabilities.effortOption?.type === 'select' && capabilities.effortOption.options.length
@@ -1205,6 +1563,11 @@ export function ModelsPanel({ scope }: { scope: Scope }) {
   return (
     <div {...stylex.props(parts.panel)}>
       <DefaultsStatus defaults={defaults} loading={capabilities.status === 'loading'} />
+      {hostError ? (
+        <NoticeBanner tone="danger" role="alert">
+          {hostError}
+        </NoticeBanner>
+      ) : null}
       <div {...stylex.props(parts.rows)}>
         <Row
           title={mainLabel}
@@ -1218,7 +1581,9 @@ export function ModelsPanel({ scope }: { scope: Scope }) {
             label={mainLabel}
             value={defaults.values.mainModel ?? ''}
             disabled={!defaults.available}
-            onChange={(id) => void defaults.set('mainModel', id)}
+            onChange={(id) => {
+              if (id !== null) void defaults.set('mainModel', id);
+            }}
           />
         </Row>
         <div {...stylex.props(parts.listRuled)}>
@@ -1234,7 +1599,9 @@ export function ModelsPanel({ scope }: { scope: Scope }) {
               label={subagentLabel}
               value={childModelId}
               placeholder={t('harness.models.subagentPlaceholder', 'Same as the main model')}
-              disabled={!host.supported || !host.settings}
+              clearLabel={t('harness.models.subagentPlaceholder', 'Same as the main model')}
+              clearDisabled={!host.clearSupported}
+              disabled={!host.supported || !host.settings || hostSaving}
               onChange={setChildModel}
             />
           </Row>
@@ -1290,12 +1657,16 @@ function ModelSelect({
   onChange,
   disabled,
   placeholder,
+  clearLabel,
+  clearDisabled,
 }: {
   label: string;
   value: string;
-  onChange: (id: string) => void;
+  onChange: (id: string | null) => void;
   disabled?: boolean;
   placeholder?: string;
+  clearLabel?: string;
+  clearDisabled?: boolean;
 }) {
   const { t } = useTranslation();
   const { models } = useDeviceCapabilities();
@@ -1326,7 +1697,9 @@ function ModelSelect({
       align="end"
       value={value || null}
       disabled={disabled}
-      placeholder={placeholder ?? t('harness.models.connectFirstShort', 'Connect a provider first')}
+      placeholder={placeholder ?? t('harness.models.selectPlaceholder', 'Select a model')}
+      clearLabel={clearLabel}
+      clearDisabled={clearDisabled}
       onChange={onChange}
       groups={groups}
       searchText={modelOptionSearchText}
@@ -1352,40 +1725,85 @@ function ModelSelect({
 
 type ModelOption = { value: string; label: string; model: HarnessModel; group: ModelGroup };
 
-const modelOptionSearchText = ({ group }: ModelOption) => [group.label];
+const modelOptionSearchText = ({ group }: ModelOption) => [group.label, group.vendor];
 
 /**
- * Which catalogue provider a model id belongs to. Sorbet's ids are
- * `provider/model` (`anthropic/claude-opus-4-5`); a bare id still matches the
- * catalogue's own models. Ungrouped entries get one shared group — ACP does
- * not name the provider, so inventing one would be a guess.
+ * Which catalogue provider a model belongs to. The control's own rows know
+ * their `providerId` — the endpoint's id for a custom gateway, where the
+ * selector's first segment is a vendor prefix (`opencode-go/…`) and must not
+ * be read as a provider. Legacy ACP-folded entries without one fall back to
+ * the selector's prefix. Custom endpoints never join `providerRows`, so they
+ * resolve from the harness store with their own name.
  */
-const modelProvider = (id: string): Provider | undefined => {
-  const owner = id.includes('/') ? id.split('/')[0] : undefined;
-  return providerRows(getHarness().authenticationMethods).find((provider) => provider.id === owner);
+const modelProvider = (model: HarnessModel): Provider | undefined => {
+  const owner = model.providerId ?? (model.id.includes('/') ? model.id.split('/')[0] : undefined);
+  if (!owner) return undefined;
+  const row = providerRows(getHarness().authenticationMethods).find(
+    (provider) => provider.id === owner
+  );
+  if (row) return row;
+  const custom = getHarness().customs.find((endpoint) => endpoint.id === owner);
+  return custom
+    ? { ...providerAppearance(owner, custom.name), kind: 'custom' as const, methods: [] }
+    : undefined;
 };
 
-const modelGroupKey = (model: HarnessModel): string =>
-  model.group ?? modelProvider(model.id)?.id ?? 'models';
+/**
+ * The vendor a gateway-served model id names (`opencode-go` in
+ * `opencode-go/deepseek-v4.1-flash`). Only meaningful as a sub-group when one
+ * endpoint serves several vendors; a single-vendor endpoint stays one group
+ * under its own name.
+ */
+const modelVendor = (model: HarnessModel): string | undefined => {
+  const id = model.modelId ?? '';
+  const slash = id.indexOf('/');
+  return slash > 0 ? id.slice(0, slash) : undefined;
+};
 
 interface ModelGroup {
   key: string;
   label: string;
+  vendor?: string;
   provider?: Provider;
   models: HarnessModel[];
 }
 
 /** The select's groups, in pool order: real group names first, catalogue providers, then the rest. */
 function modelGroups(models: HarnessModel[], fallbackLabel: string): ModelGroup[] {
+  // Whether each provider's pool mixes vendors decides if the vendor earns a
+  // sub-group of its own; counting first keeps single-vendor endpoints simple.
+  const providerVendors = new Map<string, Set<string>>();
+  for (const model of models) {
+    if (model.group) continue;
+    const provider = modelProvider(model);
+    const vendor = modelVendor(model);
+    if (!provider || !vendor) continue;
+    const vendors = providerVendors.get(provider.id) ?? new Set<string>();
+    vendors.add(vendor);
+    providerVendors.set(provider.id, vendors);
+  }
   const groups = new Map<string, ModelGroup>();
   for (const model of models) {
-    const key = modelGroupKey(model);
+    const provider = model.group ? undefined : modelProvider(model);
+    const vendor =
+      provider && (providerVendors.get(provider.id)?.size ?? 0) > 1
+        ? modelVendor(model)
+        : undefined;
+    const key =
+      model.group ?? (provider ? `${provider.id}${vendor ? `:${vendor}` : ''}` : 'models');
     let group = groups.get(key);
     if (!group) {
       group = {
         key,
-        label: model.group ?? modelProvider(model.id)?.name ?? fallbackLabel,
-        provider: model.group ? undefined : modelProvider(model.id),
+        label:
+          model.group ??
+          (provider
+            ? vendor
+              ? `${provider.name} · ${vendor}`
+              : provider.name
+            : fallbackLabel),
+        vendor,
+        provider: model.group || vendor ? undefined : provider,
         models: [],
       };
       groups.set(key, group);
@@ -1400,12 +1818,22 @@ function modelGroups(models: HarnessModel[], fallbackLabel: string): ModelGroup[
 function builtinPlugins(t: TFunction) {
   return [
     {
+      id: 'plan-mode',
+      name: t('harness.plugins.planMode', 'Plan mode'),
+      body: t(
+        'harness.plugins.planModeBody',
+        'Inspects your project read-only and drafts an implementation plan before editing.'
+      ),
+      perConversation: true,
+    },
+    {
       id: 'prompt-suggestion',
       name: t('harness.plugins.promptSuggestions', 'Prompt suggestions'),
       body: t(
         'harness.plugins.promptSuggestionsBody',
         'Suggests what to ask next after each turn.'
       ),
+      perConversation: true,
     },
     {
       id: 'codemode',
@@ -1414,6 +1842,16 @@ function builtinPlugins(t: TFunction) {
         'harness.plugins.codemodeBody',
         'Lets the agent chain tool calls in one script instead of one call per step.'
       ),
+      perConversation: false,
+    },
+    {
+      id: 'web-search',
+      name: t('harness.plugins.webSearch', 'Web search'),
+      body: t(
+        'harness.plugins.webSearchBody',
+        'Searches documentation and public web pages directly when needed.'
+      ),
+      perConversation: false,
     },
   ];
 }
@@ -1535,7 +1973,9 @@ export function PluginsPanel({ scope = 'profile' }: { scope?: Scope } = {}) {
                 <b {...stylex.props(ps.plugName)}>
                   {plugin.name}
                   <span {...stylex.props(parts.tag)}>
-                    {t('harness.plugins.setPerConversation', 'Set per conversation')}
+                    {plugin.perConversation
+                      ? t('harness.plugins.setPerConversation', 'Set per conversation')
+                      : t('harness.plugins.alwaysAvailable', 'Always available')}
                   </span>
                 </b>
                 <span {...stylex.props(ps.plugBody)}>{plugin.body}</span>
@@ -1629,16 +2069,98 @@ function AutonomyGlyph({ level, active }: { level: Autonomy; active: boolean }) 
 export function PermissionsPanel({ scope }: { scope: Scope }) {
   const { t } = useTranslation();
   const { status } = useHarness();
+  const capabilities = useDeviceCapabilities();
   const defaults = useSessionDefaults(scope);
   const host = useHostSettings();
+  const [hostSaving, setHostSaving] = useState(false);
+  const [hostError, setHostError] = useState<string | null>(null);
+  const [addingDomain, setAddingDomain] = useState(false);
+  const [domainInput, setDomainInput] = useState('');
+
+  const runHostUpdate = (
+    patch: Parameters<typeof host.update>[0]
+  ) => {
+    setHostSaving(true);
+    setHostError(null);
+    void host
+      .update(patch)
+      .catch(() => {
+        setHostError(t('harness.defaults.saveFailed', 'Could not save this setting.'));
+      })
+      .finally(() => {
+        setHostSaving(false);
+      });
+  };
+
   const current = defaults.values.autonomy;
   const autonomyLabel = t('harness.permissions.autonomy', 'Autonomy');
+  const reviewerLabel = t('harness.permissions.reviewerTitle', 'Reviewer model');
   const fileAccessLabel = t('harness.permissions.fileAccess', 'File access');
   const networkLabel = t('harness.permissions.network', 'Network');
+  const allowedDomainsLabel = t('harness.permissions.allowedDomains', 'Allowed domains');
+
+  const storedReviewer = host.settings?.approvalReviewer;
+  const reviewerPoolEntry = storedReviewer
+    ? capabilities.models.find(
+        (model) =>
+          model.providerId === storedReviewer.providerId && model.modelId === storedReviewer.modelId
+      )
+    : undefined;
+  const reviewerModelId = storedReviewer
+    ? (reviewerPoolEntry?.id ?? `${storedReviewer.providerId}/${storedReviewer.modelId}`)
+    : '';
+  const setReviewerModel = (id: string | null) => {
+    if (id === null) {
+      runHostUpdate({ approvalReviewer: null });
+      return;
+    }
+    const entry = capabilities.models.find((model) => model.id === id);
+    runHostUpdate({
+      approvalReviewer:
+        entry?.providerId && entry.modelId
+          ? { providerId: entry.providerId, modelId: entry.modelId }
+          : { providerId: id, modelId: id },
+    });
+  };
+
+  const networkMode = host.settings?.network?.mode ?? 'open';
+  const allowedDomains = host.settings?.network?.allowedDomains ?? [];
+  const commitDomain = () => {
+    const trimmed = domainInput
+      .trim()
+      .replace(/^https?:\/\//i, '')
+      .replace(/\/.*$/, '')
+      .toLowerCase();
+    setDomainInput('');
+    setAddingDomain(false);
+    if (!trimmed || allowedDomains.includes(trimmed)) return;
+    runHostUpdate({
+      network: {
+        mode: 'allowlist',
+        allowedDomains: [...allowedDomains, trimmed],
+        allowLocalBinding: host.settings?.network?.allowLocalBinding ?? true,
+      },
+    });
+  };
+  const removeDomain = (domain: string) => {
+    const nextDomains = allowedDomains.filter((item) => item !== domain);
+    runHostUpdate({
+      network: {
+        mode: 'allowlist',
+        allowedDomains: nextDomains,
+        allowLocalBinding: host.settings?.network?.allowLocalBinding ?? true,
+      },
+    });
+  };
 
   return (
     <div {...stylex.props(parts.panel)}>
       <DefaultsStatus defaults={defaults} loading={status === 'loading'} />
+      {hostError ? (
+        <NoticeBanner tone="danger" role="alert">
+          {hostError}
+        </NoticeBanner>
+      ) : null}
       <div {...stylex.props(ps.sub)}>
         <span>{autonomyLabel}</span>
         <DefaultsOverride defaults={defaults} keys={['autonomy']} />
@@ -1673,40 +2195,74 @@ export function PermissionsPanel({ scope }: { scope: Scope }) {
       </div>
 
       <div {...stylex.props(parts.rows)}>
-        <Row
-          title={
-            <>
-              <HardDrive size={13} {...stylex.props(parts.rowTitleGlyph)} /> {fileAccessLabel}
-            </>
-          }
-          hint={t(
-            'harness.permissions.fileAccessHint',
-            'Where the agent can read and write. Saved on this machine.'
+        {(current === 'smart' || Boolean(storedReviewer)) && capabilities.models.length > 0 ? (
+          <div {...stylex.props(parts.listRuled)}>
+            <Row
+              title={
+                <>
+                  <ShieldCheck size={13} {...stylex.props(parts.rowTitleGlyph)} /> {reviewerLabel}
+                </>
+              }
+              hint={t(
+                'harness.permissions.reviewerHint',
+                'Approves or escalates tool actions during Automatic review. Saved on this machine.'
+              )}
+              badge={!host.supported && host.status !== 'loading' ? <Unsupported /> : undefined}
+            >
+              <ModelSelect
+                label={reviewerLabel}
+                value={reviewerModelId}
+                placeholder={t('harness.models.subagentPlaceholder', 'Same as the main model')}
+                clearLabel={t('harness.models.subagentPlaceholder', 'Same as the main model')}
+                clearDisabled={!host.clearSupported}
+                disabled={!host.supported || !host.settings || hostSaving}
+                onChange={setReviewerModel}
+              />
+            </Row>
+          </div>
+        ) : null}
+        <div
+          {...stylex.props(
+            (current === 'smart' || Boolean(storedReviewer)) &&
+              capabilities.models.length > 0 &&
+              parts.listRuled
           )}
-          badge={!host.supported && host.status !== 'loading' ? <Unsupported /> : undefined}
         >
-          <Segmented
-            label={fileAccessLabel}
-            value={host.settings?.sandboxMode ?? 'workspace-read'}
-            disabled={!host.supported || !host.settings}
-            onChange={(value) =>
-              void host.update({
-                sandboxMode: value as 'workspace-read' | 'workspace-write' | 'disabled',
-              })
+          <Row
+            title={
+              <>
+                <HardDrive size={13} {...stylex.props(parts.rowTitleGlyph)} /> {fileAccessLabel}
+              </>
             }
-            options={[
-              {
-                id: 'workspace-read',
-                label: t('harness.permissions.fileReadOnly', 'Read only'),
-              },
-              {
-                id: 'workspace-write',
-                label: t('harness.permissions.fileReadWrite', 'Read & write'),
-              },
-              { id: 'disabled', label: t('harness.permissions.fileOff', 'Off') },
-            ]}
-          />
-        </Row>
+            hint={t(
+              'harness.permissions.fileAccessHint',
+              'Where the agent can read and write. Saved on this machine.'
+            )}
+            badge={!host.supported && host.status !== 'loading' ? <Unsupported /> : undefined}
+          >
+            <Segmented
+              label={fileAccessLabel}
+              value={host.settings?.sandboxMode ?? 'workspace-write'}
+              disabled={!host.supported || !host.settings || hostSaving}
+              onChange={(value) =>
+                runHostUpdate({
+                  sandboxMode: value as 'workspace-read' | 'workspace-write' | 'disabled',
+                })
+              }
+              options={[
+                {
+                  id: 'workspace-read',
+                  label: t('harness.permissions.fileReadOnly', 'Read only'),
+                },
+                {
+                  id: 'workspace-write',
+                  label: t('harness.permissions.fileReadWrite', 'Read & write'),
+                },
+                { id: 'disabled', label: t('harness.permissions.fileOff', 'Off') },
+              ]}
+            />
+          </Row>
+        </div>
         <div {...stylex.props(parts.listRuled)}>
           <Row
             title={
@@ -1722,10 +2278,10 @@ export function PermissionsPanel({ scope }: { scope: Scope }) {
           >
             <Segmented
               label={networkLabel}
-              value={host.settings?.network?.mode ?? 'allowlist'}
-              disabled={!host.supported || !host.settings}
+              value={networkMode}
+              disabled={!host.supported || !host.settings || hostSaving}
               onChange={(value) =>
-                void host.update({
+                runHostUpdate({
                   network: {
                     mode: value as 'allowlist' | 'open',
                     ...(host.settings?.network?.allowedDomains?.length
@@ -1745,6 +2301,66 @@ export function PermissionsPanel({ scope }: { scope: Scope }) {
             />
           </Row>
         </div>
+        {networkMode === 'allowlist' && host.supported && host.settings ? (
+          <div {...stylex.props(parts.listRuled)}>
+            <Row
+              title={allowedDomainsLabel}
+              hint={t(
+                'harness.permissions.allowedDomainsHint',
+                'Domains tools and shell commands may reach when Network is set to Allowlist.'
+              )}
+            >
+              <div {...stylex.props(ps.provModels)}>
+                {allowedDomains.map((domain) => (
+                  <span key={domain} {...stylex.props(ps.modelChip)}>
+                    {domain}
+                    <button
+                      type="button"
+                      {...stylex.props(ps.modelChipRemove)}
+                      disabled={hostSaving}
+                      aria-label={t('harness.permissions.removeDomainAria', 'Remove {{domain}}', {
+                        domain,
+                      })}
+                      onClick={() => removeDomain(domain)}
+                    >
+                      <X size={10} />
+                    </button>
+                  </span>
+                ))}
+                {addingDomain ? (
+                  <input
+                    {...stylex.props(ps.modelInput)}
+                    autoFocus
+                    disabled={hostSaving}
+                    value={domainInput}
+                    placeholder="api.example.com"
+                    aria-label={allowedDomainsLabel}
+                    onChange={(event) => setDomainInput(event.target.value)}
+                    onBlur={commitDomain}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter') {
+                        event.preventDefault();
+                        commitDomain();
+                      } else if (event.key === 'Escape') {
+                        setDomainInput('');
+                        setAddingDomain(false);
+                      }
+                    }}
+                  />
+                ) : (
+                  <button
+                    type="button"
+                    {...stylex.props(ps.modelAdd)}
+                    disabled={hostSaving}
+                    onClick={() => setAddingDomain(true)}
+                  >
+                    <Plus size={11} /> {t('harness.permissions.addDomain', 'Add domain')}
+                  </button>
+                )}
+              </div>
+            </Row>
+          </div>
+        ) : null}
       </div>
 
       {/* Hidden until Lody Agent supports per-action guard rules:

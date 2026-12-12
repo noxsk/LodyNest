@@ -99,6 +99,7 @@ function lodynestLocalMainFusionPlugin(): Plugin {
   const upstreamCliService = resolve(electronDir, 'src/main/services/cli-service.ts');
   const upstreamHostLease = resolve(lodyRoot, 'packages/shared/src/node/local-cli-host-lease.ts');
   const upstreamResourcesIcon = resolve(electronDir, 'resources/icon.png');
+  const upstreamWinTrayIcon = resolve(electronDir, 'build/icon-win-transparent.png');
   const upstreamMacPaddedIcon = resolve(electronDir, 'build/icon-mac.padded.png');
   const shimBootstrap = resolve(desktopDir, 'src/local-bootstrap-shim.ts');
   const shimMenu = resolve(desktopDir, 'src/local-menu-wrapper.ts');
@@ -134,7 +135,10 @@ function lodynestLocalMainFusionPlugin(): Plugin {
       if (source.startsWith('.')) {
         const { cleanId: relSource, query } = splitIdQuery(source);
         const absCandidate = path.resolve(path.dirname(cleanImporter), relSource);
-        if (absCandidate === upstreamResourcesIcon && fs.existsSync(lodynestIcon)) {
+        if (
+          (absCandidate === upstreamResourcesIcon || absCandidate === upstreamWinTrayIcon) &&
+          fs.existsSync(lodynestIcon)
+        ) {
           return `${lodynestIcon}${query}`;
         }
         if (absCandidate === upstreamMacPaddedIcon && fs.existsSync(lodynestMacPaddedIcon)) {
@@ -152,7 +156,10 @@ function lodynestLocalMainFusionPlugin(): Plugin {
       if (cleanId === upstreamSystemProxy) return shimSystemProxy;
       if (cleanId === upstreamLocalFilePreview) return shimLocalFilePreview;
       if (cleanId === upstreamHostLease) return shimHostLease;
-      if (cleanId === upstreamResourcesIcon && fs.existsSync(lodynestIcon)) {
+      if (
+        (cleanId === upstreamResourcesIcon || cleanId === upstreamWinTrayIcon) &&
+        fs.existsSync(lodynestIcon)
+      ) {
         return `${lodynestIcon}${query}`;
       }
       if (cleanId === upstreamMacPaddedIcon && fs.existsSync(lodynestMacPaddedIcon)) {
@@ -363,6 +370,7 @@ export default defineConfig(() => {
         lib: {
           entry: {
             'local-engine': resolve(electronDir, 'src/main/index.ts'),
+            'app-server-bridge': resolve(electronDir, 'src/main/app-server-bridge.ts'),
           },
           formats: ['cjs'],
         },

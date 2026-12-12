@@ -13,6 +13,7 @@ import {
   getSessionRoomId,
   isContainedSession,
   resolveNewSessionHistoryBackend,
+  machineSupportsE2eeRoostStreams,
   machineSupportsSessionHistoryInspection,
   machineSupportsProtocolCapability,
   MACHINE_PROTOCOL_CAPABILITIES,
@@ -43,6 +44,7 @@ import {
 } from '@lody/shared/node/local-ipc';
 import { AuthClient } from '@/lib/auth';
 import { LoroDocumentManager } from '@/lib/loro/doc';
+import { guardRemoteEncryptedNativeRoostServices } from '@/session/roost-native-repo-adapter';
 import { createRoostSessionBackendFactory } from '@/session/roost-session-backend';
 import { createRoostNodeSessionServices } from '@/session/roost-node-session';
 import {
@@ -96,6 +98,16 @@ import {
   type LocalWorkspaceCatalogService,
 } from './local-workspace-catalog';
 import { readDefaultWorkspaceId } from './default-workspace-config';
+import {
+  AppServerUpgradeRequiredError,
+  detectAppServerUpgradeWhenLegacyMissing,
+} from './app-server-discovery';
+import {
+  AppServerRpcError,
+  AppServerTransportError,
+  resolveAppServerRoute,
+  withAppServerPipeClient,
+} from './app-server-pipe-client';
 
 export function getCommandSessionSharingPort(): CloudSessionSharingPort | null {
   if (getCliPlatformKind() !== 'cloud') return null;
@@ -192,19 +204,97 @@ export function classifyLocalDaemonIpcError(
   });
 }
 
+function mapAppServerErrorToDaemonAvailability(error: unknown): Error {
+  if (error instanceof AppServerUpgradeRequiredError) {
+    return error;
+  }
+  if (error instanceof AppServerRpcError) {
+    const retryable =
+      error.kind === 'BUSY' || error.kind === 'TIMEOUT' || error.kind === 'UNAVAILABLE';
+    return new LocalDaemonAvailabilityError({
+      code: retryable ? 'DAEMON_BUSY' : 'DAEMON_PROTOCOL_ERROR',
+      message: error.message,
+      retryable,
+      cause: error,
+    });
+  }
+  if (error instanceof AppServerTransportError) {
+    if (error.code === 'CONNECT_FAILED') {
+      return new LocalDaemonAvailabilityError({
+        code: 'DAEMON_NOT_RUNNING',
+        message: error.message,
+        retryable: false,
+        cause: error,
+      });
+    }
+    const retryable = error.code === 'TIMEOUT' || error.code === 'DISCONNECTED';
+    return new LocalDaemonAvailabilityError({
+      code: retryable ? 'DAEMON_BUSY' : 'DAEMON_PROTOCOL_ERROR',
+      message: error.message,
+      retryable,
+      cause: error,
+    });
+  }
+  return error instanceof Error ? error : new Error(String(error));
+}
+
 /**
  * One Machine RPC to this machine's own daemon, returning its unparsed result.
- * An unreachable or busy daemon throws {@link LocalDaemonAvailabilityError};
- * a refusal by the method throws its error code as the message.
+ * Routes through `lody-app-server` when explicitly configured or auto-detected without
+ * legacy sockets; otherwise retains the legacy local control IPC path.
  */
 export async function localMachineRpc(
   request: LocalMachineRpcRequest,
   options?: LocalIpcRequestOptions
 ): Promise<unknown> {
+  const route = resolveAppServerRoute();
+  if (route.active) {
+    try {
+      const response = await withAppServerPipeClient(
+        {
+          endpoint: route.discovery.parsedEndpoint.endpoint,
+          requestTimeoutMs: options?.timeoutMs,
+        },
+        async (client) =>
+          await client.machineRpc(
+            {
+              machineId: request.machineId,
+              workspaceId: request.workspaceId,
+              ...(request.ownerSessionId ? { sessionId: request.ownerSessionId } : {}),
+              method: request.method,
+              params: request.params,
+            },
+            { timeoutMs: options?.timeoutMs }
+          )
+      );
+      if (!response.ok) {
+        const message =
+          response.data &&
+          typeof response.data === 'object' &&
+          'error' in response.data &&
+          typeof response.data.error === 'string'
+            ? response.data.error
+            : typeof response.data === 'string'
+              ? response.data
+              : 'machine/rpc failed';
+        throw new Error(message);
+      }
+      return response.data;
+    } catch (error) {
+      throw mapAppServerErrorToDaemonAvailability(error);
+    }
+  }
+
   const outcome = await Effect.runPromise(
     Effect.result(makeLocalControlClientAuto().machineRpc(request, options))
   );
-  if (outcome._tag === 'Failure') throw classifyLocalDaemonIpcError(outcome.failure);
+  if (outcome._tag === 'Failure') {
+    if (outcome.failure instanceof IpcConnectError) {
+      const upgradeError = detectAppServerUpgradeWhenLegacyMissing();
+      if (upgradeError) throw upgradeError;
+    }
+    throw classifyLocalDaemonIpcError(outcome.failure);
+  }
   if (!outcome.success.ok) throw new Error(outcome.success.error);
   return outcome.success.result;
 }
@@ -613,6 +703,68 @@ export function createCommandSessionHistoryFactory(
     const meta = await doc.getMetaState();
     if (!meta?.machineId || meta.id !== doc.sessionId)
       throw new Error('Session history owner is unavailable');
+    if (manager.hasNativeRoostHistory?.()) {
+      const isLocalOwner = meta.machineId === auth.machineId;
+      if (manager.isEncryptedWorkspace()) {
+        const readAliveOwnerMachine = async (): Promise<MachineMeta | undefined> => {
+          const record = await manager.repo.getDocMeta(getMachineRoomId(meta.machineId));
+          if (!record || isLoroRepoDocDeleted(record)) return undefined;
+          return record.meta as MachineMeta | undefined;
+        };
+        if (options?.offline === true) {
+          assertStandaloneEncryptedRoostOwner(meta.machineId, auth.machineId);
+        } else if (isLocalOwner) {
+          await manager
+            .pullNativeRoostHistory(doc.sessionId, {
+              timeoutMs: SYNC_CONFIRMATION_TIMEOUT_MS,
+            })
+            .catch(() => false);
+        } else {
+          const ownerMachine = await readAliveOwnerMachine();
+          if (ownerMachine && !machineSupportsE2eeRoostStreams(ownerMachine)) {
+            throw new Error(
+              'Update Lody on the conversation machine to use encrypted Roost history.'
+            );
+          }
+          await manager.pullNativeRoostHistoryOrThrow(doc.sessionId, {
+            timeoutMs: SYNC_CONFIRMATION_TIMEOUT_MS,
+            reason: 'command-read',
+          });
+        }
+        const services = await manager.createNativeRoostSessionServices(doc, {
+          remotePeerWrite: !isLocalOwner,
+          disableAutoRead: true,
+        });
+        if (!isLocalOwner) {
+          return guardRemoteEncryptedNativeRoostServices(services, async () => {
+            const ownerMachine = await readAliveOwnerMachine();
+            if (!machineSupportsE2eeRoostStreams(ownerMachine)) {
+              throw new Error(
+                'Update Lody on the conversation machine to use encrypted Roost history.'
+              );
+            }
+          });
+        }
+        return services;
+      }
+      if (isLocalOwner) {
+        if (options?.offline !== true) {
+          await manager.pullNativeRoostHistoryOrThrow(doc.sessionId, {
+            timeoutMs: SYNC_CONFIRMATION_TIMEOUT_MS,
+            reason: 'command-read',
+          });
+        }
+        return await manager.createNativeRoostSessionServices(doc, {
+          remotePeerWrite: false,
+          disableAutoRead: true,
+        });
+      }
+      if (options?.offline === true) {
+        throw new Error(
+          'Cannot access session history owned by another machine in --offline mode.'
+        );
+      }
+    }
     if (manager.isEncryptedWorkspace()) {
       if (options?.offline === true) {
         assertStandaloneEncryptedRoostOwner(meta.machineId, auth.machineId);
@@ -846,17 +998,21 @@ export async function withWorkspaceManager<T>(
         logger,
         {
           attachRemoteOnCreate: !e2ee && options?.offline !== true,
+          offline: options?.offline === true,
           attachCloudEphemeralSinks: false,
           encryptedWorkspace: e2ee,
           streamsTokens:
-            e2ee?.tokens ??
-            createCloudStreamsTokenPort({
-              token: commandAuth.token,
-              authBaseUrl,
-              authSiteUrl,
-              logger,
-            }),
+            options?.offline === true
+              ? undefined
+              : (e2ee?.tokens ??
+                createCloudStreamsTokenPort({
+                  token: commandAuth.token,
+                  authBaseUrl,
+                  authSiteUrl,
+                  logger,
+                })),
           cloudBilling: createCloudBillingPort({ token: commandAuth.token }),
+          localMachineId: commandAuth.machineId,
           sessionHistoryFactory: createCommandSessionHistoryFactory(
             () => manager,
             commandAuth,
@@ -1007,6 +1163,28 @@ function readLocalControlTimeoutMs(env: NodeJS.ProcessEnv = process.env): number
 }
 
 export async function ensureDaemonReachable(options: LocalIpcDiscoveryOptions = {}): Promise<void> {
+  const usesDefaultDiscovery = !options.runFilePath && !options.socketPath;
+  if (usesDefaultDiscovery) {
+    const route = resolveAppServerRoute();
+    if (route.active) {
+      try {
+        await withAppServerPipeClient(
+          {
+            endpoint: route.discovery.parsedEndpoint.endpoint,
+            connectTimeoutMs: DAEMON_HEALTH_PROBE_TIMEOUT_MS,
+            requestTimeoutMs: DAEMON_HEALTH_PROBE_TIMEOUT_MS,
+          },
+          async (client) => {
+            await client.ping(DAEMON_HEALTH_PROBE_TIMEOUT_MS);
+          }
+        );
+        return;
+      } catch (error) {
+        throw mapAppServerErrorToDaemonAvailability(error);
+      }
+    }
+  }
+
   // Connectivity check only, matching the original behavior (HTTP 2xx = running).
   // A 2xx whose body fails health validation still means the daemon is serving
   // the probe (e.g. CLI/daemon version skew), so we must not report it as down.
@@ -1026,6 +1204,10 @@ export async function ensureDaemonReachable(options: LocalIpcDiscoveryOptions = 
     ) {
       return;
     }
+    if (usesDefaultDiscovery && outcome.failure instanceof IpcConnectError) {
+      const upgradeError = detectAppServerUpgradeWhenLegacyMissing();
+      if (upgradeError) throw upgradeError;
+    }
     throw classifyLocalDaemonIpcError(outcome.failure);
   }
 }
@@ -1044,6 +1226,10 @@ export async function dispatchLocalControl(
     )
   );
   if (outcome._tag === 'Failure') {
+    if (!options.runFilePath && !options.socketPath && outcome.failure instanceof IpcConnectError) {
+      const upgradeError = detectAppServerUpgradeWhenLegacyMissing();
+      if (upgradeError) throw upgradeError;
+    }
     throw classifyLocalDaemonIpcError(outcome.failure);
   }
   return outcome.success;
