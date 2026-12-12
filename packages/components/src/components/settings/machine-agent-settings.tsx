@@ -33,7 +33,11 @@ import { Spinner } from '@lody/ui/spinner';
 import { Input } from '@lody/ui/input';
 import { toast } from '@/lib/toast';
 import { activeWorkspaceRuntimeAtom, authTokenAtom, type WorkspaceRuntime } from '@/atoms/runtime';
-import { settingsActionIntentAtom, settingsDialogOpenAtom } from '@/atoms/settings';
+import {
+  lodyAgentFeatureEnabledAtom,
+  settingsActionIntentAtom,
+  settingsDialogOpenAtom,
+} from '@/atoms/settings';
 import { sessionMetaCacheAtom } from '@/atoms/doc-meta';
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '@/atoms/workspace-context';
 import { localMachineIdAtom } from '@/atoms/local-probe';
@@ -49,7 +53,6 @@ import { machineSettingsFilterAtom } from '@/atoms/settings-machine-tab';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import { useVisibleLocalProjectsFromMachineIndex } from '@/hooks/use-visible-local-projects';
 import { useMachineActions } from '@/hooks/use-machine-actions';
-import { useAgentConfigMigration } from '@/hooks/use-agent-config-migration';
 import { useMachineFlockAgentConfigsForMachineIds } from '@/hooks/use-machine-flock-agent-configs';
 import { useRefreshMachineAcpCapabilities } from '@/hooks/use-refresh-machine-acp-capabilities';
 import { useMachineAcpBinaryActions } from '@/hooks/use-machine-acp-binary-actions';
@@ -500,6 +503,7 @@ export function MachineAgentSettings({
   const isMobile = useIsMobile();
   const settingsFold = useMobileSettingsFold();
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const lodyAgentEnabled = useAtomValue(lodyAgentFeatureEnabledAtom);
   const authToken = useAtomValue(authTokenAtom);
   const setSettingsDialogOpen = useSetAtom(settingsDialogOpenAtom);
   const sessionMetaCache = useAtomValue(sessionMetaCacheAtom);
@@ -672,8 +676,6 @@ export function MachineAgentSettings({
     },
     [onSelectedMachineChange]
   );
-
-  const migration = useAgentConfigMigration();
 
   const canManageOthers = useMemo(
     () => canManageAllMachines(currentUserId, members),
@@ -1559,7 +1561,23 @@ export function MachineAgentSettings({
     setDialogMachineId(machine.id);
     setDialogMode(mode);
   }, []);
-  const { openEditor: openEditDialog, reviewDialog } = useAgentEditor(showEditDialog);
+  const { openEditor, reviewDialog } = useAgentEditor(showEditDialog);
+  const openEditDialog = useCallback(
+    async (machine: MachineViewMeta, config: AgentConfigMeta) => {
+      void ensureCloudMachineAwake(machine.id, { reason: 'send', skipIfRealOnline: true });
+      if (
+        lodyAgentEnabled &&
+        config.cliType === 'builtin' &&
+        config.agentType === 'sorbet' &&
+        !config.needsReview
+      ) {
+        openSettings('lody-agent', { machineId: machine.id });
+        return;
+      }
+      await openEditor(machine, config);
+    },
+    [ensureCloudMachineAwake, lodyAgentEnabled, openEditor, openSettings]
+  );
 
   const [actionIntent, setActionIntent] = useAtom(settingsActionIntentAtom);
   useEffect(() => {
@@ -1721,7 +1739,9 @@ export function MachineAgentSettings({
       try {
         await retrySetup(setup.id);
       } catch (error) {
-        toast.error(t('settings.agent.setup.retryFailed', 'Could not retry provider setup'));
+        toast.error(t('settings.agent.setup.retryFailed', 'Could not retry provider setup'), {
+          description: machineAgentErrorMessage(error, t),
+        });
         throw error;
       }
     },
@@ -1733,7 +1753,9 @@ export function MachineAgentSettings({
       try {
         await deleteSetup(setup.id);
       } catch (error) {
-        toast.error(t('settings.agent.setup.deleteFailed', 'Could not cancel provider setup'));
+        toast.error(t('settings.agent.setup.deleteFailed', 'Could not cancel provider setup'), {
+          description: machineAgentErrorMessage(error, t),
+        });
         throw error;
       }
     },
@@ -1742,18 +1764,20 @@ export function MachineAgentSettings({
 
   const handleDeleteConfig = useCallback(
     async (config: AgentConfigMeta) => {
+      void ensureCloudMachineAwake(config.machineId, { reason: 'send', skipIfRealOnline: true });
       try {
         await deleteConfig(config.id);
       } catch (error) {
         console.error('Failed to delete agent config:', error);
-        toast.error(t('agents.deleteConfigError', 'Failed to delete configuration'));
+        toast.error(t('agents.deleteConfigError', 'Failed to delete configuration'), {
+          description: machineAgentErrorMessage(error, t),
+        });
         throw error;
       }
     },
-    [deleteConfig, t]
+    [deleteConfig, ensureCloudMachineAwake, t]
   );
 
-  const showBanner = mode === 'agents' && migration.status === 'running';
   const hasMachines = effectiveMachines.size > 0;
 
   const cloudAgentStatusNotice =
@@ -1778,13 +1802,6 @@ export function MachineAgentSettings({
         {t('cloudMachines.wakingIndicator', 'Waking cloud machine…')}
       </div>
     ) : null;
-
-  const banner = showBanner ? (
-    <div {...stylex.props(surface.formBlock, styles.banner)}>
-      <Spinner size="small" />
-      {t('settings.agent.migration.banner', 'Upgrading agent configs to be per-machine…')}
-    </div>
-  ) : null;
 
   const configDialog =
     dialogMode && dialogMachine ? (
@@ -1933,7 +1950,6 @@ export function MachineAgentSettings({
             <MobileSettingsFoldPanels
               upper={
                 <>
-                  {banner ? <div {...stylex.props(styles.bannerSlot)}>{banner}</div> : null}
                   <div {...stylex.props(styles.mobileBody)}>
                     {remoteMachinesAvailable && resolvedSelectedMachine ? (
                       <MobileSettingsSection title={t('settings.tabs.machines', 'Machines')}>
@@ -2091,7 +2107,6 @@ export function MachineAgentSettings({
     if (resolvedSelectedMachine) {
       return (
         <div {...stylex.props(styles.column, styles.fill)}>
-          {banner ? <div {...stylex.props(styles.bannerSlot)}>{banner}</div> : null}
           <div {...stylex.props(styles.column, styles.clip)}>
             <MachineDetailPane
               {...restoreIdentityProps}
@@ -2154,7 +2169,6 @@ export function MachineAgentSettings({
     }
     return (
       <div {...stylex.props(styles.column, styles.fill, styles.mobileList)}>
-        {banner}
         <div {...stylex.props(styles.mobileListBody)}>
           <div {...stylex.props(styles.grow)}>
             <MachineTabList
@@ -2270,7 +2284,6 @@ export function MachineAgentSettings({
     if (!remoteMachinesAvailable) {
       return (
         <div {...stylex.props(inSettingsPane && surface.container, styles.page)}>
-          {banner}
           {header}
           {resolvedSelectedMachine ? (
             <MachineDetailPane
@@ -2333,7 +2346,6 @@ export function MachineAgentSettings({
     if (resolvedSelectedMachine) {
       return (
         <div {...stylex.props(inSettingsPane && surface.container, styles.page)}>
-          {banner}
           {header}
           <MachineDetailPane
             {...restoreIdentityProps}
@@ -2411,7 +2423,6 @@ export function MachineAgentSettings({
 
     return (
       <div {...stylex.props(inSettingsPane && surface.container, styles.page)}>
-        {banner}
         {header}
 
         <div {...stylex.props(styles.fleetToolbar)}>
@@ -2555,7 +2566,6 @@ export function MachineAgentSettings({
 
   return (
     <div {...stylex.props(inSettingsPane && surface.container, styles.page)}>
-      {banner}
       {header}
 
       {inSettingsPane ? (
