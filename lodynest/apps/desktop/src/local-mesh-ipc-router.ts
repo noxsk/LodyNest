@@ -20,16 +20,24 @@ import type { LocalSessionControlRequest, LocalSessionControlResponse } from '@l
 import { LocalSessionControlResponseSchema } from '@lody/shared/message-schemas';
 import {
   createLodyIpcProxy as upstreamCreateLodyIpcProxy,
+  getElectronIpcBridgeOverride as upstreamGetElectronIpcBridgeOverride,
   getPublicBrowserBridge as upstreamGetPublicBrowserBridge,
+  hasNativeWorkspaceMetaBridge as upstreamHasNativeWorkspaceMetaBridge,
   onIpcEvent as upstreamOnIpcEvent,
   sendIpc as upstreamSendIpc,
+  setElectronIpcBridgeOverride as upstreamSetElectronIpcBridgeOverride,
   type IpcServices,
   type LodyIpcInvokeBridge,
 } from '@lody-upstream/lib/electron-ipc-client';
 import { getDesktopBridge } from '../../web/src/desktop-bridge';
 
 export type { IpcServices, LodyIpcInvokeBridge };
-export { upstreamCreateLodyIpcProxy as createLodyIpcProxy };
+export {
+  upstreamCreateLodyIpcProxy as createLodyIpcProxy,
+  upstreamGetElectronIpcBridgeOverride as getElectronIpcBridgeOverride,
+  upstreamHasNativeWorkspaceMetaBridge as hasNativeWorkspaceMetaBridge,
+  upstreamSetElectronIpcBridgeOverride as setElectronIpcBridgeOverride,
+};
 
 function isMeshWorkspaceId(value: unknown): boolean {
   return typeof value === 'string' && value.startsWith('mesh:');
@@ -110,6 +118,10 @@ const hybridBridge: LodyIpcInvokeBridge = {
     if (desktop?.meshIpcInvoke && shouldRouteInvokeOverMesh(channel, args)) {
       return await desktop.meshIpcInvoke(channel, args);
     }
+    const override = upstreamGetElectronIpcBridgeOverride();
+    if (override) {
+      return await override.invoke(channel, ...args);
+    }
     const rawIpc = typeof window !== 'undefined' ? window.ipc : null;
     if (!rawIpc) {
       throw new Error(`Electron IPC unavailable for channel ${channel}`);
@@ -121,7 +133,9 @@ const hybridBridge: LodyIpcInvokeBridge = {
 let cachedServices: IpcServices | null = null;
 
 export function getIpcServices(): IpcServices | null {
-  if (typeof window === 'undefined' || !window.ipc) return null;
+  if (typeof window === 'undefined' || (!window.ipc && !upstreamGetElectronIpcBridgeOverride())) {
+    return null;
+  }
   if (!cachedServices) {
     cachedServices = upstreamCreateLodyIpcProxy<IpcServices>(hybridBridge);
   }

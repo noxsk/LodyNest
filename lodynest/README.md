@@ -1,6 +1,6 @@
 # LodyNest
 
-**LodyNest** (`lodynest/`) is the self-hosted cloud hub and upstream-compatible client companion subtree inside the `LodyNest` fork of [Lody](..) (`v0.120.0` / `a9d7ae1e2`).
+**LodyNest** (`lodynest/`) is the self-hosted cloud hub and upstream-compatible client companion subtree inside the `LodyNest` fork of [Lody](..) (`v0.121.0` / `1ce44fcaf`).
 
 > **CLI install & Mesh networking:** See **[docs/cli-install.md](./docs/cli-install.md)** ([简体中文](./docs/cli-install.zh-CN.md)) and [`scripts/install.sh`](./scripts/install.sh).
 

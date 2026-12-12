@@ -1,7 +1,11 @@
-import { contextBridge, ipcRenderer } from 'electron';
+import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import { readPreferredSystemLanguagesArg } from './desktop-i18n.ts';
 
 const preferredSystemLanguages = readPreferredSystemLanguagesArg(process.argv);
+
+contextBridge.exposeInMainWorld('__LODY_WEB_UTILS__', {
+  getPathForFile: (file: File) => webUtils.getPathForFile(file),
+});
 
 /**
  * Exposes the minimal, context-isolated LodyNest Desktop connection bridge to
